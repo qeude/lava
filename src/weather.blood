@@ -1,0 +1,206 @@
+/// The weather from met.no, summed up as Home Assistant does, and the readings any web address gives (the air quality).
+namespace lava
+
+const ONE_HOUR: i64 = 3600000000000
+
+/// What met.no foresees from one moment on.
+pub struct Outlook { at: i64, now: Vec<Member>, next: Vec<Member>, symbol: str }
+
+/// A sensor read from a web address: `value` is a template that sees the answer as value_json.
+@derive(std.Json)
+pub struct Reading { entity: str, url: str, value: str, unit: str, every: i64 }
+
+/// The outlooks of met.no's answer; none when it is not one.
+fn read_outlooks(body: str) -> Vec<Outlook> {
+    let all: Vec<Outlook> = []
+    let v = std.json.Value.parse(body) catch { _ => return [] }
+    let .Some(props) = v.get_view("properties") else { return [] }
+    let .Some(series) = props.get_view("timeseries") else { return [] }
+    for i in 0..(if series.is_array() { series.len() } else { 0 }) {
+        let .Some(x) = series.at_view(i) else { continue }
+        let .Some(.Time { ns, .. }) = parse_time(time.TimeZone.utc(), text_at(x, "time")) else { return [] }
+        let .Some(data) = x.get_view("data") else { return [] }
+        let .Some(instant) = data.get_view("instant") else { return [] }
+        let next: Vec<Member> = []
+        let symbol = ""
+        for k in ["next_1_hours", "next_6_hours", "next_12_hours"] {
+            let .Some(p) = data.get_view(k) else { continue }
+            if p.get_view("details") is .Some(d) { next = as_members(.Some(from_json(d))) }
+            if p.get_view("summary") is .Some(d) { symbol = text_at(d, "symbol_code") }
+            break
+        }
+        all.push(Outlook { at: ns, now: match instant.get_view("details") { .Some(d) => as_members(.Some(from_json(d))), .None => [] }, next, symbol })
+    }
+    all
+}
+
+/// Home Assistant's word for met.no's symbol. Two steps there, one here: its library first folds the 80 symbols.
+fn weather_word(symbol: str) -> str {
+    let base = symbol.replace("_day", "").replace("_night", "").replace("_polartwilight", "")
+    if symbol == "clearsky_night" { return "clear-night" }
+    if base == "clearsky" { return "sunny" }
+    if base == "fair" || base == "partlycloudy" { return "partlycloudy" }
+    if base == "cloudy" || base == "fog" { return base }
+    if base == "snowandthunder" { return "snowy" }
+    if base.contains("thunder") { return "lightning-rainy" }
+    if base.contains("sleet") { return "snowy-rainy" }
+    if base.contains("snow") { return "snowy" }
+    if base.contains("rain") { return "rainy" }
+    ""
+}
+
+fn tenth(x: f64) -> f64 { std.f64.round_ties_even(x * 10.0) / 10.0 }
+
+fn member_number(all: Vec<Member>, key: str) -> Option<f64> {
+    for m in all { if m.key == key { return match m.value { .Int(n) => .Some(n.to_f64()), .Float(x) => .Some(x), _ => .None } } }
+    .None
+}
+
+/// The first of `all` that knows `key`.
+fn first_known(all: Vec<Outlook>, key: str, next: bool) -> Option<f64> {
+    for o in all { if member_number(if next { o.next } else { o.now }, key) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+struct Range { low: f64, high: f64, sum: f64, some: bool }
+fn range_of(all: Vec<Outlook>, key: str, next: bool) -> Range {
+    let r = Range { low: 0.0, high: 0.0, sum: 0.0, some: false }
+    for o in all {
+        let .Some(x) = member_number(if next { o.next } else { o.now }, key) else { continue }
+        if !r.some || x < r.low { r.low = x }
+        if !r.some || x > r.high { r.high = x }
+        r.sum += x
+        r.some = true
+    }
+    r
+}
+
+fn day_of(zone: time.TimeZone, ns: i64) -> i64 { floor_div(floor_div(ns, 1000000000) + offset_at(zone, ns, LOCAL), 86400) }
+
+/// What is foreseen at `at`, for an hour or for its whole day; empty when met.no doesn't reach that far.
+fn foreseen(all: Vec<Outlook>, zone: time.TimeZone, at: i64, hourly: bool) -> Vec<(str, str)> {
+    let day = day_of(zone, at)
+    let same = all.filter { o => day_of(zone, o.at) == day }
+    let left = same.filter { o => o.at >= at }
+    let out: Vec<(str, str)> = []
+    if left.is_empty() { return out }
+    let numbers: Vec<(str, Option<f64>)> = [("pressure", first_known(left, "air_pressure_at_sea_level", false)), ("wind_bearing", first_known(left, "wind_from_direction", false))]
+    let speed = "wind_speed"
+    let gust = "wind_speed_of_gust"
+    if hourly {
+        numbers.push(("temperature", first_known(left, "air_temperature", false)))
+        numbers.push(("precipitation", first_known(left, "precipitation_amount", true)))
+        numbers.push(("precipitation_probability", first_known(left, "probability_of_precipitation", true)))
+        numbers.push(("wind_speed", match first_known(left, speed, false) { .Some(x) => .Some(tenth(x * 3.6)), .None => .None }))
+        numbers.push(("wind_gust_speed", match first_known(left, gust, false) { .Some(x) => .Some(tenth(x * 3.6)), .None => .None }))
+        numbers.push(("cloud_coverage", first_known(left, "cloud_area_fraction", false)))
+        numbers.push(("dew_point", first_known(left, "dew_point_temperature", false)))
+        numbers.push(("uv_index", first_known(left, "ultraviolet_index_clear_sky", false)))
+    } else {
+        let t = range_of(same, "air_temperature", false)
+        let rain = range_of(same, "precipitation_amount", true)
+        let chance = range_of(same, "probability_of_precipitation", true)
+        let wind = range_of(same, speed, false)
+        let blow = range_of(same, gust, false)
+        let uv = range_of(same, "ultraviolet_index_clear_sky", false)
+        if t.some { numbers.push(("temperature", .Some(t.high))); numbers.push(("templow", .Some(t.low))) }
+        if rain.some { numbers.push(("precipitation", .Some(tenth(rain.sum)))) }
+        if chance.some { numbers.push(("precipitation_probability", .Some(chance.high))) }
+        if wind.some { numbers.push(("wind_speed", .Some(tenth(wind.high * 3.6)))) }
+        if blow.some { numbers.push(("wind_gust_speed", .Some(tenth(blow.high * 3.6)))) }
+        if uv.some { numbers.push(("uv_index", .Some(uv.high))) }
+    }
+    out.push(("datetime", quote(iso_plain(at))))
+    for o in left { if !o.symbol.is_empty() { let w = weather_word(o.symbol); if !w.is_empty() { out.push(("condition", quote(w))) }; break } }
+    if first_known(left, "relative_humidity", false) is .Some(x) { out.push(("humidity", "${std.f64.round_ties_even(x).to_i64()}")) }
+    for n in numbers { if n.1 is .Some(x) { out.push((n.0.clone(), Val.Float(x).json(zone))) } }
+    out
+}
+
+/// The list the interface asks for: 5 days and today, or 48 hours. "null" when nothing is known.
+pub fn Home.forecast(h: Home, hourly: bool, now: i64) -> str {
+    if h.outlooks.is_empty() { return "null" }
+    let days: Vec<str> = []
+    for k in (if hourly { 1i64 } else { 0i64 })..(if hourly { 49i64 } else { 6i64 }) {
+        let at = if hourly { floor_div(now, ONE_HOUR) * ONE_HOUR + k * ONE_HOUR } else { local_to_unix(h.zone, (day_of(h.zone, now) + k) * 86400 + 43200) * 1000000000 }
+        let f = foreseen(h.outlooks, h.zone, at, hourly)
+        if f.is_empty() { continue }
+        // The dew point and the pressure are known here, and not part of a forecast there.
+        days.push("{${std.text.join(f.filter { p => p.0 != "dew_point" && p.0 != "pressure" }.map { p => "\"${p.0}\":${p.1}" }, ",")}}")
+    }
+    "[${std.text.join(days, ",")}]"
+}
+
+/// Shows the weather of the hour, and tells who follows the forecast.
+fn Home.show_weather(mut h: Home, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    let at: i64 = 0
+    for o in h.outlooks { if o.at <= now || at == 0 { at = o.at } }
+    if h.outlooks.is_empty() || now > h.outlooks[h.outlooks.len() - 1].at { return h.set(h.weather, "unavailable", Map.new(), context_id(), "") }
+    let more: Map<str, str> = Map.new()
+    let state = "unknown"
+    for p in foreseen(h.outlooks, h.zone, at, true) {
+        if p.0 == "condition" { state = p.1.replace("\"", ""); continue }
+        if p.0 == "datetime" || p.0 == "precipitation" || p.0 == "precipitation_probability" { continue }
+        more.insert(p.0.clone(), p.1.clone())
+    }
+    if state == "sunny" && h.entity("sun.sun") is .Some(s) { if s.state == "below_horizon" { state = "clear-night" } }
+    h.set(h.weather, state, more, context_id(), "")
+    h.news.push(.Forecast { entity: h.weather.clone() })
+}
+
+/// The settings of what is read on the internet.
+pub fn Home.subscribe_web(mut h: Home, gear: Gear) needs { std.sys.Clock, std.sys.Random } {
+    if !gear.weather.is_empty() {
+        h.weather = gear.weather.clone()
+        h.place(gear.weather, gear.names.lookup(gear.weather) ?? "Home", "met", "", "unavailable", "{\"temperature_unit\":\"°C\",\"pressure_unit\":\"hPa\",\"wind_speed_unit\":\"km/h\",\"visibility_unit\":\"km\",\"precipitation_unit\":\"mm\",\"attribution\":\"Weather forecast from met.no, delivered by the Norwegian Meteorological Institute.\",\"supported_features\":3}")
+    }
+    for r in gear.readings { h.place(r.entity, gear.names.lookup(r.entity) ?? r.entity, "", "", "unknown", "{\"unit_of_measurement\":${quote(r.unit)}}") }
+    h.readings = gear.readings.clone()
+}
+
+fn short(x: f64, zone: time.TimeZone) -> str { Val.Float(std.f64.round_ties_even(x * 10000.0) / 10000.0).json(zone) }
+
+/// Asks again what is due. met.no is asked every 3 hours, as it wishes; its answer is read again every hour.
+pub fn Home.browse(mut h: Home, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    if now < h.browse_due { return }
+    h.browse_due = now + 60000000000
+    if !h.weather.is_empty() && now >= h.weather_due {
+        h.weather_due = now + 3 * ONE_HOUR
+        // Four decimals, 11 metres: what met.no asks for.
+        h.errands.push(Errand { key: "weather", url: "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${short(h.place.latitude, h.zone)}&lon=${short(h.place.longitude, h.zone)}&altitude=${h.place.elevation}" })
+    }
+    if !h.outlooks.is_empty() && floor_div(now, ONE_HOUR) != h.weather_hour { h.weather_hour = floor_div(now, ONE_HOUR); h.show_weather(now) }
+    let asked: Vec<str> = []
+    for r in h.readings {
+        if now < (h.reading_due.lookup(r.url) ?? 0) || asked.contains(r.url) { continue }
+        asked.push(r.url.clone())
+        h.reading_due.insert(r.url.clone(), now + r.every * 1000000000)
+        h.errands.push(Errand { key: "reading ${r.url}", url: r.url.clone() })
+    }
+}
+
+/// Takes in what a server of the internet said.
+pub fn Home.answered(mut h: Home, a: Fetched) needs { std.sys.Clock, std.sys.Random } {
+    let now = wall()
+    if a.key == "weather" {
+        let all = if a.status == 200 || a.status == 203 { read_outlooks(a.body) } else { [] }
+        if all.is_empty() {
+            h.complain(h.weather, "met.no: ${a.status}")
+            h.weather_due = now + ONE_HOUR / 4
+            return if h.outlooks.is_empty() { h.set(h.weather, "unavailable", Map.new(), context_id(), "") }
+        }
+        h.outlooks = move all
+        h.weather_hour = floor_div(now, ONE_HOUR)
+        return h.show_weather(now)
+    }
+    if a.key.starts_with("reading ") {
+        for r in h.readings.clone() {
+            if r.url != a.key[8..] { continue }
+            if a.status == 0 || a.status >= 400 { h.set(r.entity, "unavailable", Map.new(), context_id(), ""); continue }
+            let vars: Vec<Member> = [Member { key: "value", value: text(a.body) }, Member { key: "value_json", value: read_json(a.body) }]
+            let got = h.value(r.value, vars, false) catch { BadTemplate { why } => { h.complain(r.entity, why); .Text("unknown") } }
+            let shown = got.show(h.zone)
+            h.set(r.entity, if shown.is_empty() || shown == "None" { "unknown" } else { shown }, Map.new(), context_id(), "")
+        }
+    }
+}

@@ -1,0 +1,200 @@
+/// The Xiaomi standing fan (dmaker.fan.p18), over the local network: encrypted JSON in UDP packets on port 54321, the miIO protocol.
+namespace lava
+
+@derive(std.Json)
+pub struct Fan { host: str, token: str, device: str, fan: str, angle: str, timer: str, buzzer: str, lock: str, led: str }
+
+const FAN_ROUND: u64 = 15000000000
+
+/// Name, service and property of each thing the fan tells or takes.
+const FAN_PROPS: [(str, i64, i64); 9] = [("power", 2, 1), ("speed", 2, 10), ("swing", 2, 4), ("angle", 2, 5), ("timer", 2, 6), ("buzzer", 2, 8), ("led", 2, 7), ("mode", 2, 3), ("lock", 3, 1)]
+const FAN_ANGLES: [i64; 5] = [30, 60, 90, 120, 140]
+
+/// `id` and `clock` come from the fan's greeting; `count` numbers our questions.
+struct Talk { id: u32 = 0, clock: u32 = 0, met: u64 = 0, count: u64 = 0 }
+
+fn push_u32(mut to: Vec<u8>, x: u32) { for shift in [24u32, 16, 8, 0] { to.push((x >> shift & 255).to_u8()) } }
+fn read_u32(from: [u8], at: u64) -> u32 { (from[at].to_u32() << 24) | (from[at + 1].to_u32() << 16) | (from[at + 2].to_u32() << 8) | from[at + 3].to_u32() }
+fn md5_of(data: Vec<u8>) -> Vec<u8> { std.crypto.md5(data)[..].to_vec() }
+
+/// One packet: header, checksum, and the text encrypted with what the token gives.
+fn miio_pack(token: Vec<u8>, id: u32, clock: u32, body: str) -> Vec<u8> {
+    let key = md5_of(token)
+    let both = key.clone()
+    for x in token { both.push(x) }
+    let plain: Vec<u8> = []
+    for i in 0..body.len() { plain.push(body.byte(i)) }
+    plain.push(0)
+    let fill = 16 - plain.len() % 16
+    for _ in 0..fill { plain.push(fill.to_u8()) }
+    let hidden = Aes.new(key).cbc_hide(md5_of(both), plain)
+    let out: Vec<u8> = [0x21, 0x31]
+    let size = hidden.len() + 32
+    out.push((size >> 8).to_u8())
+    out.push((size & 255).to_u8())
+    push_u32(mut out, 0)
+    push_u32(mut out, id)
+    push_u32(mut out, clock)
+    let sum = out.clone()
+    for x in token { sum.push(x) }
+    for x in hidden { sum.push(x) }
+    for x in md5_of(sum) { out.push(x) }
+    for x in hidden { out.push(x) }
+    out
+}
+
+/// The text of a packet; none when the checksum is wrong.
+fn miio_open(token: Vec<u8>, packet: Vec<u8>) -> Option<str> {
+    if packet.len() < 48 || packet[0] != 0x21 || packet[1] != 0x31 { return .None }
+    let size = packet[2].to_u64() * 256 + packet[3].to_u64()
+    if size != packet.len() || size % 16 != 0 { return .None }
+    let sum: Vec<u8> = packet[..16].to_vec()
+    for x in token { sum.push(x) }
+    let hidden: Vec<u8> = packet[32..].to_vec()
+    for x in hidden { sum.push(x) }
+    if md5_of(sum) != packet[16..32].to_vec() { return .None }
+    let key = md5_of(token)
+    let both = key.clone()
+    for x in token { both.push(x) }
+    let plain = Aes.new(key).cbc_show(md5_of(both), hidden)
+    let fill = plain[plain.len() - 1].to_u64()
+    if fill == 0 || fill > 16 { return .None }
+    .Some(std.text.from_utf8_lossy(plain[..plain.len() - fill]).replace("\0", ""))
+}
+
+/// Sends a packet and waits for the one that comes back.
+fn miio_send(host: str, packet: Vec<u8>, patience: u64) -> Vec<u8> needs { Hands } {
+    let none: Vec<u8> = []
+    let ip = std.sys.Ipv4Addr.parse(host) catch { _ => return none }
+    let fd = std.sys.dial_udp(std.sys.SocketAddr.v4(ip, 54321)) catch { _ => return none }
+    let got = std.bytes.Bytes.new()
+    let limit = std.sys.Clock.now() + patience * 1000000
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.send(fd, packet)?
+        while std.sys.Clock.now() < limit && got.len() == 0 {
+            let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 4096)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
+            if n == -1 { break }
+            if n == -2 { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+    } catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+    let out: Vec<u8> = []
+    for i in 0..got.len() { out.push(got.byte(i)) }
+    out
+}
+
+pub fn miio_ask(host: str, key: str, mut t: Talk, method: str, params: str) -> Val needs { Hands } {
+    let token = std.enc.hex_decode_vec(key) ?? []
+    if token.len() != 16 { return .None }
+    for _ in 0..3u64 {
+        let now = std.sys.Clock.now()
+        if t.met == 0 || now - t.met > 60000000000 {
+            let hello: Vec<u8> = [0x21, 0x31, 0, 32]
+            for _ in 0..28u64 { hello.push(255) }
+            let back = miio_send(host, hello, 1500)
+            if back.len() < 32 { continue }
+            t.id = read_u32(back, 8)
+            t.clock = read_u32(back, 12)
+            t.met = std.sys.Clock.now()
+        }
+        t.count = t.count % 9999 + 1
+        let id = t.count
+        let clock = ((t.clock.to_u64() + (std.sys.Clock.now() - t.met) / 1000000000 + 1) & 0xFFFFFFFF).to_u32()
+        let back = miio_send(host, miio_pack(token, t.id, clock, "{\"id\":$id,\"method\":\"$method\",\"params\":$params}"), 3000)
+        let .Some(said) = miio_open(token, back) else { t.met = 0; continue }
+        let v = read_json(said)
+        if v.member("id") is .Some(n) { if n.number() == .Some(id.to_f64()) { return v.member("result") ?? .None } }
+    }
+    .None
+}
+fn Fan.ask(f: Fan, mut t: Talk, method: str, params: str) -> Val needs { Hands } { miio_ask(f.host, f.token, mut t, method, params) }
+
+fn Fan.tell(f: Fan, mut t: Talk, name: str, value: str) -> bool needs { Hands } {
+    for p in FAN_PROPS { if p.0 == name { return f.put(mut t, name, p.1, p.2, value) } }
+    false
+}
+fn Fan.put(f: Fan, mut t: Talk, name: str, service: i64, prop: i64, value: str) -> bool needs { Hands } {
+    let r = as_list(.Some(f.ask(mut t, "set_properties", "[{\"did\":\"$name\",\"siid\":$service,\"piid\":$prop,\"value\":$value}]")))
+    !r.is_empty() && (r[0].member("code") ?? .None).number() == .Some(0.0)
+}
+
+/// What the fan says of itself, as reports; none when it doesn't answer.
+fn Fan.read(f: Fan, mut t: Talk, context: str, user: str) -> Vec<Report> needs { Hands } {
+    let asked = FAN_PROPS[..].to_vec().map { p => "{\"did\":\"${p.0}\",\"siid\":${p.1},\"piid\":${p.2}}" }
+    let got = as_list(.Some(f.ask(mut t, "get_properties", "[${std.text.join(asked, ",")}]")))
+    if got.is_empty() { return [] }
+    let of: Map<str, Val> = Map.new()
+    for g in got { if (g.member("code") ?? .None).number() == .Some(0.0) { of.insert(word_at(g, "did"), g.member("value") ?? .None) } }
+    let on = equals(of.lookup("power") ?? .None, .Bool(true))
+    let speed = (of.lookup("speed") ?? .None).number() ?? 0.0
+    let nature = (of.lookup("mode") ?? .None).number() == .Some(1.0)
+    let said: Vec<Report> = [Report { entity: f.fan.clone(), state: if on { "on" } else { "off" }, more: [
+        ("percentage", if on { "${speed.to_i64()}" } else { "null" }), ("oscillating", "${equals(of.lookup("swing") ?? .None, .Bool(true))}"), ("preset_mode", if nature { "\"Nature\"" } else { "\"Normal\"" })], context: context.clone(), user: user.clone() }]
+    for (entity, name) in [(f.angle.clone(), "angle"), (f.timer.clone(), "timer")] { if (of.lookup(name) ?? .None).number() is .Some(n) { said.push(Report { entity: entity.clone(), state: "${n.to_i64()}", context: context.clone(), user: user.clone() }) } }
+    for (entity, name) in [(f.buzzer.clone(), "buzzer"), (f.lock.clone(), "lock"), (f.led.clone(), "led")] { said.push(Report { entity: entity.clone(), state: if equals(of.lookup(name) ?? .None, .Bool(true)) { "on" } else { "off" }, context: context.clone(), user: user.clone() }) }
+    said
+}
+
+fn Fan.all(f: Fan) -> Vec<str> { [f.fan.clone(), f.angle.clone(), f.timer.clone(), f.buzzer.clone(), f.lock.clone(), f.led.clone()] }
+
+/// Carries out an order; what went wrong, or "".
+fn Fan.obey(f: Fan, mut t: Talk, o: Order) -> str needs { Hands } {
+    let d = read_json(o.data)
+    let n = (d.member("percentage") ?? .None).number()
+    let ok = true
+    if o.entity == f.fan {
+        match o.service {
+            "turn_off" => ok = f.tell(mut t, "power", "false"),
+            "turn_on" | "set_percentage" => {
+                if n == .Some(0.0) { ok = f.tell(mut t, "power", "false") } else {
+                    if n is .Some(x) { ok = f.tell(mut t, "speed", "${std.num.clamp(x, 1.0, 100.0).to_i64()}") }
+                    if !word_at(d, "preset_mode").is_empty() { ok = f.tell(mut t, "mode", if word_at(d, "preset_mode") == "Nature" { "1" } else { "0" }) && ok }
+                    ok = f.tell(mut t, "power", "true") && ok
+                }
+            },
+            "set_preset_mode" => ok = f.tell(mut t, "mode", if word_at(d, "preset_mode") == "Nature" { "1" } else { "0" }),
+            "oscillate" => ok = f.tell(mut t, "swing", "${equals(d.member("oscillating") ?? .None, .Bool(true))}"),
+            // It turns by a few degrees; it can't while it swings.
+            "set_direction" => ok = f.tell(mut t, "swing", "false") && f.put(mut t, "move", 2, 9, if word_at(d, "direction") == "reverse" { "1" } else { "2" }),
+            _ => return "the fan has no ${o.service}",
+        }
+    } else if o.entity == f.angle || o.entity == f.timer {
+        let x = (d.member("value") ?? .None).number() ?? -1.0
+        if o.entity == f.angle && !FAN_ANGLES[..].to_vec().contains(x.to_i64()) { return "the fan swings by 30, 60, 90, 120 or 140 degrees" }
+        if x < 0.0 || x > 480.0 { return "the fan stops by itself after 0 to 480 minutes" }
+        ok = f.tell(mut t, if o.entity == f.angle { "angle" } else { "timer" }, "${x.to_i64()}")
+    } else {
+        ok = f.tell(mut t, if o.entity == f.buzzer { "buzzer" } else if o.entity == f.lock { "lock" } else { "led" }, "${o.service == "turn_on"}")
+    }
+    if ok { "" } else { "the fan did not take ${o.service}" }
+}
+
+/// Asks the fan how it is every 15 seconds, and carries out orders in between.
+pub fn work_fan(fans: Vec<Fan>, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Hands } {
+    let talks: Vec<Talk> = []
+    let missed: Vec<u64> = []
+    for _ in fans { talks.push(Talk {}); missed.push(0) }
+    let due: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        let order: Option<Order> = .None
+        match move orders.recv_timeout(if due > now { due - now } else { 0 }) { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => return, .Err(.Timeout) => () }
+        if order is .None { due = std.sys.Clock.now() + (if fans.is_empty() { 3600000000000 } else { FAN_ROUND }) }
+        for i in 0..fans.len() {
+            let said: Vec<Report> = []
+            if order is .Some(o) {
+                if !fans[i].all().contains(o.entity) { continue }
+                let wrong = fans[i].obey(mut talks[i], o)
+                said = fans[i].read(mut talks[i], o.context, o.user)
+                if !wrong.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+            } else {
+                said = fans[i].read(mut talks[i], "", "")
+                missed[i] = if said.is_empty() { missed[i] + 1 } else { 0 }
+                if missed[i] == 2 { for e in fans[i].all() { said.push(Report { entity: e.clone(), state: "unavailable" }) } }
+            }
+            for r in move said { let _ = reports.try_send(move r) }
+            bell.wake()
+        }
+    }
+}

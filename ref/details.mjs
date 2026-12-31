@@ -1,0 +1,16 @@
+// Opens the details of one entity of each kind (and the usual pages), and lists every command the server refuses and every page error. Usage: node details.mjs BASE TOKEN OUT [ENTITY...] ; VIEW=history|details|related|settings for that view instead of the first
+import {chromium} from 'playwright-core'; const [B,T,OUT,...only]=process.argv.slice(2), V=process.env.VIEW, b=await chromium.launch({channel:'chrome'});
+const c=await b.newContext({viewport:{width:420,height:880},locale:'fr-FR',timezoneId:'Europe/Paris',serviceWorkers:'block'}), p=await c.newPage(), asked=new Map(), bad=new Map(), errs=new Set(); let now='start';
+p.on('pageerror',e=>errs.add(now+': '+(e.message||JSON.stringify(e)).slice(0,160))); p.on('response',r=>{if(r.status()>=400)bad.set(r.status()+' '+new URL(r.url()).pathname.slice(0,90),now)});
+p.on('websocket',w=>{w.on('framesent',f=>{try{for(const m of [JSON.parse(f.payload)].flat())asked.set(m.id,m.type=='call_service'?`${m.type} ${m.domain}.${m.service}`:m.type)}catch{}});w.on('framereceived',f=>{try{for(const m of [JSON.parse(f.payload)].flat())if(m.type=='result'&&!m.success)bad.set(asked.get(m.id)+' '+m.error?.code,now)}catch{}})});
+await p.addInitScript(([B,T])=>localStorage.hassTokens=JSON.stringify({access_token:T,token_type:'Bearer',expires_in:3600,expires:Date.now()+3500e3,hassUrl:B,clientId:B+'/',refresh_token:'x'}),[B,T]);
+await p.goto(B+'/'); await p.waitForFunction(()=>document.querySelector('home-assistant')?.hass?.states,null,{timeout:30000}); await p.waitForTimeout(1500);
+const all=await p.evaluate(()=>Object.values(document.querySelector('home-assistant').hass.states).map(s=>[s.entity_id,s.attributes.device_class||''])), one=new Map();
+for(const [id,k] of all){const d=id.split('.')[0], key=d=='sensor'||d=='binary_sensor'?d+'/'+k:d; if(!one.has(key))one.set(key,id)}
+if(only.length){one.clear();for(const id of only)one.set(id,id)}
+let n=0; setTimeout(()=>{console.log('OUT OF TIME at',now,n,'of',one.size,[...bad],[...errs]);process.exit(1)},55000).unref(); for(const [key,id] of one){now=key; await p.evaluate(([entityId,view])=>document.querySelector('home-assistant').dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId,view},bubbles:true,composed:true})),[id,V]);
+ const seen=await p.locator('ha-more-info-dialog ha-more-info-info, ha-more-info-dialog more-info-content, ha-more-info-dialog ha-more-info-history-and-logbook, ha-more-info-dialog ha-more-info-settings, ha-more-info-dialog ha-more-info-details, ha-more-info-dialog ha-more-info-related').first().waitFor({timeout:6000}).then(()=>1,()=>0); await p.waitForTimeout(only.length?4000:450); if(!seen)errs.add(key+': no window'); else n++;
+ if(only.length||/^(light|cover|fan|media_player|vacuum|climate|weather|person|sensor\/temperature|automation|update)$/.test(key))await p.screenshot({path:`${OUT}-${key.replace('/','_')}.png`});
+ await p.evaluate(()=>document.querySelector('home-assistant').dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:null},bubbles:true,composed:true}))); await p.waitForTimeout(100)}
+for(const path of only.length||V?[]:['/history','/logbook']){now=path; await p.goto(B+path); await p.waitForTimeout(3000)}
+console.log(`${n} windows of ${one.size}`); console.log('refused',[...bad]); console.log('errors',[...errs]); await b.close();

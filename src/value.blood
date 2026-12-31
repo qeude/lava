@@ -1,0 +1,298 @@
+/// The values templates and automations compute with, printed the way Python prints them.
+namespace lava
+
+/// `Undef` holds the name that was looked for, "" when there was none. Text, lists and dictionaries are values, not references;
+/// `Space` is what namespace() makes, and points into the running template.
+pub enum Val {
+    Undef(str), None, Bool(bool), Int(i64), Float(f64), Text(str), List(Vec<Val>), Tuple(Vec<Val>), Dict(Vec<Member>),
+    Time { ns: i64, offset: i64 }, Day(i64), Span(i64), Space(u64), Entity(str), Domain(str), States,
+}
+pub struct Member { key: str, value: Val }
+
+/// Offsets that aren't one: the house's time zone, and a time that doesn't say.
+pub const LOCAL: i64 = 1000000
+pub const NAIVE: i64 = 1000001
+
+pub fn among(name: str, all: Vec<str>) -> bool { all.contains(name) }
+
+pub fn text(s: str) -> Val { .Text(s.clone()) }
+
+pub fn Val.member(v: Val, key: str) -> Option<Val> {
+    if v is .Dict(ms) { for m in ms { if m.key == key { return .Some(m.value.clone()) } } }
+    .None
+}
+
+/// Sets `key` of a dictionary, keeping its place.
+pub fn put(mut ms: Vec<Member>, key: str, move value: Val) {
+    for i in 0..ms.len() { if ms[i].key == key { ms[i].value = move value; return } }
+    ms.push(Member { key: key.clone(), value: move value })
+}
+
+pub fn Val.truth(v: Val) -> bool {
+    match v {
+        .Undef(_) | .None => false,
+        .Bool(b) => b,
+        .Int(i) => i != 0,
+        .Float(f) => f != 0.0,
+        .Text(s) => !s.is_empty(),
+        .List(xs) | .Tuple(xs) => !xs.is_empty(),
+        .Dict(ms) => !ms.is_empty(),
+        .Span(n) => n != 0,
+        _ => true,
+    }
+}
+
+pub fn Val.number(v: Val) -> Option<f64> {
+    match v {
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Int(i) => .Some(i.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn Val.is_whole(v: Val) -> bool { v is .Int(_) || v is .Bool(_) }
+
+/// A number from text, by Python's rules: spaces around, a sign, underscores between digits.
+pub fn parse_float(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.starts_with("+") { t = t[1..].clone() }
+    if t.contains("_") { t = t.replace("_", "") }
+    if t.is_empty() || t.starts_with("+") { return .None }
+    let body = if t.starts_with("-") { t[1..].clone() } else { t.clone() }
+    if body.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(body)
+    if low == "nan" || low == "inf" || low == "infinity" { return .None }
+    for i in 0..body.len() { let b = body.byte(i); if !(std.text.is_ascii_digit(b) || b == '.' || b == 'e' || b == 'E' || b == '-' || b == '+') { return .None } }
+    if body.starts_with(".") { body = "0$body" }
+    if body.ends_with(".") { body = "${body}0" }
+    body = body.replace(".e", ".0e").replace(".E", ".0E")
+    let x = std.num.parse_f64(body) catch { _ => return .None }
+    .Some(if t.starts_with("-") { 0.0 - x } else { x })
+}
+
+pub fn parse_int(s: str) -> Option<i64> {
+    let t = s.trim().replace("_", "")
+    if t.starts_with("+") { t = t[1..].clone() }
+    if t.starts_with("+") { return .None }
+    let n = std.num.parse_i64(t) catch { _ => return .None }
+    .Some(n)
+}
+
+/// 1.0, 0.1, 1e+20, 1e-05
+pub fn show_float(x: f64) -> str {
+    if x.is_nan() { return "nan" }
+    let size = if x < 0.0 { 0.0 - x } else { x }
+    if size > 1.7976931348623157e308 { return if x < 0.0 { "-inf" } else { "inf" } }
+    if size < 1e16 && std.f64.floor(size) == size { return "${x.to_i64()}.0" }
+    // The shortest digits that read back, then Python's choice between plain and scientific.
+    let digits: str = ""
+    let point: i64 = 0
+    let raw = "$size"
+    let mantissa = raw.clone()
+    let exponent: i64 = 0
+    for i in 0..raw.len() { if raw.byte(i) == 'e' || raw.byte(i) == 'E' { mantissa = raw[..i].clone(); exponent = parse_int(raw[i + 1..].clone()) ?? 0; break } }
+    let seen_point = false
+    for i in 0..mantissa.len() {
+        if mantissa.byte(i) == '.' { seen_point = true; continue }
+        digits.push_byte(mantissa.byte(i))
+        if !seen_point { point += 1 }
+    }
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits.byte(zeros) == '0' { zeros += 1 }
+    digits = digits[zeros..].clone()
+    point += exponent - zeros.to_i64()
+    while digits.len() > 1 && digits.byte(digits.len() - 1) == '0' { digits = digits[..digits.len() - 1].clone() }
+    let sign: str = if x < 0.0 { "-" } else { "" }
+    let n = digits.len().to_i64()
+    if point > 16 || point < -3 {
+        let e = point - 1
+        let rest = if n > 1 { ".${digits[1..].clone()}" } else { "" }
+        let size = if e < 0 { 0 - e } else { e }
+        return "$sign${digits[..1].clone()}${rest}e${if e < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((0 - point).to_u64())}$digits" }
+    if point >= n { return "$sign$digits${"0".repeat((point - n).to_u64())}.0" }
+    "$sign${digits[..point.to_u64()].clone()}.${digits[point.to_u64()..].clone()}"
+}
+
+/// Python's repr() of text.
+fn show_quoted(s: str) -> str {
+    let mark: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    for c in s.chars() {
+        match c {
+            0x0a => out.push("\\n"),
+            0x0d => out.push("\\r"),
+            0x09 => out.push("\\t"),
+            0x5c => out.push("\\\\"),
+            0x27 => out.push(if mark == "'" { "\\'" } else { "'" }),
+            _ => std.text.push_scalar(mut out, c),
+        }
+    }
+    out.push(mark)
+    out
+}
+
+/// Seconds east of Greenwich at that moment.
+pub fn offset_at(zone: time.TimeZone, ns: i64, offset: i64) -> i64 {
+    if offset == LOCAL || offset == NAIVE { zone.offset_at(floor_div(ns, 1000000000)).offset_secs.to_i64() } else { offset }
+}
+
+/// Seconds since 1970 as nanoseconds. What a device or a client says is kept within 220 years of it, where all sums fit.
+pub fn ns_of(seconds: i64) -> i64 { std.num.clamp(seconds, 0 - MAX_SECONDS, MAX_SECONDS) * 1000000000 }
+
+pub fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q } }
+
+pub fn show_time(zone: time.TimeZone, ns: i64, offset: i64, sep: str) -> str {
+    let shift = offset_at(zone, ns, offset)
+    let d = std.time.at_offset(std.time.Timestamp { ns }, shift)
+    let micros = floor_div(ns, 1000) - floor_div(ns, 1000000000) * 1000000
+    let seconds = floor_div(ns, 1000000000) + shift
+    let day = seconds - floor_div(seconds, 86400) * 86400
+    let out = "${std.time.format_date(d.date)}$sep${two(day / 3600)}:${two(day / 60 % 60)}:${two(day % 60)}"
+    if micros > 0 { out.push("."); out.push("${1000000 + micros}"[1..].clone()) }
+    if offset != NAIVE {
+        let size = if shift < 0 { 0 - shift } else { shift }
+        out.push("${if shift < 0 { "-" } else { "+" }}${two(size / 3600)}:${two(size / 60 % 60)}")
+    }
+    out
+}
+
+pub fn show_span(ns: i64) -> str {
+    let micros = floor_div(ns, 1000)
+    let days = floor_div(micros, 86400000000)
+    let rest = micros - days * 86400000000
+    let s = rest / 1000000
+    let out: str = if days == 0 { "" } else { "$days day${if days == 1 || days == -1 { "" } else { "s" }}, " }
+    out.push("${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}")
+    if rest % 1000000 > 0 { out.push("."); out.push("${1000000 + rest % 1000000}"[1..].clone()) }
+    out
+}
+
+/// str(v)
+pub fn Val.show(v: Val, zone: time.TimeZone) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Undef(_) => "",
+        _ => v.repr(zone),
+    }
+}
+
+pub fn Val.repr(v: Val, zone: time.TimeZone) -> str {
+    match v {
+        .Undef(_) => "Undefined",
+        .None => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Int(i) => "$i",
+        .Float(f) => show_float(f),
+        .Text(s) => show_quoted(s),
+        .List(xs) => { let all = xs.map { x => x.repr(zone) }; "[${std.text.join(all, ", ")}]" },
+        .Tuple(xs) => { let all = xs.map { x => x.repr(zone) }; "(${std.text.join(all, ", ")}${if all.len() == 1 { "," } else { "" }})" },
+        .Dict(ms) => { let all = ms.map { m => "${show_quoted(m.key)}: ${m.value.repr(zone)}" }; "{${std.text.join(all, ", ")}}" },
+        .Time { ns, offset } => show_time(zone, ns, offset, " "),
+        .Day(d) => std.time.format_date(std.time.civil_from_days(d)),
+        .Span(n) => show_span(n),
+        .Space(_) => "<Namespace>",
+        .Entity(id) => "<template TemplateState($id)>",
+        .Domain(d) => "<template DomainStates('$d')>",
+        .States => "<template AllStates>",
+    }
+}
+
+pub fn Val.json(v: Val, zone: time.TimeZone) -> str {
+    match v {
+        .Undef(_) | .None => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => { let s = show_float(f); if s == "nan" || s.ends_with("inf") { "null" } else { s } },
+        .Text(s) => quote(s),
+        .List(xs) | .Tuple(xs) => { let all = xs.map { x => x.json(zone) }; "[${std.text.join(all, ",")}]" },
+        .Dict(ms) => { let all = ms.map { m => "${quote(m.key)}:${m.value.json(zone)}" }; "{${std.text.join(all, ",")}}" },
+        .Time { ns, offset } => quote(show_time(zone, ns, offset, "T")),
+        _ => quote(v.repr(zone)),
+    }
+}
+
+pub fn from_json(v: std.json.Value) -> Val {
+    match v {
+        .Null => .None,
+        .Bool { value } => .Bool(value),
+        .Str { value } => .Text(value.clone()),
+        .Number { .. } => {
+            let raw = v.encode()
+            if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { if parse_int(raw) is .Some(i) { return .Int(i) } }
+            .Float(v.as_f64() ?? 0.0)
+        },
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in 0..items.len() { out.push(from_json(items[i])) }
+            .List(out)
+        },
+        .Object { keys, values, .. } => {
+            let out: Vec<Member> = []
+            // The last of two equal keys wins. Looked up, since anyone may send an object of a million keys.
+            let at: Map<str, u64> = Map.new()
+            for i in 0..keys.len() {
+                if at.lookup(keys[i]) is .Some(k) { out[k].value = from_json(values[i]); continue }
+                at.insert(keys[i].clone(), out.len())
+                out.push(Member { key: keys[i].clone(), value: from_json(values[i]) })
+            }
+            .Dict(out)
+        },
+    }
+}
+
+/// A value from JSON text, None when it isn't any.
+pub fn read_json(s: str) -> Val { from_json(std.json.Value.parse(s) catch { _ => return .None }) }
+
+pub fn equals(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Undef(_), .Undef(_)) => true,
+        (.None, .None) => true,
+        (.Text(x), .Text(y)) => x == y,
+        (.Entity(x), .Entity(y)) => x == y,
+        (.Domain(x), .Domain(y)) => x == y,
+        (.Time { ns: x, .. }, .Time { ns: y, .. }) => x == y,
+        (.Day(x), .Day(y)) => x == y,
+        (.Span(x), .Span(y)) => x == y,
+        (.Space(x), .Space(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.List(x), .List(y)) => all_equal(x, y),
+        (.Tuple(x), .Tuple(y)) => all_equal(x, y),
+        (.Dict(x), .Dict(y)) => {
+            if x.len() != y.len() { return false }
+            for m in x { match b.member(m.key) { .Some(o) => if !equals(m.value, o) { return false }, .None => return false } }
+            true
+        },
+        _ => match (a.number(), b.number()) { (.Some(x), .Some(y)) => x == y, _ => false },
+    }
+}
+
+fn all_equal(x: Vec<Val>, y: Vec<Val>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if !equals(x[i], y[i]) { return false } }
+    true
+}
+
+/// How `a` and `b` are ordered, .None when Python refuses to say.
+pub fn order(a: Val, b: Val) -> Option<Ordering> {
+    match (a, b) {
+        (.Text(x), .Text(y)) => .Some(std.text.cmp(x, y)),
+        (.Int(x), .Int(y)) => .Some(x.cmp(y)),
+        (.Time { ns: x, .. }, .Time { ns: y, .. }) => .Some(x.cmp(y)),
+        (.Day(x), .Day(y)) => .Some(x.cmp(y)),
+        (.Span(x), .Span(y)) => .Some(x.cmp(y)),
+        (.List(x), .List(y)) | (.Tuple(x), .Tuple(y)) => {
+            for i in 0..x.len() {
+                if i >= y.len() { return .Some(.Greater) }
+                if !equals(x[i], y[i]) { return order(x[i], y[i]) }
+            }
+            .Some(if x.len() == y.len() { .Equal } else { .Less })
+        },
+        _ => match (a.number(), b.number()) {
+            (.Some(x), .Some(y)) => .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }),
+            _ => .None,
+        },
+    }
+}

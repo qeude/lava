@@ -1,0 +1,78 @@
+namespace lava
+
+/// "3.52 dit {..}", with nothing that changes from one run to the next.
+fn told(t: i64, kind: str, data: Val, zone: time.TimeZone) -> str {
+    let kept: Vec<Member> = []
+    for m in as_members(.Some(data.clone())) { if m.key != "run" && m.key != "run_id" { put(mut kept, m.key, m.value.clone()) } }
+    "$kind ${sorted(.Dict(kept)).json(zone)}"
+}
+
+/// Members in the order of their names, at every depth.
+fn sorted(v: Val) -> Val {
+    match v {
+        .Dict(ms) => { let out = ms.map { m => Member { key: m.key.clone(), value: sorted(m.value) } }; out.sort_by { a, b => std.text.cmp(a.key, b.key) }; .Dict(out) },
+        .List(xs) => .List(xs.map { x => sorted(x) }),
+        _ => v.clone(),
+    }
+}
+
+/// ref/automations/gold.json holds what Home Assistant did with the same automations and the same scenario (ref/automations.mjs).
+test "automations do what Home Assistant does" {
+    provide { std.sys.Host } {
+        let none = std.json.Value.parse("[]")?
+        let h = house(none)?
+        let loaded = Loaded { recipes: [], refused: [] }
+        loaded.automations(std.sys.Fs.read_text("ref/automations/automations.yaml")?, "")?
+        for r in loaded.refused { std.sys.Stdio.eprintln("refused $r") }
+        assert loaded.refused.is_empty()
+        h.adopt(move loaded.recipes)
+        h.happenings.clear()
+        h.news.clear()
+        let plan = read_json(std.sys.Fs.read_text("ref/automations/scenario.json")?)
+        let steps = as_list(plan.member("steps"))
+        let start = wall()
+        let got: Vec<(i64, str)> = []
+        let k: u64 = 0
+        // A hundredth of a second at a time, on a clock of our own.
+        for tick in 0..5900 {
+            let ms: i64 = tick.to_i64() * 10
+            let now = start + ms * 1000000
+            while k < steps.len() {
+                let one = as_list(.Some(steps[k].clone()))
+                if ((one[0].number() ?? 0.0) * 1000.0).to_i64() > ms { break }
+                k += 1
+                let what = one[1].clone()
+                let data = what.member("data") ?? .Dict([])
+                if what.member("state") is .Some(.Text(id)) {
+                    let attrs: Map<str, str> = Map.new()
+                    for m in as_members(what.member("attributes")) { attrs.insert(m.key.clone(), m.value.json(h.zone)) }
+                    let to = (what.member("to") ?? .None).show(h.zone)
+                    if h.entity(id) is .None { h.add(id, id, "", "", to, move attrs) } else { h.set(id, to, attrs, context_id(), "") }
+                } else if what.member("event") is .Some(.Text(kind)) { h.fire(kind, data.json(h.zone), "") }
+                else if what.member("call") is .Some(.Text(name)) { let p = std.text.split_once(name, ".")?; let _ = h.request(p.before, p.after, data, context_id(), "") }
+            }
+            h.think_at(now)
+            for n in std.mem.take(mut h.news) {
+                let .Bus { kind, event } = n else { continue }
+                if kind != "essai" { got.push((ms, told(ms, kind, read_json(event).member("data") ?? .None, h.zone))) }
+            }
+        }
+        let gold = as_list(.Some(read_json(std.sys.Fs.read_text("ref/automations/gold.json")?)))
+        let want: Vec<(i64, str)> = []
+        for g in gold {
+            let at = ((g.member("t") ?? .None).number() ?? 0.0) * 1000.0
+            want.push((at.to_i64(), told(0, word_at(g, "kind"), g.member("data") ?? .None, h.zone)))
+        }
+        for c in h.complaints { std.sys.Stdio.eprintln("log: $c") }
+        // Same things, each at the same time within 0.4 s. Two at the same moment may come in either order.
+        let missing: u64 = 0
+        for w in want {
+            let at: Option<u64> = .None
+            for i in 0..got.len() { if at is .None && got[i].1 == w.1 && std.num.max(got[i].0 - w.0, w.0 - got[i].0) < 400 { at = .Some(i) } }
+            if at is .Some(i) { let _ = got.remove(i)? } else { missing += 1; std.sys.Stdio.eprintln("missing ${w.0} ${w.1}") }
+        }
+        for g in got { std.sys.Stdio.eprintln("extra   ${g.0} ${g.1}") }
+        assert want.len() > 60
+        assert missing == 0 && got.is_empty()
+    }
+}

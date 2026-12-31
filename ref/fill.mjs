@@ -1,0 +1,6 @@
+// Gives a reference server the states of ENTITIES (entities.json) and a person's theme. Usage: node fill.mjs BASE USER PASS ENTITIES
+import fs from 'node:fs'; const [B,U,P,E]=process.argv.slice(2), post=async(u,x,h={})=>(await fetch(B+u,{method:'POST',body:x instanceof URLSearchParams?x:JSON.stringify(x),headers:h})).json();
+const f=await post('/auth/login_flow',{client_id:B+'/',handler:['homeassistant',null],redirect_uri:B+'/'}), r=await post('/auth/login_flow/'+f.flow_id,{client_id:B+'/',username:U,password:P});
+const {access_token}=await post('/auth/token',new URLSearchParams({grant_type:'authorization_code',code:r.result,client_id:B+'/'})), h={Authorization:'Bearer '+access_token};
+let n=0; for(const e of JSON.parse(fs.readFileSync(E))){await post('/api/states/'+e.id,{state:e.state,attributes:e.attrs},h);n++}
+const ws=new WebSocket(B.replace('http','ws')+'/api/websocket'); await new Promise(ok=>ws.onmessage=m=>{m=JSON.parse(m.data);if(m.type=='auth_required')ws.send(JSON.stringify({type:'auth',access_token}));if(m.type=='auth_ok')ws.send(JSON.stringify({id:1,type:'frontend/set_user_data',key:'theme',value:{theme:'Matériel'}}));if(m.id==1){console.log(n,'states',m.success);ok()}}); ws.close();

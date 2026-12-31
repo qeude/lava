@@ -1,0 +1,27 @@
+# Credits
+
+Lava Copyright (C) 2026 Quentin Eude. This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes with no warranty.
+
+It was written by following how these projects behave, and it carries some of their tables, names and texts:
+
+| Project | Used for | Licence |
+|---|---|---|
+| [Home Assistant Core](https://github.com/home-assistant/core) | the API, the automations, templates, history, statistics and units, the Matter tables, and recorded answers in `ref/` | Apache-2.0 |
+| [Home Assistant frontend](https://github.com/home-assistant/frontend) | the interface, which is not in this repository | Apache-2.0 |
+| [HAP-python](https://github.com/ikalchev/HAP-python) | Apple Home | Apache-2.0 |
+| [ZHA](https://github.com/zigpy/zha) | Zigbee, and recorded frames in `ref/` | Apache-2.0 |
+| [zigpy](https://github.com/zigpy/zigpy), [bellows](https://github.com/zigpy/bellows) | Zigbee and its dongle | GPL-3.0 |
+| [python-miio](https://github.com/rytilahti/python-miio) | the Xiaomi protocol | GPL-3.0 |
+| [dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) | the vacuum | MIT |
+| [meross_lan](https://github.com/krahabb/meross_lan) | the plugs | MIT |
+| [midea_ac_lan](https://github.com/wuwentao/midea_ac_lan), [midea-local](https://github.com/midea-lan/midea-local) | the air conditioner | MIT |
+| [ha-velux-active](https://github.com/Niek/ha-velux-active) | the shutters | MIT |
+| [hass-ember-mug-component](https://github.com/sopelj/hass-ember-mug-component), [python-ember-mug](https://github.com/sopelj/python-ember-mug) | the mug | MIT |
+| [govee-ble](https://github.com/Bluetooth-Devices/govee-ble) | the thermometer | Apache-2.0 |
+| [SoCo](https://github.com/SoCo/SoCo) | Sonos | MIT |
+| [freebox-api](https://github.com/hacf-fr/freebox-api) | the Freebox, and its public certificate | GPL-3.0 |
+| [matterjs-server](https://github.com/matter-js/matterjs-server) | Matter: a separate program Lava talks to | Apache-2.0 |
+| [Jinja](https://github.com/pallets/jinja) | templates | BSD-3-Clause |
+
+The licences above are those their repositories state. Names of products and companies belong to their owners.

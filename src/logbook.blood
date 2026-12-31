@@ -1,0 +1,263 @@
+/// The logbook: what happened, and what set it off.
+namespace lava
+
+/// One thing that happened, as the history keeps it: a state, or an event when `kind` has a name.
+pub struct Line {
+    row: i64 = 0, kind: str, data: str = "{}",
+    entity: str = "", state: Option<str> = .None, was: Option<str> = .None, attrs: str = "{}",
+    at: i64, changed: i64 = 0,
+    context: str, parent: str = "", user: str = "",
+}
+
+const LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// 16 bytes as the 26 characters of a context.
+pub fn show_context(b: Vec<u8>) -> str {
+    if b.len() != 16 { return "" }
+    let out: str = ""
+    // 128 bits after two zeros, five at a time.
+    for i in 0..26u64 {
+        let n: u64 = 0
+        for k in 0..5u64 {
+            let bit = i * 5 + k
+            n = n * 2 + (if bit < 2 { 0 } else { (b[(bit - 2) / 8] >> (7 - (bit - 2) % 8).to_u8() & 1).to_u64() })
+        }
+        out.push_byte(LETTERS.byte(n))
+    }
+    out
+}
+
+/// The other way; nothing when `s` is no context.
+pub fn read_context(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.len() != 26 { return out }
+    let bits: u64 = 0
+    let held: u64 = 0
+    for i in 0..26u64 {
+        let c = s.byte(i)
+        let n: u64 = 99
+        for k in 0..32u64 { if LETTERS.byte(k) == c { n = k; break } }
+        if n == 99 || i == 0 && n > 7 { return [] }
+        bits = bits * 32 + n
+        held += if i == 0 { 3 } else { 5 }
+        while held >= 8 { held -= 8; out.push((bits >> held.to_u32()).to_u8()); bits = bits & ((1u64 << held.to_u32()) - 1) }
+    }
+    out
+}
+
+fn line_of(vals: Vec<bsqlite.OwnedVal>) -> Line {
+    let at = ((num(vals[1]) ?? 0.0) * 1000000.0).to_i64()
+    let user = raw(vals[3])
+    Line { row: long(vals[0]), at: at * 1000, context: show_context(raw(vals[2])), user: if user.is_empty() { "" } else { std.enc.hex_str(user) }, parent: show_context(raw(vals[4])), kind: "" }
+}
+
+fn state_line(vals: Vec<bsqlite.OwnedVal>) -> Line {
+    let l = line_of(vals)
+    l.state = words(vals[5])
+    l.entity = words(vals[6]) ?? ""
+    l.attrs = words(vals[7]) ?? "{}"
+    l
+}
+
+fn event_line(vals: Vec<bsqlite.OwnedVal>) -> Line {
+    let l = line_of(vals)
+    l.kind = words(vals[5]) ?? "?"
+    l.data = words(vals[6]) ?? "{}"
+    l
+}
+
+const EVENT_COLUMNS: str = "select e.event_id, e.time_fired_ts, e.context_id_bin, e.context_user_id_bin, e.context_parent_id_bin, t.event_type, d.shared_data from events e left join event_types t on t.event_type_id = e.event_type_id left join event_data d on d.data_id = e.data_id"
+const STATE_COLUMNS: str = "select s.state_id, s.last_updated_ts, s.context_id_bin, s.context_user_id_bin, s.context_parent_id_bin, s.state, m.entity_id, a.shared_attrs from states s"
+const STATE_TABLES: str = " left join state_attributes a on a.attributes_id = s.attributes_id left join states_meta m on m.metadata_id = s.metadata_id"
+
+/// Which events have something to say, and for whom.
+fn told_kinds(narrow: bool) -> Vec<str> {
+    if narrow { ["automation_triggered", "script_started", "logbook_entry"] }
+    else { ["automation_triggered", "script_started", "logbook_entry", "call_service", "homeassistant_start", "homeassistant_stop", "ios.zone_entered", "ios.zone_exited", "homekit_state_change"] }
+}
+
+/// Sensors which only measure: the logbook would be full of them.
+pub fn is_measure(attrs: Map<str, str>) -> bool {
+    if attrs.contains("unit_of_measurement") || attrs.contains("state_class") { return true }
+    match attrs.lookup("device_class") { .Some(c) => !among(c, ["null", "\"\"", "\"date\"", "\"enum\"", "\"timestamp\"", "\"uptime\""]), .None => false }
+}
+
+fn always_counting(domain: str) -> bool { among(domain, ["counter", "image", "proximity"]) }
+
+fn Home.measures(h: Home, id: str) -> bool { id.starts_with("sensor.") && (match h.entity(id) { .Some(e) => is_measure(e.attrs), .None => false }) }
+
+/// The entities of the question the logbook has something to say about.
+pub fn Home.loggable(h: Home, ids: Vec<str>) -> Vec<str> { ids.filter { id => !always_counting(domain_of(id)) && !h.measures(id) } }
+
+fn Home.tell_events(h: Home, mut db: bsqlite.Database, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .At(from) = moment_at(h, v, "start_time") else { return .Bad { code: "invalid_start_time", why: "Invalid start_time" } }
+    let to: i64 = match moment_at(h, v, "end_time") { .Absent => wall(), .Wrong => return .Bad { code: "invalid_end_time", why: "Invalid end_time" }, .At(t) => t }
+    let ids = names_at(v, "entity_ids")
+    let some = !ids.is_empty()
+    ids = h.loggable(ids)
+    if from > wall() || some && ids.is_empty() || !some && !names_at(v, "device_ids").is_empty() { return .Good("[]") }
+    let all = h.events_during(mut db, from, to, ids, text_at(v, "context_id"))?
+    .Good("[${std.text.join(all, ",")}]")
+}
+
+/// The entries of a period, in order: of `ids`, of one context, or of the whole house.
+pub fn Home.events_during(h: Home, mut db: bsqlite.Database, from: i64, to: i64, ids: Vec<str>, context: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let kinds = told_kinds(!ids.is_empty()).map { k => "'$k'" }
+    let events = "$EVENT_COLUMNS where e.time_fired_ts > ?1 and e.time_fired_ts < ?2 and e.event_type_id in (select event_type_id from event_types where event_type in (${std.text.join(kinds, ",")}))"
+    let states = "$STATE_COLUMNS join states o on o.state_id = s.old_state_id$STATE_TABLES where s.last_updated_ts > ?1 and s.last_updated_ts < ?2 and s.state != o.state and (s.last_changed_ts = s.last_updated_ts or s.last_changed_ts is null) and m.entity_id not like 'counter.%' and m.entity_id not like 'image.%' and m.entity_id not like 'proximity.%' and (m.entity_id not like 'sensor.%' or a.shared_attrs not like '%\"unit_of_measurement\":%')"
+    let params: Vec<bsqlite.OwnedVal> = [.Real(instant(from)), .Real(instant(to))]
+    let lines: Vec<Line> = []
+    if !context.is_empty() {
+        let c = read_context(context)
+        if c.is_empty() { return [] }
+        params.push(.Blob(c))
+        events = "$events and e.context_id_bin = ?3"
+        states = "$states and s.context_id_bin = ?3"
+    }
+    let metas: Vec<str> = []
+    for id in ids { if meta_id(mut db, id)? is .Some(n) { metas.push("$n") } }
+    for x in db.query_params("$events order by e.time_fired_ts, e.event_id", params)?.rows {
+        let l = event_line(x.vals)
+        if ids.is_empty() || ids.contains(word_at(read_json(l.data), "entity_id")) { lines.push(move l) }
+    }
+    if ids.is_empty() { for x in db.query_params("$states order by s.last_updated_ts, s.state_id", params)?.rows { lines.push(state_line(x.vals)) } }
+    else if !metas.is_empty() { for x in db.query_params("$states and s.metadata_id in (${std.text.join(metas, ",")}) order by s.last_updated_ts, s.state_id", params)?.rows { lines.push(state_line(x.vals)) } }
+    in_order(mut lines)
+    let seen: Map<str, Line> = Map.new()
+    if !ids.is_empty() {
+        // The question is about a few entities: what set them off is looked up apart.
+        let causes: Vec<str> = []
+        for l in lines { if !causes.contains(l.context) { causes.push(l.context.clone()) } }
+        for c in causes {
+            let key: Vec<bsqlite.OwnedVal> = [.Blob(read_context(c))]
+            let around: Vec<Line> = []
+            for x in db.query_params("$EVENT_COLUMNS where e.context_id_bin = ?1", key)?.rows { around.push(event_line(x.vals)) }
+            for x in db.query_params("$STATE_COLUMNS$STATE_TABLES where s.context_id_bin = ?1", key)?.rows { around.push(state_line(x.vals)) }
+            in_order(mut around)
+            if !around.is_empty() { seen.insert(c.clone(), around[0].clone()) }
+        }
+        // Of a cause that is not about these entities only the user is told.
+        for i in 0..lines.len() {
+            let p = lines[i].parent.clone()
+            if p.is_empty() || !lines[i].user.is_empty() || seen.contains(p) { continue }
+            let key: Vec<bsqlite.OwnedVal> = [.Blob(read_context(p))]
+            for x in db.query_params("select context_user_id_bin from events where context_id_bin = ?1 and context_user_id_bin is not null union all select context_user_id_bin from states where context_id_bin = ?1 and context_user_id_bin is not null limit 1", key)?.rows { lines[i].user = std.enc.hex_str(raw(x.vals[0])) }
+        }
+    }
+    h.told_lines(lines, mut seen, ids.is_empty())
+}
+
+fn in_order(mut lines: Vec<Line>) {
+    let keyed: Vec<(u64, Line)> = []
+    for i in 0..lines.len() { keyed.push((i, lines[i].clone())) }
+    keyed.sort_by { a, b => if a.1.at < b.1.at { .Less } else if a.1.at > b.1.at { .Greater } else if a.0 < b.0 { .Less } else { .Greater } }
+    lines = keyed.map { k => k.1.clone() }
+}
+
+/// The entries these lines make. `seen` holds the first line of each context; `learn` adds to it along the way.
+pub fn Home.told_lines(h: Home, lines: Vec<Line>, mut seen: Map<str, Line>, learn: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        if learn && !seen.contains(l.context) { seen.insert(l.context.clone(), l.clone()) }
+        if l.kind == "call_service" { continue }
+        let e: Vec<Member> = []
+        if l.kind.is_empty() {
+            if h.measures(l.entity) { continue }
+            put(mut e, "state", match l.state { .Some(s) => text(s), .None => .None })
+            put(mut e, "entity_id", text(l.entity))
+            let attrs = read_json(l.attrs)
+            if attrs.member("icon") is .Some(i) { if i.truth() { put(mut e, "icon", i.clone()) } }
+            if attrs.member("event_type") is .Some(t) { put(mut e, "attributes", .Dict([Member { key: "event_type", value: t.clone() }])) }
+        } else {
+            let .Some(said) = h.describe(l) else { continue }
+            e = said
+        }
+        put(mut e, "when", .Float((l.at / 1000).to_f64() / 1000000.0))
+        if !l.user.is_empty() { put(mut e, "context_user_id", text(l.user)) }
+        // What set it off: the first of its context, or of the context before when it is itself the first.
+        let cause = seen.lookup(l.context)
+        if cause is .Some(c) { if same_line(c, l) { cause = if l.parent.is_empty() { .None } else { seen.lookup(l.parent) } } }
+        if cause is .Some(c) { if !same_line(c, l) { h.explain(mut e, c) } }
+        if l.user.is_empty() && !l.parent.is_empty() { if seen.lookup(l.parent) is .Some(p) { if !p.user.is_empty() { put(mut e, "context_user_id", text(p.user)) } } }
+        out.push(Val.Dict(e).json(h.zone))
+    }
+    out
+}
+
+fn same_line(a: Line, b: Line) -> bool { if a.row != 0 { a.row == b.row } else { b.row == 0 && a.at == b.at && a.kind == b.kind && a.entity == b.entity } }
+
+fn Home.explain(h: Home, mut e: Vec<Member>, c: Line) {
+    if c.kind.is_empty() {
+        put(mut e, "context_state", match c.state { .Some(s) => text(s), .None => .None })
+        put(mut e, "context_entity_id", text(c.entity))
+        return
+    }
+    if c.kind == "call_service" {
+        let d = read_json(c.data)
+        put(mut e, "context_domain", d.member("domain") ?? .None)
+        put(mut e, "context_service", d.member("service") ?? .None)
+        put(mut e, "context_event_type", text(c.kind))
+        return
+    }
+    if c.kind == "logbook_entry" { return }
+    let .Some(said) = h.describe(c) else { return }
+    let d: Val = .Dict(said)
+    put(mut e, "context_event_type", text(c.kind))
+    put(mut e, "context_domain", d.member("domain") ?? .None)
+    for p in [("name", "context_name"), ("message", "context_message"), ("source", "context_source"), ("entity_id", "context_entity_id")] {
+        if d.member(p.0) is .Some(x) { if x.truth() { put(mut e, p.1, x.clone()) } }
+    }
+}
+
+fn part(d: Val, key: str) -> Val { match d.member(key) { .Some(x) => x.clone(), .None => .None } }
+
+/// What an event says of itself.
+fn Home.describe(h: Home, l: Line) -> Option<Vec<Member>> {
+    let d = read_json(l.data)
+    let e: Vec<Member> = []
+    match l.kind {
+        "automation_triggered" | "script_started" => {
+            let automation = l.kind == "automation_triggered"
+            put(mut e, "name", part(d, "name"))
+            put(mut e, "message", if !automation { .Text("started") } else if d.member("source") is .Some(s) { .Text("triggered by ${s.show(h.zone)}") } else { .Text("triggered") })
+            if automation { put(mut e, "source", part(d, "source")) }
+            put(mut e, "entity_id", part(d, "entity_id"))
+            put(mut e, "context_id", text(l.context))
+            if d.member("item_id") is .Some(i) && d.member("run_id") is .Some(r) { put(mut e, "item_id", i.clone()); put(mut e, "run_id", r.clone()) }
+            put(mut e, "domain", .Text(if automation { "automation" } else { "script" }))
+        },
+        "homeassistant_start" | "homeassistant_stop" => {
+            put(mut e, "name", .Text("Home Assistant"))
+            put(mut e, "message", .Text(if l.kind == "homeassistant_start" { "started" } else { "stopped" }))
+            put(mut e, "icon", .Text("mdi:home-assistant"))
+            put(mut e, "domain", .Text("homeassistant"))
+        },
+        "ios.zone_entered" | "ios.zone_exited" => {
+            let zone = word_at(d, "zone")
+            let place = h.entity(zone)
+            let shown: str = match place { .Some(z) => attribute(z, "friendly_name") ?? zone, .None => zone }
+            let icon: str = match place { .Some(z) => attribute(z, "icon") ?? "mdi:crosshairs-gps", .None => "mdi:crosshairs-gps" }
+            put(mut e, "name", d.member("sourceDeviceName") ?? part(d, "sourceDeviceID"))
+            put(mut e, "message", .Text("${if l.kind == "ios.zone_entered" { "entered" } else { "exited" }} zone $shown"))
+            put(mut e, "icon", .Text(icon))
+            if !zone.is_empty() { put(mut e, "entity_id", text(zone)) }
+            put(mut e, "domain", .Text("mobile_app"))
+        },
+        "homekit_state_change" => {
+            let value = part(d, "value")
+            put(mut e, "name", .Text("HomeKit"))
+            put(mut e, "message", .Text("send command ${part(d, "service").show(h.zone)}${if value.truth() { " to ${value.show(h.zone)}" } else { "" }} for ${part(d, "display_name").show(h.zone)}"))
+            put(mut e, "entity_id", part(d, "entity_id"))
+            put(mut e, "domain", .Text("homekit"))
+        },
+        "logbook_entry" => {
+            let id = word_at(d, "entity_id")
+            put(mut e, "name", part(d, "name"))
+            put(mut e, "message", part(d, "message"))
+            put(mut e, "domain", if d.member("domain") is .Some(x) { x.clone() } else if id.is_empty() { .None } else { .Text(domain_of(id)) })
+            put(mut e, "entity_id", part(d, "entity_id"))
+        },
+        _ => return .None,
+    }
+    .Some(e)
+}

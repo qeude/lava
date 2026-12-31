@@ -1,0 +1,624 @@
+/// What a Matter node holds, and what Home Assistant makes of it: its devices, their entities (by the rows of matter_table.blood),
+/// and what each entity shows. Nothing here talks to anyone.
+namespace lava
+
+/// A device, as its node describes it. `via`: the bridge it hangs on.
+@derive(std.Json)
+pub struct Comer { ident: str, serial: str = "", name: str = "", maker: str = "", model: str = "", model_id: str = "", hardware: str = "", software: str = "", via: str = "", area: str = "" }
+
+/// An entity of a node. `row`: its place in MATTER_ROWS. `fixed`: what stays true of it while its device is silent.
+pub struct Entrant { unique: str, device: str, row: u64, postfix: str = "", fixed: Vec<(str, str)> = [] }
+
+/// An entity being shown. `top`: the endpoint its device is made from; `memo`: what its attributes don't say; `context`, `user`, `until`: the
+/// order whose doing its changes are, and until when; `lapse`: when to show it again.
+pub struct Fixture { unique: str, end: u64, top: u64, row: u64, memo: Map<str, str> = Map.new(), context: str = "", user: str = "", until: u64 = 0, lapse: u64 = 0 }
+
+/// Everything a node says, while it is being looked at; `attrs` by "endpoint/cluster/attribute".
+pub struct Shape { id: str, fabric: str, attrs: Map<str, Val>, ends: Vec<u64> = [], kinds: Map<u64, Vec<i64>> = Map.new(), above: Map<u64, u64> = Map.new(), clusters: Map<str, bool> = Map.new() }
+
+const ROOT_KIND: i64 = 22
+const BRIDGE_KIND: i64 = 14
+const BRIDGED_KIND: i64 = 19
+/// The name of a device that gives none.
+const KIND_NAMES: [(i64, str); 22] = [(256, "OnOffLight"), (257, "DimmableLight"), (268, "ColorTemperatureLight"), (269, "ExtendedColorLight"), (266, "OnOffPlugInUnit"), (267, "DimmablePlugInUnit"), (259, "OnOffLightSwitch"), (15, "GenericSwitch"), (21, "ContactSensor"), (67, "WaterLeakDetector"), (262, "LightSensor"), (263, "OccupancySensor"), (770, "TemperatureSensor"), (773, "PressureSensor"), (775, "HumiditySensor"), (118, "SmokeCoAlarm"), (44, "AirQualitySensor"), (10, "DoorLock"), (514, "WindowCovering"), (769, "Thermostat"), (43, "Fan"), (22, "RootNode")]
+/// The labels that name an endpoint, for the few products Home Assistant trusts: vendor/product, then the labels.
+const MATTER_LABELS: [(str, str); 11] = [("4488/259", "position"), ("4874/105", "orientation"), ("4961/1", "inovelliname,label,name,button"), ("4961/2", "label,devicetype,button"), ("4961/16", "label,name,button"),
+    ("65521/32768", "ha_entitylabel"), ("65521/32769", "ha_entitylabel"), ("65521/32770", "ha_entitylabel"), ("65522/32768", "ha_entitylabel"), ("65522/32769", "ha_entitylabel"), ("65522/32770", "ha_entitylabel")]
+/// Lamps whose slow changes don't work: vendor/product/hardware/software.
+const NO_FADE: str = " 4107/8475/v1.0/v1.0 4107/8550/v1.0/v1.0 4107/8551/v1.0/v1.0 4107/8571/v1.0/v1.0 4107/8656/v1.0/v1.0 4448/36866/V1/V1.0.0.5 4456/1011/1.0.0/2.00.00 4488/260/1.0/1.0.0 4488/514/1.0/1.0.0 4921/42/1.0/1.01.060 4921/43/1.0/1.01.060 4999/24875/1.0/27.0 4999/25057/1.0/27.0 5009/514/1.0/1.0.0 5010/769/3.0/1.0.0 5130/544/v0.4/6.7.196e9d4e08-14 5127/4232/ver_0.1/v1.00.51 5245/1412/1.0/1.0.21 "
+
+// ---- the rows ----
+
+pub fn row_kind(row: str) -> str { row[..row.find("|") ?? 0].clone() }
+/// One field of a row, "" when it has none of that name.
+pub fn of_row(row: str, name: str) -> str {
+    let mark = "|$name:"
+    let at = row.find(mark) catch { _ => return "" }
+    let from = at + mark.len()
+    row[from..std.text.find_from(row, "|", from) ?? row.len()].clone()
+}
+fn row_key(row: str) -> str { row.split("|")[1].clone() }
+fn row_has(row: str, name: str) -> bool { !of_row(row, name).is_empty() }
+fn first_need(row: str) -> str { of_row(row, "r").split(",")[0].clone() }
+fn lists(all: str, what: str) -> bool { ",$all,".contains(",$what,") }
+
+// ---- small things ----
+
+fn words_of(v: Val) -> str { v.show(time.TimeZone.utc()) }
+fn as_json(v: Val) -> str { v.json(time.TimeZone.utc()) }
+fn int_of(v: Val) -> Option<i64> { match v { .Int(i) => .Some(i), .Bool(b) => .Some(if b { 1 } else { 0 }), .Float(f) => .Some(f.to_i64()), _ => .None } }
+/// A name without its zeros and the spaces around it.
+fn clean(v: Val) -> str { if v is .Text(s) { s.replace("\0", "").trim() } else { "" } }
+pub fn hex16(n: u64) -> str { let s: str = ""; std.text.push_hex_u64_upper(mut s, n, 16); s }
+
+// ---- a node ----
+
+pub fn shape_of(node: Val, fabric: str) -> Shape {
+    let s = Shape { id: words_of(node.member("node_id") ?? .None), fabric: fabric.clone(), attrs: Map.new() }
+    for m in as_members(node.member("attributes")) {
+        let parts = m.key.split("/")
+        if parts.len() != 3 { continue }
+        let end = std.num.parse_u64(parts[0]) catch { _ => continue }
+        if !s.ends.contains(end) { s.ends.push(end) }
+        s.clusters.insert("$end/${parts[1]}", true)
+        s.attrs.insert(m.key.clone(), m.value.clone())
+    }
+    s.ends.sort()
+    for end in s.ends {
+        let kinds: Vec<i64> = []
+        for k in as_list(s.attrs.lookup("$end/29/0")) { if int_of(k.member("0") ?? .None) is .Some(n) { kinds.push(n) } }
+        s.kinds.insert(end, kinds)
+    }
+    // The parent of each endpoint: the server says it, or else it is the smallest family that lists it.
+    let parents: Map<u64, u64> = Map.new()
+    let told = as_members(node.member("endpoint_parents"))
+    for m in told { let child = std.num.parse_u64(m.key) catch { _ => continue }; if int_of(m.value) is .Some(p) { parents.insert(child, p.to_u64()) } }
+    if told.is_empty() {
+        for child in s.ends {
+            let best: u64 = 1000000
+            for end in s.ends {
+                let family = as_list(s.attrs.lookup("$end/29/3"))
+                if end != child && family.any({ x => int_of(x) == .Some(child.to_i64()) }) && family.len() < best { best = family.len(); parents.insert(child, end) }
+            }
+        }
+    }
+    // Below the root or an aggregator, a device of its own; below anything else, a part of it.
+    for child in s.ends { if parents.lookup(child) is .Some(p) { if p != 0 && p != child && !s.is_kind(p, ROOT_KIND) && !s.is_kind(p, BRIDGE_KIND) && !(s.kinds.lookup(p) ?? []).is_empty() { s.above.insert(child, p) } } }
+    s
+}
+fn Shape.is_kind(s: Shape, end: u64, kind: i64) -> bool { (s.kinds.lookup(end) ?? []).contains(kind) }
+fn Shape.at(s: Shape, path: str) -> Val { s.attrs.lookup(path) ?? .None }
+/// The endpoint that stands for the whole device `end` belongs to.
+fn Shape.top(s: Shape, end: u64) -> u64 {
+    let at = end
+    for _ in 0..32u64 { match s.above.lookup(at) { .Some(p) => at = p, .None => return at } }
+    end
+}
+fn Shape.device(s: Shape, end: u64) -> str {
+    let top = s.top(end)
+    "${s.fabric}-${hex16(std.num.parse_u64(s.id) ?? 0)}-${if s.is_kind(top, BRIDGED_KIND) { "$top" } else { "MatterNodeDevice" }}"
+}
+/// Where the endpoint's maker and product are told: its own words behind a bridge, else those of the node; "" when a bridge says nothing.
+fn Shape.about(s: Shape, end: u64) -> str {
+    let at = end
+    for _ in 0..32u64 {
+        if s.is_kind(at, BRIDGED_KIND) { return if s.clusters.contains("$at/57") { "$at/57" } else { "" } }
+        match s.above.lookup(at) { .Some(p) => at = p, .None => break }
+    }
+    "0/40"
+}
+
+/// Whether `v`, or something in it when it is a list, is `what`.
+fn holds(v: Val, what: str) -> bool {
+    let is: Val = if what == "empty" { .Text("") } else { .Int(std.num.parse_i64(what) ?? 0) }
+    if v is .List(xs) { return xs.any({ x => equals(x, is) }) }
+    equals(v, is)
+}
+
+/// Whether the entity of `row` can be on this endpoint.
+fn Shape.fits(s: Shape, row: str, end: u64, taken: Vec<str>) -> bool {
+    let needs = of_row(row, "r").split(",")
+    for p in needs { if taken.contains(p) || !s.attrs.contains("$end/$p") { return false } }
+    let about = s.about(end)
+    for (key, tag) in [("vendor", "2"), ("product", "4"), ("pname", "3")] {
+        let wanted = of_row(row, key)
+        if !wanted.is_empty() && (about.is_empty() || !lists(wanted, words_of(s.at("$about/$tag")))) { return false }
+    }
+    let kinds = s.kinds.lookup(end) ?? []
+    let wanted = of_row(row, "t")
+    if !wanted.is_empty() && !kinds.any({ k => lists(wanted, "$k") }) { return false }
+    let refused = of_row(row, "nt")
+    if kinds.any({ k => lists(refused, "$k") }) { return false }
+    if row_has(row, "aa") { for p in of_row(row, "aa").split(",") { if s.attrs.contains("$end/$p") { return false } } }
+    if row_has(row, "ac") { for c in of_row(row, "ac").split(",") { for e in s.ends { if s.clusters.contains("$e/$c") { return false } } } }
+    let cluster = needs[0].split("/")[0].clone()
+    let feature = of_row(row, "f")
+    if !feature.is_empty() && (int_of(s.at("$end/$cluster/65532")) ?? 0) & (std.num.parse_i64(feature) ?? 0) == 0 { return false }
+    let revision = int_of(s.at("$end/$cluster/65533")) ?? 0
+    if revision > 0 && (row_has(row, "rmin") && revision < (std.num.parse_i64(of_row(row, "rmin")) ?? 0) || row_has(row, "rmax") && revision > (std.num.parse_i64(of_row(row, "rmax")) ?? 0)) { return false }
+    true
+}
+/// Whether its attributes hold what it takes to show it, now.
+fn Shape.speaks(s: Shape, row: str, end: u64) -> bool {
+    let needs = of_row(row, "r").split(",")
+    if !row_has(row, "none") { for p in needs { if s.at("$end/$p") is .None { return false } } }
+    let first = s.at("$end/${needs[0]}")
+    if row_has(row, "has") && first is .List(_) && !holds(first, of_row(row, "has")) { return false }
+    if row_has(row, "isnt") && holds(first, of_row(row, "isnt")) { return false }
+    if row_has(row, "isnt2") && needs.len() > 1 && holds(s.at("$end/${needs[1]}"), of_row(row, "isnt2")) { return false }
+    true
+}
+
+/// The label a few products give an endpoint, which then ends the names of its entities.
+fn Shape.label(s: Shape, end: u64) -> str {
+    let about = s.about(end)
+    if about.is_empty() { return "" }
+    let product = "${words_of(s.at("$about/2"))}/${words_of(s.at("$about/4"))}"
+    for (which, names) in MATTER_LABELS {
+        if which != product { continue }
+        for name in names.split(",") { for path in ["65/0", "64/0"] { for l in as_list(s.attrs.lookup("$end/$path")) {
+            let value = clean(l.member("1") ?? .None)
+            if !value.is_empty() && std.text.ascii_lower_str(words_of(l.member("0") ?? .None)) == name { return value }
+        } } }
+    }
+    ""
+}
+
+/// The entities of the node, in Home Assistant's order; false for those it may have, but that show nothing for now.
+pub fn Shape.discover(s: Shape) -> Vec<(Entrant, Fixture, bool)> {
+    let out: Vec<(Entrant, Fixture, bool)> = []
+    for end in s.ends {
+        let taken: Vec<str> = []
+        let device = s.device(end)
+        for i in 0..MATTER_ROWS.len() {
+            let row = MATTER_ROWS[i]
+            if !s.fits(row, end, taken) { continue }
+            let sure = s.speaks(row, end)
+            let first = first_need(row)
+            // The same thing twice in one device: its number tells which.
+            let postfix = if s.ends.any({ e => e != end && s.attrs.contains("$e/$first") && s.device(e) == device }) { "$end" } else { "" }
+            // A thing alone of its kind goes by the name of its device, whatever its label.
+            let label = if postfix.is_empty() && row_has(row, "pk") && !row_has(row, "tk") { "" } else { s.label(end) }
+            let unique = "$device-$end-${row_key(row)}-${first.replace("/", "-")}"
+            out.push((Entrant { unique: unique.clone(), device: device.clone(), row: i, postfix: if label.is_empty() { postfix } else { label }, fixed: s.fixed(end, row) }, Fixture { unique, end, top: s.top(end), row: i }, sure))
+            if sure && !row_has(row, "multi") { for p in of_row(row, "r").split(",") { taken.push(p.clone()) } }
+        }
+    }
+    out
+}
+
+/// The devices of the node: itself, and each one it bridges.
+pub fn Shape.comers(s: Shape) -> Vec<Comer> {
+    let out: Vec<Comer> = []
+    for end in s.ends {
+        let top = s.top(end)
+        let ident = s.device(end)
+        if top != end || out.any({ c => c.ident == ident }) { continue }
+        let about = s.about(end)
+        let bridged = s.is_kind(end, BRIDGED_KIND)
+        let kind = ""
+        for e in s.ends { if kind.is_empty() && (e == end || !bridged) && s.device(e) == ident { for k in s.kinds.lookup(e) ?? [] { for (n, name) in KIND_NAMES { if n == k && k != ROOT_KIND && kind.is_empty() { kind = name.clone() } } } } }
+        let (label, product, title) = (clean(s.at("$about/5")), clean(s.at("$about/14")), clean(s.at("$about/3")))
+        let model = if !product.is_empty() { product.clone() } else if !title.is_empty() { title.clone() } else { kind.clone() }
+        let serial = words_of(s.at("$about/15"))
+        if !(s.at("$about/15") is .Text(_)) || std.text.ascii_lower_str(serial).contains("test") || bridged && serial == words_of(s.at("0/40/15")) { serial = "" }
+        let number = s.at("$about/4")
+        let maker = clean(s.at("$about/1"))
+        out.push(Comer {
+            ident, serial, name: if label.is_empty() { model.clone() } else { label }, model,
+            maker: if maker.is_empty() { clean(s.at("0/40/1")) } else { maker },
+            model_id: if bridged || (int_of(number) ?? 0) == 0 { "" } else { words_of(number) },
+            hardware: plain_text(s.at("$about/8")), software: plain_text(s.at("$about/10")),
+            via: if bridged && end != 0 { s.device(0) } else { "" }, area: s.room(end),
+        })
+    }
+    out
+}
+fn plain_text(v: Val) -> str { if v is .Text(s) { s.clone() } else { "" } }
+
+/// The room a bridge puts a device in, when it names only one.
+fn Shape.room(s: Shape, end: u64) -> str {
+    let rooms: Vec<str> = []
+    for e in s.ends { for l in as_list(s.attrs.lookup("$e/37/1")) {
+        if int_of(l.member("2") ?? .None) != .Some(1) || !as_list(l.member("3")).any({ x => s.top((int_of(x) ?? -1).to_u64()) == end }) { continue }
+        let name = clean(l.member("1") ?? .None)
+        if !name.is_empty() && !rooms.contains(name) { rooms.push(name) }
+    } }
+    if rooms.len() == 1 { rooms[0].clone() } else { "" }
+}
+
+/// The attributes an entity needs to follow, by "cluster/attribute"; the features of its cluster among them.
+fn follows(row: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let more = match row_kind(row) { "light" => "8/2,8/3,768/16394,768/16395,768/16396", "cover" => "258/65529", "lock" => "257/51,257/24,257/23,257/3", "climate" => "513/3,513/4,513/5,513/6", "fan" => "514/1,514/4,514/7,514/9", "event" => "59/2", _ => "" }
+    for list in [of_row(row, "r"), of_row(row, "o"), of_row(row, "mina"), of_row(row, "maxa"), of_row(row, "lista"), more, "${first_need(row).split("/")[0]}/65532"] {
+        for p in list.split(",") { if !p.is_empty() && !out.contains(p) { out.push(p.clone()) } }
+    }
+    out
+}
+/// What is kept of a node: the attributes its entities follow.
+pub fn Shape.kept(s: Shape, fixtures: Vec<Fixture>) -> Map<str, Val> {
+    let out: Map<str, Val> = Map.new()
+    let keep: Vec<str> = []
+    for f in fixtures {
+        for p in follows(MATTER_ROWS[f.row]) { keep.push("${f.end}/$p") }
+        keep.push("${f.end}/57/17")
+        keep.push("${f.top}/57/17")
+        keep.push("${f.end}/29/0")
+    }
+    keep.push("0/40/2")
+    keep.push("0/40/4")
+    for p in keep { if s.attrs.lookup(p) is .Some(v) { out.insert(p.clone(), v.clone()) } }
+    out
+}
+
+// ---- what does not change in an entity ----
+
+fn bits(v: Val) -> i64 { int_of(v) ?? 0 }
+
+fn Shape.fixed(s: Shape, end: u64, row: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let kind = row_kind(row)
+    for (key, field) in [("device_class", "dc"), ("unit_of_measurement", "u"), ("state_class", "sc")] { if row_has(row, field) { out.push((key.clone(), quote(of_row(row, field)))) } }
+    // The device says in what it measures the air.
+    let said = "${bits(s.at("$end/${first_need(row).split("/")[0]}/8"))}"
+    if row_has(row, "air") && !(s.at("$end/${first_need(row).split("/")[0]}/8") is .None) && lists(of_row(row, "air"), said) {
+        for p in mut out {
+            if p.0 == "unit_of_measurement" { p.1 = quote(match said { "0" => "ppm", "1" => "ppb", "3" => "mg/m³", "4" => "μg/m³", _ => "Bq/m³" }) }
+            if p.0 == "device_class" && p.1 == "\"volatile_organic_compounds_parts\"" && among(said, ["3", "4"]) { p.1 = "\"volatile_organic_compounds\"" }
+        }
+    }
+    let options = of_row(row, "opts").split(",")
+    if row_has(row, "lista") {
+        let (set, spec) = (bits(s.at("$end/${of_row(row, "lista")}")), of_row(row, "v"))
+        options = []
+        let left = set
+        let n: i64 = 0
+        while left > 0 { if left & 1 == 0 { if mapped(spec, "$n", false) is .Some(name) { options.push(name) } }; left = left >> 1; n += 1 }
+    }
+    if row_has(row, "opts") || row_has(row, "lista") { out.push(("options", listed(options))) }
+    if kind == "number" {
+        for (key, field, from) in [("min", "min", "mina"), ("max", "max", "maxa")] {
+            let own = of_row(row, field)
+            if own.is_empty() && row_has(row, from) { let v = s.at("$end/${of_row(row, from)}"); own = as_json(match of_row(row, "v") { "kelvin" => .Int(kelvin(bits(v))), "div:10" => .Float(bits(v).to_f64() / 10.0), _ => v }) }
+            if !own.is_empty() { out.push((key.clone(), own)) }
+        }
+        out.push(("step", if row_has(row, "step") { of_row(row, "step") } else { "1" }))
+        out.push(("mode", quote(of_row(row, "mode"))))
+    }
+    match kind {
+        "light" => {
+            let modes = s.light_modes(end)
+            let about = s.about(end)
+            out.push(("supported_color_modes", listed(modes)))
+            if modes.contains("color_temp") {
+                let (least, most) = (bits(s.at("$end/768/16395")), bits(s.at("$end/768/16396")))
+                out.push(("min_color_temp_kelvin", "${if most > 0 { 1000000 / most } else { 2000 }}"))
+                out.push(("max_color_temp_kelvin", "${if least > 0 { 1000000 / least } else { 6535 }}"))
+            }
+            let slow = about == "0/40" && NO_FADE.contains(" ${words_of(s.at("0/40/2"))}/${words_of(s.at("0/40/4"))}/${words_of(s.at("0/40/8")).replace(" ", "_")}/${words_of(s.at("0/40/10")).replace(" ", "_")} ")
+            out.push(("supported_features", if slow || modes[0] == "onoff" { "0" } else { "32" }))
+        },
+        "cover" => {
+            let (has, can) = (bits(s.at("$end/258/65532")), s.at("$end/258/65529"))
+            let tilt_only = has & 2 != 0 && has & 1 == 0
+            let features: i64 = if tilt_only { 112 } else { 11 }
+            if !tilt_only && holds(can, "5") { features = features | 4 }
+            if has & 2 != 0 && holds(can, "8") { features = features | 128 }
+            let class = match int_of(s.at("$end/258/0")) ?? -1 { 0 | 1 | 2 | 3 => "shade", 4 => "curtain", 5 => "awning", 6 => "shutter", 7 | 8 => "blind", _ => "" }
+            // A Wago module set as a roller shutter still speaks of slats.
+            if int_of(s.at("$end/258/355729413")) == .Some(0) { class = "shutter"; features = features & 15 }
+            if !class.is_empty() { out.push(("device_class", quote(class))) }
+            if features & 240 != 0 { out.push(("open_tilt_position", "100")); out.push(("closed_tilt_positions", "[0]")) }
+            out.push(("supported_features", "$features"))
+        },
+        "lock" => out.push(("supported_features", if bits(s.at("$end/257/65532")) & 4096 != 0 { "1" } else { "0" })),
+        "climate" => {
+            let has = bits(s.at("$end/513/65532"))
+            let modes = s.climate_modes(end)
+            let single = single_setpoint(bits(s.at("0/40/2")), bits(s.at("0/40/4")))
+            out.push(("hvac_modes", listed(modes)))
+            out.push(("temperature_unit", "\"°C\""))
+            let (_, shown) = Fixture { unique: "", end, top: end, row: MATTER_ROWS.find_index({ r => r == row }) ?? 0 }.climate(s.attrs)
+            for p in shown { if p.0 == "min_temp" || p.0 == "max_temp" { out.push(p.clone()) } }
+            out.push(("supported_features", "${257i64 + (if has & 32 != 0 && !single { 2 } else { 0 }) + (if has & 256 != 0 { 16 } else { 0 }) + (if modes.len() > 1 { 128 } else { 0 })}"))
+        },
+        "fan" => {
+            let has = bits(s.at("$end/514/65532"))
+            let presets = fan_presets(bits(s.at("$end/514/1")), has, bits(s.at("$end/514/9")))
+            if !presets.is_empty() { out.push(("preset_modes", listed(presets))) }
+            out.push(("supported_features", "${49i64 + (if has & 4 != 0 { 2 } else { 0 }) + (if has & 32 != 0 { 4 } else { 0 }) + (if presets.is_empty() { 0 } else { 8 })}"))
+        },
+        "event" => {
+            out.push(("event_types", listed(event_types(bits(s.at("$end/59/65532")), bits(s.at("$end/59/2"))))))
+        },
+        _ => (),
+    }
+    out
+}
+
+fn event_types(has: i64, most: i64) -> Vec<str> {
+    let types: Vec<str> = []
+    if has & 1 != 0 { types.push("switch_latched") }
+    else if has & 16 != 0 { for n in 0..std.num.min(if most > 0 { most } else { 2 }, 8) { types.push("multi_press_${n + 1}") } }
+    else if has & 2 != 0 { types.push("initial_press"); if has & 4 != 0 { types.push("short_release") } }
+    if has & 8 != 0 { types.push("long_press"); types.push("long_release") }
+    types
+}
+/// What a lamp can be set by, from what its colours can do (0 when it has none).
+fn lamp_modes(can: i64, bright: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if can & 16 != 0 { out.push("color_temp") }
+    if can & 1 != 0 { out.push("hs") }
+    if can & 8 != 0 { out.push("xy") }
+    if out.is_empty() { out.push(if bright { "brightness" } else { "onoff" }) }
+    out
+}
+/// One that is only on or off may hold a level all the same.
+fn Shape.light_modes(s: Shape, end: u64) -> Vec<str> { lamp_modes(if s.attrs.contains("$end/768/8") { bits(s.at("$end/768/16394")) } else { 0 }, s.attrs.contains("$end/8/0") && (s.kinds.lookup(end) ?? []) != [256]) }
+fn single_setpoint(vendor: i64, product: i64) -> bool { vendor == 0x1209 && (product >= 0x8000 && product <= 0x800e || product >= 0x8010 && product <= 0x8014 || product >= 0x8020 && product <= 0x8029) }
+fn Shape.climate_modes(s: Shape, end: u64) -> Vec<str> {
+    let has = bits(s.at("$end/513/65532"))
+    let (vendor, product) = (bits(s.at("0/40/2")), bits(s.at("0/40/4")))
+    let dry = single_setpoint(vendor, product) || vendor == 1 && (product == 0x108 || product == 0x10a || product == 0x13f) || vendor == 0x118c && product == 0x2022 || vendor == 0x138c && (product == 0x101 || product == 0x3601)
+    let out: Vec<str> = ["off"]
+    if has & 1 != 0 { out.push("heat") }
+    if has & 2 != 0 { out.push("cool") }
+    if dry { out.push("dry") }
+    if dry || vendor == 0x131a && product == 0x1000 { out.push("fan_only") }
+    if has & 32 != 0 { out.push("heat_cool") }
+    out
+}
+fn fan_presets(sequence: i64, has: i64, wind: i64) -> Vec<str> {
+    let list = match sequence { 0 => "low,medium,high", 1 => "low,high", 2 => "low,medium,high,auto", 3 => "low,high,auto", 4 => "high,auto", 5 => "high", _ => "" }
+    let out: Vec<str> = if list.is_empty() { [] } else { list.split(",") }
+    if has & 8 != 0 { if wind & 2 != 0 { out.push("natural_wind") }; if wind & 1 != 0 { out.push("sleep_wind") } }
+    out
+}
+
+// ---- values ----
+
+fn kelvin(mired: i64) -> i64 { if mired <= 0 { 0 } else { 1000000 / mired } }
+fn tidy_round(x: f64, digits: f64) -> f64 { std.f64.round_ties_even(x * digits) / digits }
+
+/// "map:0=low,1=high": the word for a value, or the value for a word when `back`.
+fn mapped(spec: str, x: str, back: bool) -> Option<str> {
+    if !spec.starts_with("map:") { return .None }
+    let pairs = spec[4..].clone()
+    for p in pairs.split(",") { let w = p.split("="); if w.len() == 2 && w[if back { 1u64 } else { 0u64 }] == x { return .Some(w[if back { 0u64 } else { 1u64 }].clone()) } }
+    .None
+}
+
+/// The value of an entity made from one attribute, as its row says to read it. `now`: seconds since 1970.
+pub fn read_as(row: str, values: Map<str, Val>, end: u64, now: i64) -> Val {
+    let needs = of_row(row, "r").split(",")
+    let v = values.lookup("$end/${needs[0]}") ?? .None
+    let how = of_row(row, "v")
+    if how.starts_with("map:") {
+        let .Some(w) = mapped(how, if v is .None { "null" } else { words_of(v) }, false) else { return .None }
+        return if w == "true" || w == "false" { .Bool(w == "true") } else { .Text(w) }
+    }
+    if how.ends_with(";null=255") && v is .None { return .Int(255) }
+    if how == "kelvin" { return .Int(kelvin(bits(v))) }
+    if how == "energy" { v = v.member("0") ?? .None }
+    if v is .None { return .None }
+    let n = v.number() ?? 0.0
+    let i = bits(v)
+    let by = of_row(row, "x")
+    if !by.is_empty() { return .Float(n / (parse_float(by) ?? 1.0)) }
+    if how.starts_with("div:") { return .Float(n / (parse_float(how[4..]) ?? 1.0)) }
+    if how.starts_with("bit:") { return .Bool(i & (std.num.parse_i64(how[4..]) ?? 0) != 0) }
+    if how.starts_with("nobit:") { return .Bool(i & (std.num.parse_i64(how[6..]) ?? 0) == 0) }
+    if how.starts_with("is:") { return .Bool("$i" == how[3..]) }
+    let zero = 0.0
+    match how {
+        "yes" => .Bool(v.truth()),
+        "no" => .Bool(!v.truth()),
+        "lux" => .Float(if n == zero { 0.0 } else { tidy_round(std.f64.pow(10.0, (n - 1.0) / 10000.0), 10.0) }),
+        "half" => .Int(i / 2),
+        "plus" => .Int(i + 1),
+        "open" => .Int(std.f64.round_ties_even((10000.0 - n) / 100.0).to_i64()),
+        "epoch" => .Text(utc_moment(i)),
+        "y2k" => .Text(utc_moment(std.num.min(i, MAX_SECONDS) + 946684800)),
+        "uptime" => .Text(utc_moment(now - std.num.clamp(i, 0, MAX_SECONDS))),
+        "ratio" => {
+            let (b, c) = ((values.lookup("$end/${needs[1]}") ?? .None).number() ?? 0.0, (values.lookup("$end/${needs[2]}") ?? .None).number() ?? 0.0)
+            if b == zero || c == zero { .None } else { .Float(tidy_round(n / b * c, 100.0)) }
+        },
+        _ => v,
+    }
+}
+fn utc_moment(seconds: i64) -> str { show_time(time.TimeZone.utc(), ns_of(seconds), 0, "T") }
+
+/// What to write so that an entity shows `x`, in JSON; none when that can't be.
+pub fn write_as(row: str, x: Val) -> Option<str> {
+    let how = of_row(row, "v")
+    if how.starts_with("map:") { return mapped(how, words_of(x), true) }
+    let .Some(n) = x.number() else { return .None }
+    if how.ends_with(";null=255") && n == 255.0 { return .Some("null") }
+    if how.starts_with("div:") { return .Some("${std.f64.round_ties_even(n * (parse_float(how[4..]) ?? 1.0)).to_i64()}") }
+    match how {
+        "kelvin" => .Some(if n < 1.0 { "null" } else { "${std.num.min((1000000.0 / n).to_i64(), 65279)}" }),
+        "plus" => .Some("${n.to_i64() - 1}"),
+        _ => .Some("${n.to_i64()}"),
+    }
+}
+
+// ---- what an entity shows ----
+
+fn Fixture.at(f: Fixture, values: Map<str, Val>, path: str) -> Val { values.lookup("${f.end}/$path") ?? .None }
+/// A device behind a bridge may be out of reach while the bridge is not.
+pub fn Fixture.reachable(f: Fixture, values: Map<str, Val>) -> bool { for e in [f.end, f.top] { if values.lookup("$e/57/17") is .Some(v) { if !(v is .None) && !v.truth() { return false } } }; true }
+
+fn state_of(v: Val) -> str { match v { .None => "unknown", .Bool(b) => if b { "on" } else { "off" }, _ => words_of(v) } }
+fn hundredth(v: Val) -> str { match v.number() { .Some(n) => as_json(.Float(n / 100.0)), .None => "null" } }
+
+/// The state of an entity and the attributes that change with it.
+pub fn Fixture.shows(f: Fixture, values: Map<str, Val>, now: i64) -> (str, Vec<(str, str)>) {
+    let row = MATTER_ROWS[f.row]
+    match row_kind(row) {
+        "light" => f.light(values), "cover" => f.cover(values), "lock" => f.lock(values), "climate" => f.climate(values), "fan" => f.fan(values),
+        // What was pressed, and when, is not in the attributes.
+        "button" | "event" => ("back", []),
+        "switch" => {
+            let v = f.at(values, first_need(row))
+            if row_has(row, "mask") { return (if v is .None { "unknown" } else if bits(v) & (std.num.parse_i64(of_row(row, "mask")) ?? 0) != 0 { "on" } else { "off" }, []) }
+            if row_has(row, "inv") { return (if v.truth() { "off" } else { "on" }, []) }
+            (state_of(read_as(row, values, f.end, now)), [])
+        },
+        _ => (state_of(read_as(row, values, f.end, now)), []),
+    }
+}
+
+fn level_range(values: Map<str, Val>, end: u64) -> (f64, f64) {
+    let (low, high) = (bits(values.lookup("$end/8/2") ?? .None), bits(values.lookup("$end/8/3") ?? .None))
+    if low <= 0 { low = 1 }
+    if high <= 0 { high = 254 }
+    if high <= low { (1.0, 254.0) } else { (low.to_f64(), high.to_f64()) }
+}
+fn Fixture.light_modes(f: Fixture, values: Map<str, Val>) -> Vec<str> {
+    let kinds = as_list(values.lookup("${f.end}/29/0"))
+    let only_on = kinds.len() == 1 && int_of(kinds[0].member("0") ?? .None) == .Some(256)
+    lamp_modes(if values.contains("${f.end}/768/8") { bits(f.at(values, "768/16394")) } else { 0 }, values.contains("${f.end}/8/0") && !only_on)
+}
+fn Fixture.light(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
+    let modes = f.light_modes(values)
+    let on = f.at(values, "6/0")
+    let lit = on.truth()
+    let more: Vec<(str, str)> = []
+    let coloured = modes.contains("hs") || modes.contains("xy")
+    let warm = modes.contains("color_temp")
+    let mode = if coloured { match int_of(f.at(values, "768/8")) ?? -1 { 0 => "hs", 1 => "xy", 2 => "color_temp", _ => "unknown" } } else { modes[0] }
+    more.push(("color_mode", if lit { quote(mode) } else { "null" }))
+    if modes[0] != "onoff" {
+        let level = f.at(values, "8/0").number()
+        let (low, high) = level_range(values, f.end)
+        more.push(("brightness", if lit { match level { .Some(l) => "${std.f64.round_ties_even((l - low) * 255.0 / (high - low)).to_i64()}", .None => "null" } } else { "null" }))
+    }
+    let k = if mode == "color_temp" { kelvin(bits(f.at(values, "768/7"))) } else { 0 }
+    if warm { more.push(("color_temp_kelvin", if lit && k > 0 { "$k" } else { "null" })) }
+    if !coloured && !warm { return (state_of(on), more) }
+    let (hs, rgb, xy) = ("null", "null", "null")
+    let a = f.at(values, if mode == "hs" { "768/0" } else { "768/3" }).number()
+    let b = f.at(values, if mode == "hs" { "768/1" } else { "768/4" }).number()
+    if lit && k > 0 {
+        let (r, g, u) = white_at(k)
+        let (hue, sat) = hue_of(r, g, u)
+        let (red, green, blue) = rgb_of(hue, sat)
+        hs = two_floats(hue, sat); rgb = "[$red,$green,$blue]"; xy = color_ways(red, green, blue).1
+    } else if lit && a is .Some(x) && b is .Some(y) && mode == "hs" {
+        let (hue, sat) = (x * 360.0 / 254.0, y * 100.0 / 254.0)
+        let (red, green, blue) = rgb_of(hue, sat)
+        hs = two_floats(thousandth(hue), thousandth(sat)); rgb = "[$red,$green,$blue]"; xy = color_ways(red, green, blue).1
+    } else if lit && a is .Some(x) && b is .Some(y) && mode == "xy" {
+        let (red, green, blue) = rgb_at(x / 65536.0, y / 65536.0)
+        hs = color_ways(red, green, blue).0; rgb = "[$red,$green,$blue]"; xy = two_floats(tidy_round(x / 65536.0, 1000000.0), tidy_round(y / 65536.0, 1000000.0))
+    }
+    more.push(("hs_color", hs))
+    more.push(("rgb_color", rgb))
+    more.push(("xy_color", xy))
+    (state_of(on), more)
+}
+
+/// Whether a cover is where it was sent, on every side it can move; none when that can't be told.
+fn Fixture.arrived(f: Fixture, values: Map<str, Val>) -> Option<bool> {
+    let has = bits(f.at(values, "258/65532"))
+    let known: Option<bool> = .None
+    let sides: [(i64, i64, str, str); 2] = [(1, 4, "258/14", "258/11"), (2, 16, "258/15", "258/12")]
+    for (can, tells, at, to) in sides {
+        if has & can == 0 { continue }
+        let (here, there) = (int_of(f.at(values, at)), int_of(f.at(values, to)))
+        if has & tells == 0 || here is .None || there is .None { return .None }
+        if here != there { return .Some(false) }
+        known = .Some(true)
+    }
+    known
+}
+fn openness(v: Val) -> Option<i64> { match v.number() { .Some(n) => .Some(100 - std.f64.floor(n / 100.0).to_i64()), .None => .None } }
+fn Fixture.cover(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
+    let has = bits(f.at(values, "258/65532"))
+    let tilt_only = has & 2 != 0 && has & 1 == 0
+    let at: Option<i64> = if tilt_only { .None } else { openness(f.at(values, "258/14")) }
+    let tilt: Option<i64> = if int_of(f.at(values, "258/355729413")) == .Some(0) { .None } else { openness(f.at(values, "258/15")) }
+    let rests = if tilt_only { tilt } else { at }
+    let way = bits(f.at(values, "258/10")) & 3
+    if f.arrived(values) == .Some(true) { way = 0 }
+    let state = match way { 1 => "opening", 2 => "closing", _ => match rests { .Some(p) => if p == 0 { "closed" } else { "open" }, .None => "unknown" } }
+    (state, [("is_closed", match rests { .Some(p) => "${p == 0}", .None => "null" }), ("current_position", place_json(at)), ("current_tilt_position", place_json(tilt))])
+}
+fn place_json(p: Option<i64>) -> str { match p { .Some(n) => "$n", .None => "" } }
+
+fn Fixture.lock(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
+    let more: Vec<(str, str)> = [("changed_by", quote(f.memo.lookup("by") ?? "Unknown"))]
+    if f.at(values, "257/51").truth() { more.push(("code_format", quote("^\\d{${bits(f.at(values, "257/24"))},${bits(f.at(values, "257/23"))}}$"))) }
+    let doing = f.memo.lookup("doing") ?? ""
+    (if !doing.is_empty() { doing } else { match int_of(f.at(values, "257/0")) ?? -1 { 0 | 2 => "unlocked", 1 => "locked", 3 => "open", _ => "unknown" } }, more)
+}
+
+fn Fixture.preset_names(f: Fixture, values: Map<str, Val>) -> Vec<(str, Val)> {
+    let out: Vec<(str, Val)> = []
+    let all = as_list(values.lookup("${f.end}/513/80"))
+    for i in 0..all.len() {
+        let name = match bits(all[i].member("1") ?? .None) { 1 => "home", 2 => "away", 3 => "sleep", 4 => "wake", 5 => "vacation", 6 => "going_to_sleep", _ => clean(all[i].member("2") ?? .None) }
+        let n = i + 1
+        while name.is_empty() { if !out.any({ p => p.0 == "Preset$n" }) { name = "Preset$n" }; n += 1 }
+        out.retain({ p => p.0 != name })
+        out.push((name, all[i].member("0") ?? .None))
+    }
+    out.push(("none", .None))
+    out
+}
+fn system_mode(v: Val) -> str { match int_of(v) ?? 0 { 1 => "heat_cool", 3 | 6 => "cool", 4 | 5 => "heat", 7 => "fan_only", 8 => "dry", _ => "off" } }
+fn Fixture.is_dark(f: Fixture, values: Map<str, Val>) -> bool { f.at(values, "6/0") is .Bool(b) && !b }
+fn Fixture.climate(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
+    let has = bits(f.at(values, "513/65532"))
+    let dark = f.is_dark(values)
+    let mode = if dark { "off" } else { system_mode(f.at(values, "513/28")) }
+    let more: Vec<(str, str)> = [("current_temperature", hundredth(f.at(values, "513/0")))]
+    let humidity = f.at(values, "1029/0")
+    more.push(("current_humidity", if humidity is .None { "" } else { hundredth(humidity) }))
+    let range = has & 32 != 0 && !single_setpoint(bits(values.lookup("0/40/2") ?? .None), bits(values.lookup("0/40/4") ?? .None))
+    let both = range && mode == "heat_cool"
+    more.push(("temperature", if both { "null" } else { hundredth(f.at(values, if mode == "cool" { "513/17" } else { "513/18" })) }))
+    if range {
+        more.push(("target_temp_high", if both { hundredth(f.at(values, "513/17")) } else { "null" }))
+        more.push(("target_temp_low", if both { hundredth(f.at(values, "513/18")) } else { "null" }))
+    }
+    let least = hundredth(f.at(values, if mode == "cool" { "513/5" } else { "513/3" }))
+    let most = hundredth(f.at(values, if mode == "cool" || mode == "heat_cool" { "513/6" } else { "513/4" }))
+    more.push(("min_temp", if least == "null" { "7.0" } else { least }))
+    more.push(("max_temp", if most == "null" { "35.0" } else { most }))
+    let running = int_of(f.at(values, "513/41"))
+    let action = if dark { "" } else { match running { .Some(r) => if r & 9 != 0 { "heating" } else if r & 18 != 0 { "cooling" } else if r & 100 != 0 { "fan" } else if r == 0 && mode != "off" { "idle" } else { "off" }, .None => "" } }
+    more.push(("hvac_action", if action.is_empty() { "" } else { quote(action) }))
+    if has & 256 != 0 {
+        let presets = f.preset_names(values)
+        let active = f.at(values, "513/78")
+        let name = "none"
+        for p in presets { if equals(p.1, active) { name = p.0.clone(); break } }
+        more.push(("preset_modes", listed(presets.map { p => p.0.clone() })))
+        more.push(("preset_mode", quote(name)))
+    }
+    (mode, more)
+}
+
+fn Fixture.fan(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
+    let has = bits(f.at(values, "514/65532"))
+    let most = bits(f.at(values, "514/4"))
+    let more: Vec<(str, str)> = [("percentage_step", as_json(.Float(100.0 / (if has & 1 != 0 && most > 0 { most.to_f64() } else { 100.0 }))))]
+    if has & 32 != 0 { more.push(("direction", if int_of(f.at(values, "514/11")) == .Some(1) { "\"reverse\"" } else { "\"forward\"" })) }
+    if has & 4 != 0 { more.push(("oscillating", "${int_of(f.at(values, "514/8")) != .Some(0)}")) }
+    let (percent, preset) = f.breeze(values)
+    more.push(("percentage", match percent { .Some(p) => "$p", .None => "null" }))
+    more.push(("preset_mode", if preset.is_empty() { "null" } else { quote(preset) }))
+    (if !preset.is_empty() || percent is .Some(p) && p > 0 { "on" } else { "off" }, more)
+}
+/// The speed of a fan and what it is set to.
+fn Fixture.breeze(f: Fixture, values: Map<str, Val>) -> (Option<i64>, str) {
+    let mode = int_of(f.at(values, "514/0")) ?? -1
+    if f.is_dark(values) || mode == 0 { return (.Some(0), "") }
+    let now = int_of(f.at(values, "514/3"))
+    if now == .Some(255) { now = .None }
+    let wind = if bits(f.at(values, "514/65532")) & 8 != 0 { bits(f.at(values, "514/10")) & bits(f.at(values, "514/9")) } else { 0 }
+    (now, if wind & 2 != 0 { "natural_wind" } else if wind & 1 != 0 { "sleep_wind" } else { match mode { 1 => "low", 2 => "medium", 3 => "high", 5 => "auto", _ => "" } })
+}

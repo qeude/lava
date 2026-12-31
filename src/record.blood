@@ -1,0 +1,232 @@
+/// Writes the history, a batch every few seconds, and throws away what is older than ten days.
+namespace lava
+
+const KEEP_DAYS: i64 = 10
+const MOST_LINES: u64 = 20000
+
+/// Attributes the history leaves out: they are long, or say nothing about the past.
+fn left_out(domain: str, name: str) -> bool {
+    if among(name, ["attribution", "restored", "supported_features"]) { return true }
+    match domain {
+        "automation" => among(name, ["current", "id", "last_triggered", "max", "mode"]),
+        "calendar" => among(name, ["description"]),
+        "camera" => among(name, ["access_token", "entity_picture"]),
+        "climate" => among(name, ["fan_modes", "hvac_modes", "max_humidity", "max_temp", "min_humidity", "min_temp", "preset_modes", "swing_modes", "target_humidity_step", "target_temp_step"]),
+        "cover" => among(name, ["closed_tilt_positions", "open_tilt_position", "supported_speeds", "tilt_end_angle", "tilt_start_angle"]),
+        "event" => among(name, ["event_types"]),
+        "fan" => among(name, ["preset_modes"]),
+        "group" => among(name, ["auto", "entity_id", "group_entities", "order"]),
+        "humidifier" => among(name, ["available_modes", "max_humidity", "min_humidity", "target_humidity_step"]),
+        "image" => among(name, ["access_token", "entity_picture"]),
+        "input_boolean" => among(name, ["editable"]),
+        "input_button" => among(name, ["editable"]),
+        "input_datetime" => among(name, ["editable", "has_date", "has_time"]),
+        "input_number" => among(name, ["editable", "max", "min", "mode", "step"]),
+        "input_select" => among(name, ["editable"]),
+        "input_text" => among(name, ["editable", "max", "min", "mode", "pattern"]),
+        "light" => among(name, ["brightness", "color_mode", "color_temp_kelvin", "effect", "effect_list", "hs_color", "max_color_temp_kelvin", "min_color_temp_kelvin", "rgb_color", "rgbw_color", "rgbww_color", "supported_color_modes", "xy_color"]),
+        "media_player" => among(name, ["entity_picture", "entity_picture_local", "media_position", "media_position_updated_at", "sound_mode_list", "source_list"]),
+        "number" => among(name, ["max", "min", "mode", "step"]),
+        "person" => among(name, ["device_trackers"]),
+        "schedule" => among(name, ["editable", "next_event"]),
+        "script" => among(name, ["current", "last_action", "last_triggered", "max", "mode"]),
+        "select" => among(name, ["options"]),
+        "sensor" => among(name, ["options"]),
+        "siren" => among(name, ["available_tones"]),
+        "sun" => among(name, ["azimuth", "elevation", "next_dawn", "next_dusk", "next_midnight", "next_noon", "next_rising", "next_setting", "rising"]),
+        "tag" => among(name, ["tag_id"]),
+        "text" => among(name, ["max", "min", "mode", "pattern"]),
+        "update" => among(name, ["display_precision", "entity_picture", "in_progress", "release_summary", "update_percentage"]),
+        "vacuum" => among(name, ["fan_speed_list"]),
+        "water_heater" => among(name, ["max_temp", "min_temp", "operation_list", "target_temp_step"]),
+        _ => false,
+    }
+}
+
+fn kept_attributes(e: Entity) -> str {
+    let kept: Map<str, str> = Map.new()
+    let domain = domain_of(e.id)
+    e.attrs.for_each({ k, v => if !left_out(domain, k) { kept.insert(k.clone(), v.clone()) } })
+    object(kept)
+}
+
+/// The state of an entity as a line of the history. `was` is none for a new entity.
+pub fn line_of_state(e: Entity, was: Option<str>) -> Line {
+    let c = split_context(e.context)
+    Line { kind: "", entity: e.id.clone(), state: .Some(e.state.clone()), was: was.clone(), attrs: kept_attributes(e), at: e.updated, changed: e.changed, context: c.0, parent: c.1, user: e.by.clone() }
+}
+
+/// A context travels as its name, or as "name/parent" when another set it off.
+pub fn split_context(c: str) -> (str, str) { let p = std.text.split_once(c, "/") catch { _ => return (c.clone(), "") }; (p.before, p.after) }
+
+pub fn Home.note(mut h: Home, move l: Line) { if h.recording && h.lines.len() < MOST_LINES { h.lines.push(move l) } }
+
+/// FNV-1a over 32 bits, by which the database finds what it already has.
+pub fn fnv(s: str) -> i64 {
+    let x: u64 = 2166136261
+    for i in 0..s.len() { x = ((x ^ s.byte(i).to_u64()) * 16777619) & 0xffffffff }
+    x.to_i64()
+}
+
+fn blob(b: Vec<u8>) -> bsqlite.OwnedVal { if b.is_empty() { .Null } else { .Blob(b.clone()) } }
+fn user_bytes(user: str) -> Vec<u8> {
+    let room: Vec<u8> = Vec.zeroed_u8(16)
+    if user.len() != 32 { return [] }
+    let n = std.enc.hex_decode(user, mut room) catch { _ => return [] }
+    if n == 16 { room } else { [] }
+}
+
+/// The row of `table` which holds this text; a new one when there is none.
+fn shared_row(mut db: bsqlite.Database, table: str, id: str, column: str, s: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hash = fnv(s)
+    for x in db.query_params("select $id, $column from $table where hash = ?1", [.Int(hash)])?.rows { if words(x.vals[1]) == .Some(s.clone()) { return long(x.vals[0]) } }
+    let _ = db.exec_params("insert into $table (hash, $column) values (?1, ?2)", [.Int(hash), mark(s)])?
+    db.last_insert_rowid()
+}
+
+fn named_row(mut db: bsqlite.Database, table: str, id: str, column: str, s: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params("select $id from $table where $column = ?1", [mark(s)])?
+    if r.len() > 0 { return long(r.rows[0].vals[0]) }
+    let _ = db.exec_params("insert into $table ($column) values (?1)", [mark(s)])?
+    db.last_insert_rowid()
+}
+
+fn write_line(mut db: bsqlite.Database, l: Line) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at = instant(l.at / 1000 * 1000)
+    let context = blob(read_context(l.context))
+    let parent = blob(read_context(l.parent))
+    let user = blob(user_bytes(l.user))
+    if !l.kind.is_empty() {
+        let kind = named_row(mut db, "event_types", "event_type_id", "event_type", l.kind)?
+        let data: bsqlite.OwnedVal = if l.data == "{}" { .Null } else { .Int(shared_row(mut db, "event_data", "data_id", "shared_data", l.data)?) }
+        let _ = db.exec_params("insert into events (origin_idx, time_fired_ts, data_id, context_id_bin, context_user_id_bin, context_parent_id_bin, event_type_id) values (0, ?1, ?2, ?3, ?4, ?5, ?6)", [.Real(at), data, context, user, parent, .Int(kind)])?
+        return
+    }
+    let meta = named_row(mut db, "states_meta", "metadata_id", "entity_id", l.entity)?
+    let old: bsqlite.OwnedVal = .Null
+    if l.was is .Some(_) {
+        let r = db.query_params("select state_id from states where metadata_id = ?1 order by last_updated_ts desc limit 1", [.Int(meta)])?
+        if r.len() > 0 { old = .Int(long(r.rows[0].vals[0])) }
+    }
+    let attrs = shared_row(mut db, "state_attributes", "attributes_id", "shared_attrs", l.attrs)?
+    let changed: bsqlite.OwnedVal = if l.changed == l.at { .Null } else { .Real(instant(l.changed / 1000 * 1000)) }
+    let state: bsqlite.OwnedVal = match l.state { .Some(s) => mark(s), .None => .Null }
+    let _ = db.exec_params("insert into states (state, last_changed_ts, last_updated_ts, old_state_id, attributes_id, origin_idx, context_id_bin, context_user_id_bin, context_parent_id_bin, metadata_id) values (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)", [state, changed, .Real(at), old, .Int(attrs), context, user, parent, .Int(meta)])?
+}
+
+/// Runs `body` in one transaction on the history; it gives what went wrong, or nothing. What goes wrong is said once an hour, not at every try.
+/// "Trusted": the file is only ever written here or by Home Assistant. Otherwise each opening reads the whole table again before its first write.
+pub fn Home.in_book(mut h: Home, body: (mut bsqlite.Database) -> str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = bsqlite.Database.open_rw_trusted("${h.dir}/$BOOK") catch { e => { h.book_trouble("$e"); return false } }
+    let good = try {
+        let _ = db.exec("pragma cache_size = -1000")?
+        let _ = db.exec("begin immediate")?
+        let why = body(mut db)
+        if why.is_empty() { let _ = db.exec("commit")? } else { h.book_trouble(why) }
+        why.is_empty()
+    } catch { e => { h.book_trouble("$e"); false } }
+    if !good && db.is_in_transaction() { try { let _ = db.exec("rollback")? } catch { _ => () } }
+    db.close()
+    good
+}
+
+fn Home.book_trouble(mut h: Home, why: str) needs { std.sys.Clock } {
+    if h.troubled != 0 && seconds() - h.troubled < 3600 { return }
+    h.troubled = seconds()
+    h.complain("history", "can't write it: $why")
+}
+
+/// Writes what happened since the last time.
+pub fn Home.write_down(mut h: Home) needs { std.sys.Fs, std.sys.Clock } {
+    if h.lines.is_empty() { return }
+    let lines = std.mem.take(mut h.lines)
+    let good = h.in_book({ mut db => try { for l in lines { write_line(mut db, l)? }; "" } catch { e => "$e" } })
+    // Kept for the next try, before what came since.
+    if !good { for l in std.mem.take(mut h.lines) { lines.push(l.clone()) }; h.lines = move lines }
+}
+
+pub fn stamp_text(ns: i64) -> str { iso(ns)[..26].clone().replace("T", " ") }
+
+/// Opens the history for a new run: makes it when there is none.
+pub fn Home.open_book(mut h: Home) needs { std.sys.Fs, std.sys.Clock } {
+    let path = "${h.dir}/$BOOK"
+    let new = !(std.sys.Fs.exists(path) catch { _ => false })
+    let now = stamp_text(wall())
+    // The states the history does not know: all of a new one, or what a crash kept from being written.
+    let states = h.saved.entities.map { e => line_of_state(e, .None) }
+    h.recording = h.in_book({ mut db => try {
+        if new { for i in 0..SCHEMA.len() { let _ = db.exec(SCHEMA[i])? } }
+        let _ = db.exec_params("update recorder_runs set \"end\" = ?1, closed_incorrect = 1 where \"end\" is null", [mark(now)])?
+        let _ = db.exec_params("insert into recorder_runs (start, closed_incorrect, created) values (?1, 0, ?1)", [mark(now)])?
+        for l in states {
+            let known = false
+            if meta_id(mut db, l.entity)? is .Some(id) {
+                let r = db.query_params("select last_updated_ts from states where metadata_id = ?1 order by last_updated_ts desc limit 1", [.Int(id)])?
+                known = r.len() > 0 && (num(r.rows[0].vals[0]) ?? 0.0) > instant(l.at) - 0.001
+            }
+            if !known { write_line(mut db, l)? }
+        }
+        ""
+    } catch { e => "$e" } })
+}
+
+/// The last words before the server stops.
+pub fn Home.close_book(mut h: Home) needs { std.sys.Fs, std.sys.Clock } {
+    h.write_down()
+    let now = stamp_text(wall())
+    let _ = h.in_book({ mut db => try { let _ = db.exec_params("update recorder_runs set \"end\" = ?1 where \"end\" is null", [mark(now)])?; "" } catch { e => "$e" } })
+}
+
+/// Every few seconds: writes, counts, and at 4:12 throws away what is too old, a little at a time.
+pub fn Home.keep_book(mut h: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !h.recording { return }
+    h.write_down()
+    h.count_statistics()
+    let now = wall()
+    let clock = floor_div(now, 1000000000) + offset_at(h.zone, now, LOCAL)
+    let day = floor_div(clock - 15120, 86400)
+    if h.purged == 0 { h.purged = day }
+    if h.purged < day { h.purged = day; h.purge_before = now - KEEP_DAYS * 86400000000000; h.purging = true }
+    if h.purging { h.purging = h.throw_away(h.purge_before) }
+}
+
+const HANDFUL: u64 = 250
+
+/// Throws away a handful of what is older than `before`, row by row: one question about them all would read whole tables.
+/// Says whether there is more.
+fn Home.throw_away(mut h: Home, before: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let edge: bsqlite.OwnedVal = .Real(instant(before))
+    let edge_text = stamp_text(before)
+    let more: Vec<bool> = [false]
+    let good = h.in_book({ mut db => try {
+        let old = db.query_params("select state_id, attributes_id from states where last_updated_ts < ?1 order by last_updated_ts limit $HANDFUL", [edge.clone()])?
+        for x in old.rows {
+            let _ = db.exec_params("update states set old_state_id = null where old_state_id = ?1", [x.vals[0].clone()])?
+            let _ = db.exec_params("delete from states where state_id = ?1", [x.vals[0].clone()])?
+        }
+        drop_unused(mut db, old, "states", "state_attributes", "attributes_id")?
+        let events = db.query_params("select event_id, data_id from events where time_fired_ts < ?1 order by time_fired_ts limit $HANDFUL", [edge.clone()])?
+        for x in events.rows { let _ = db.exec_params("delete from events where event_id = ?1", [x.vals[0].clone()])? }
+        drop_unused(mut db, events, "events", "event_data", "data_id")?
+        let counts = db.query_params("select id from statistics_short_term where start_ts < ?1 order by start_ts limit $HANDFUL", [edge.clone()])?
+        for x in counts.rows { let _ = db.exec_params("delete from statistics_short_term where id = ?1", [x.vals[0].clone()])? }
+        more[0] = old.len() == HANDFUL || events.len() == HANDFUL || counts.len() == HANDFUL
+        if !more[0] {
+            let _ = db.exec_params("delete from statistics_runs where start < ?1", [mark(edge_text)])?
+            let _ = db.exec_params("delete from recorder_runs where start < ?1 and \"end\" is not null", [mark(edge_text)])?
+        }
+        ""
+    } catch { e => "$e" } })
+    good && more[0]
+}
+
+/// Drops the shared texts these rows named, when no other row names them.
+fn drop_unused(mut db: bsqlite.Database, rows: bsqlite.RowSet, table: str, texts: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let done: Map<i64, bool> = Map.new()
+    for x in rows.rows {
+        let n = long(x.vals[1])
+        if n == 0 || done.contains(n) { continue }
+        done.insert(n, true)
+        if db.query_params("select 1 from $table where $id = ?1 limit 1", [.Int(n)])?.len() == 0 { let _ = db.exec_params("delete from $texts where $id = ?1", [.Int(n)])? }
+    }
+}

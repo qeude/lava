@@ -1,0 +1,74 @@
+/// The history of the house, in Home Assistant's own database format: its file can be taken over, and handed back.
+/// The file is opened for each question or batch and closed after, so that nothing of it stays in memory.
+namespace lava
+
+/// What a question about the past gives: JSON, or an error for the client.
+pub enum Answer { Good(str), Bad { code: str, why: str } }
+
+pub const BOOK: str = "home-assistant_v2.db"
+
+pub fn num(v: bsqlite.OwnedVal) -> Option<f64> { match v { .Int(n) => .Some(n.to_f64()), .Real(x) => .Some(x), _ => .None } }
+pub fn long(v: bsqlite.OwnedVal) -> i64 { match v { .Int(n) => n, .Real(x) => x.to_i64(), _ => 0 } }
+pub fn words(v: bsqlite.OwnedVal) -> Option<str> { match v { .Text(b) => .Some(std.text.from_utf8_lossy(b)), _ => .None } }
+pub fn raw(v: bsqlite.OwnedVal) -> Vec<u8> { match v { .Blob(b) => b.clone(), .Text(b) => b.clone(), _ => [] } }
+pub fn mark(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+/// A number as JSON; Home Assistant has no other word for what is missing or infinite.
+pub fn figure(x: Option<f64>) -> str { match x { .Some(n) => { let s = show_float(n); if s == "nan" || s.ends_with("inf") { "null" } else { s } }, .None => "null" } }
+
+pub fn instant(ns: i64) -> f64 { ns.to_f64() / 1000000000.0 }
+
+/// The names under `key`, none when it is absent.
+pub fn names_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { let s = y.as_str() ?? ""; if !s.is_empty() && !out.contains(s) { out.push(s) } } } }
+    out
+}
+
+pub fn flag_at(v: std.json.Value, key: str, otherwise: bool) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? otherwise, .None => otherwise } }
+
+/// The moment under `key`: absent, or a wrong date, or nanoseconds.
+pub enum Moment { Absent, Wrong, At(i64) }
+pub fn moment_at(h: Home, v: std.json.Value, key: str) -> Moment {
+    let s = text_at(v, key)
+    if s.is_empty() { return .Absent }
+    match parse_time(h.zone, s) { .Some(.Time { ns, .. }) => .At(ns), _ => .Wrong }
+}
+
+pub fn domain_of(id: str) -> str { let p = std.text.split_once(id, ".") catch { _ => return "" }; p.before }
+
+fn looks_like_entity(id: str) -> bool { let p = std.text.split_once(id, ".") catch { _ => return false }; !p.before.is_empty() && !p.after.is_empty() }
+
+/// Answers `kind`, one of the commands about the past.
+pub fn Home.recall(mut h: Home, kind: str, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    h.write_down()
+    let db = bsqlite.Database.open("${h.dir}/$BOOK") catch { _ => return .Bad { code: "unknown_error", why: "The history can't be read" } }
+    let out: Answer = try {
+        let _ = db.exec("pragma cache_size = -1000")?
+        match kind {
+            "history/history_during_period" => h.tell_history(mut db, v)?,
+            "recorder/statistics_during_period" => h.tell_statistics(mut db, v)?,
+            "recorder/statistic_during_period" => h.tell_figure(mut db, v)?,
+            "recorder/list_statistic_ids" | "recorder/get_statistics_metadata" => h.tell_metas(mut db, v)?,
+            "logbook/get_events" => h.tell_events(mut db, v)?,
+            _ => .Bad { code: "unknown_command", why: "Unknown command." },
+        }
+    } catch { e => .Bad { code: "unknown_error", why: "The history can't be read: $e" } }
+    db.close()
+    out
+}
+
+/// The number the database gives this entity.
+pub fn meta_id(mut db: bsqlite.Database, entity: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params("select metadata_id from states_meta where entity_id = ?1", [mark(entity)])?
+    if r.len() == 0 { .None } else { .Some(long(r.rows[0].vals[0])) }
+}
+
+/// The last state before `at`: its state, moment and attributes. In two steps, as SQLite written in Blood reads every
+/// state of the entity when the attributes are asked in the same question.
+pub fn state_before(mut db: bsqlite.Database, meta: i64, at: f64) -> Option<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params("select state_id from states where metadata_id = ?1 and last_updated_ts < ?2 order by last_updated_ts desc limit 1", [.Int(meta), .Real(at)])?
+    if r.len() == 0 { return .None }
+    let s = db.query_params("select s.state, s.last_updated_ts, a.shared_attrs from states s left join state_attributes a on a.attributes_id = s.attributes_id where s.state_id = ?1", [r.rows[0].vals[0].clone()])?
+    if s.len() == 0 { .None } else { .Some(s.rows[0].vals.clone()) }
+}

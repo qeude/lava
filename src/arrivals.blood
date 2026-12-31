@@ -1,0 +1,361 @@
+/// Matter devices come and go while the house runs: this puts them in its registries, as Home Assistant would have, and takes them out.
+/// The registries are the files the interface reads (register.blood). They are opened only when what a node is made of has changed.
+namespace lava
+
+/// What is kept of the Matter nodes from one run to the next. `ids`: the entity of each unique id; `marks`: what each node was made of,
+/// by the start of its unique ids; `last`: what a button or an event showed, since nobody else remembers.
+@derive(std.Json)
+pub struct Settlers { fabric: str = "", ids: Map<str, str> = Map.new(), marks: Map<str, str> = Map.new(), last: Map<str, str> = Map.new() }
+
+/// The registries, while they are being changed.
+struct Books { devices: Vec<Val>, entities: Vec<Val>, shown: Vec<Val>, events: Vec<(str, str)> = [] }
+
+/// What stays of an entity whose device is silent.
+const LASTING: [str; 22] = ["friendly_name", "device_class", "unit_of_measurement", "state_class", "options", "min", "max", "step", "mode", "supported_color_modes", "min_color_temp_kelvin", "max_color_temp_kelvin", "supported_features", "open_tilt_position", "closed_tilt_positions", "preset_modes", "event_types", "hvac_modes", "temperature_unit", "min_temp", "max_temp", "icon"]
+
+fn Home.books(h: Home) -> Books needs { std.sys.Fs } {
+    Books { devices: h.book("devices"), entities: h.book("entities"), shown: h.book("display") }
+}
+fn Home.book(h: Home, name: str) -> Vec<Val> needs { std.sys.Fs } { as_list(.Some(read_json(h.file("registry/$name.json", "[]")))) }
+fn Home.write_books(mut h: Home, b: Books) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    std.sys.Fs.make_dir_all("${h.dir}/registry") ?? ()
+    for (name, all) in [("devices", b.devices.clone()), ("entities", b.entities.clone()), ("display", b.shown.clone())] {
+        std.sys.Fs.write_durable("${h.dir}/registry/$name.json", std.bytes.of_str(Val.List(all.clone()).json(h.zone)), .Stable) catch { _ => { h.complain("matter", "can't write registry/$name.json"); return false } }
+    }
+    for e in b.events { h.fire(e.0, e.1, "") }
+    true
+}
+fn Books.tell_device(mut b: Books, action: str, id: str) { b.events.push(("device_registry_updated", "{\"action\":\"$action\",\"device_id\":${quote(id)}${if action == "update" { ",\"changes\":{}" } else { "" }}}")) }
+fn Books.tell_entity(mut b: Books, action: str, id: str) { b.events.push(("entity_registry_updated", "{\"action\":\"$action\",\"entity_id\":${quote(id)}${if action == "update" { ",\"changes\":{}" } else { "" }}}")) }
+
+/// Puts `changes` in `was`; true when that changed something.
+fn renew(mut was: Vec<Member>, changes: Vec<(str, Val)>) -> bool {
+    let changed = false
+    for c in changes {
+        if Val.Dict(was.clone()).member(c.0) is .Some(v) && equals(v, c.1) { continue }
+        put(mut was, c.0, c.1.clone())
+        changed = true
+    }
+    changed
+}
+fn or_null(s: str) -> Val { if s.is_empty() { .None } else { text(s) } }
+
+/// "deviceid_FABRIC-NODE-…" among the identifiers of a device: the part that follows "deviceid_".
+fn idents_of(d: Val) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in as_list(d.member("identifiers")) { let p = as_list(.Some(i.clone())).map { x => words_of(x) }; if p.len() == 2 && p[0] == "matter" && p[1].starts_with("deviceid_") { out.push(p[1][9..].clone()) } }
+    out
+}
+fn has_serial(d: Val, serial: str) -> bool { !serial.is_empty() && as_list(d.member("identifiers")).any({ i => equals(i, .List([text("matter"), text("serial_$serial")])) }) }
+/// The name the house gives a device, or else its own.
+fn device_name(d: Val) -> str { let own = word_at(d, "name_by_user"); if own.is_empty() { word_at(d, "name") } else { own } }
+/// The device, then what the entity is in it.
+fn full_name(device: str, own: str) -> str { "$device $own".trim() }
+fn own_name(entry: Val) -> str { let given = word_at(entry, "name"); if given.is_empty() { word_at(entry, "original_name") } else { given } }
+
+/// The texts of the interface that name entities, in the language of the house, then in English.
+struct Texts { own: Vec<Val>, plain: Vec<Val> }
+fn Home.texts(h: Home) -> Texts needs { std.sys.Fs } {
+    let language = h.tongue()
+    Texts { own: if language == "en" { [] } else { h.texts_in(language) }, plain: h.texts_in("en") }
+}
+fn Home.texts_in(h: Home, language: str) -> Vec<Val> needs { std.sys.Fs } { [read_json(h.file("translations/$language/entity.json", "{}")), read_json(h.file("translations/$language/entity_component.json", "{}"))] }
+fn Home.tongue(h: Home) -> str needs { std.sys.Fs } { let l = word_at(read_json(h.file("config.json", "{}")), "language"); if l == "fr" { l } else { "en" } }
+fn Texts.find(t: Texts, key: str) -> str {
+    for one in t.own { if one.member(key) is .Some(.Text(s)) { return s } }
+    for one in t.plain { if one.member(key) is .Some(.Text(s)) { return s } }
+    ""
+}
+
+/// The name of an entity in its device, "" when it goes by the name of the device alone, and the key of its texts.
+fn Texts.call(t: Texts, e: Entrant) -> (str, str) {
+    let row = MATTER_ROWS[e.row]
+    let (kind, tk, pk) = (row_kind(row), of_row(row, "tk"), of_row(row, "pk"))
+    let key = if tk.is_empty() { pk.clone() } else { tk.clone() }
+    if tk.is_empty() && !pk.is_empty() && e.postfix.is_empty() { return ("", key) }
+    let name = if key.is_empty() { "" } else { t.find("component.matter.entity.$kind.$key.name") }
+    if name.is_empty() && !row_has(row, "bare") && row_has(row, "dc") { name = t.find("component.$kind.entity_component.${e.class()}.name") }
+    (if name.is_empty() || e.postfix.is_empty() { name } else { "$name (${e.postfix})" }, key)
+}
+
+fn Entrant.class(e: Entrant) -> str { for f in e.fixed { if f.0 == "device_class" { return words_of(read_json(f.1)) } }; "" }
+
+/// What the registry holds of an entity's settings at its birth.
+fn birth_options(e: Entrant) -> Val {
+    let row = MATTER_ROWS[e.row]
+    let (kind, class) = (row_kind(row), e.class())
+    let out: Vec<Member> = []
+    if row_has(row, "off") { return .Dict(out) }
+    if row_has(row, "x") { put(mut out, "sensor.private", .Dict([Member { key: "suggested_unit_of_measurement", value: text(of_row(row, "u")) }])) }
+    if kind == "sensor" && row_has(row, "dp") { put(mut out, "sensor", .Dict([Member { key: "suggested_display_precision", value: read_json(of_row(row, "dp")) }])) }
+    let shared = !row_has(row, "cat") && (among(kind, ["light", "switch", "cover", "fan", "climate"])
+        || kind == "sensor" && among(class, ["aqi", "carbon_monoxide", "carbon_dioxide", "humidity", "pm10", "pm25", "temperature", "volatile_organic_compounds"])
+        || kind == "binary_sensor" && among(class, ["door", "garage_door", "lock", "motion", "opening", "presence", "window"]))
+    put(mut out, "conversation", .Dict([Member { key: "should_expose", value: .Bool(shared) }]))
+    .Dict(out)
+}
+fn abilities(e: Entrant) -> Val {
+    let out: Vec<Member> = []
+    let keys: Vec<str> = match row_kind(MATTER_ROWS[e.row]) {
+        "sensor" => ["state_class", "options"], "number" => ["min", "max", "step", "mode"], "select" => ["options"], "light" => ["min_color_temp_kelvin", "max_color_temp_kelvin", "supported_color_modes"],
+        "climate" => ["hvac_modes", "temperature_unit", "min_temp", "max_temp", "preset_modes"], "fan" => ["preset_modes"], "event" => ["event_types"], "cover" => ["open_tilt_position", "closed_tilt_positions"], _ => [],
+    }
+    for k in keys { for f in e.fixed { if f.0 == k { put(mut out, k, read_json(f.1)) } } }
+    if out.is_empty() { .None } else { .Dict(out) }
+}
+
+/// What the list of entities to show says of one, from its entry.
+fn shown_entry(entry: Val) -> Val {
+    let area = word_at(entry, "area_id")
+    let out: Vec<Member> = [Member { key: "ei", value: text(word_at(entry, "entity_id")) }, Member { key: "pl", value: text("matter") }]
+    if !area.is_empty() { put(mut out, "ai", text(area)) }
+    put(mut out, "lb", entry.member("labels") ?? .List([]))
+    put(mut out, "di", text(word_at(entry, "device_id")))
+    put(mut out, "np", text(if area.is_empty() { "device" } else { "area" }))
+    for (short, key) in [("ic", "icon"), ("tk", "translation_key")] { if !word_at(entry, key).is_empty() { put(mut out, short, text(word_at(entry, key))) } }
+    match word_at(entry, "entity_category") { "config" => put(mut out, "ec", .Int(0)), "diagnostic" => put(mut out, "ec", .Int(1)), _ => () }
+    if !word_at(entry, "hidden_by").is_empty() { put(mut out, "hb", .Bool(true)) }
+    if !own_name(entry).is_empty() { put(mut out, "en", text(own_name(entry))) }
+    let set = (entry.member("options") ?? .None).member("sensor") ?? .None
+    for key in ["suggested_display_precision", "display_precision"] { if set.member(key) is .Some(p) { if !(p is .None) { put(mut out, "dp", p) } } }
+    .Dict(out)
+}
+
+/// The entry of the whole list says a little less than the one of the entity.
+fn brief_entry(entry: Vec<Member>) -> Val { .Dict(entry.filter { m => !among(m.key, ["aliases", "capabilities", "device_class", "original_device_class", "original_icon"]) }) }
+
+fn Home.free_id(h: Home, b: Books, wanted: str) -> str {
+    let id = wanted.clone()
+    let n: i64 = 2
+    while h.index.contains(id) || b.entities.any({ e => word_at(e, "entity_id") == id }) { id = "${wanted}_$n"; n += 1 }
+    id
+}
+
+/// A device joins the list, or is brought up to date there. Its new entry.
+fn Home.house(h: Home, mut b: Books, c: Comer, config: str) -> Val needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = read_json(stamp(wall()))
+    let via: Val = match b.devices.find_index({ d => idents_of(d).contains(c.via) }) { .Some(i) => text(word_at(b.devices[i], "id")), .None => .None }
+    let changes: Vec<(str, Val)> = [("name", or_null(c.name)), ("manufacturer", or_null(c.maker)), ("model", or_null(c.model)), ("model_id", or_null(c.model_id)), ("hw_version", text(c.hardware)), ("sw_version", text(c.software)), ("serial_number", or_null(c.serial)), ("via_device_id", via)]
+    let names: Vec<Val> = [.List([text("matter"), text("deviceid_${c.ident}")])]
+    if !c.serial.is_empty() { names.push(.List([text("matter"), text("serial_${c.serial}")])) }
+    // One that was paired again keeps its place: its serial number tells.
+    if b.devices.find_index({ d => idents_of(d).contains(c.ident) || has_serial(d, c.serial) }) is .Some(i) {
+        let known = as_list(b.devices[i].member("identifiers"))
+        for n in names { if !known.any({ k => equals(k, n) }) { known.push(n.clone()) } }
+        changes.push(("identifiers", .List(known)))
+        let ms = as_members(.Some(b.devices[i].clone()))
+        if renew(mut ms, changes) { put(mut ms, "modified_at", now); b.devices[i] = .Dict(ms.clone()); b.tell_device("update", word_at(b.devices[i], "id")) }
+        return b.devices[i].clone()
+    }
+    let id = random_hex(16)
+    let room: Val = .None
+    if !c.area.is_empty() { for a in as_list(.Some(read_json(h.file("results/config.area_registry.list.json", "[]")))) { if slug(word_at(a, "name")) == slug(c.area) { room = text(word_at(a, "area_id")) } } }
+    let entries = if config.is_empty() { "\"config_entries\":[],\"config_entries_subentries\":{},\"config_entry_id\":null" } else { "\"config_entries\":[${quote(config)}],\"config_entries_subentries\":{${quote(config)}:[null]},\"config_entry_id\":${quote(config)}" }
+    let fresh = as_members(.Some(read_json("{\"area_id\":null,\"configuration_url\":null,$entries,\"config_subentry_id\":null,\"connections\":[],\"created_at\":null,\"disabled_by\":null,\"entry_type\":null,\"hw_version\":null,\"id\":${quote(id)},\"identifiers\":[],\"labels\":[],\"manufacturer\":null,\"model\":null,\"model_id\":null,\"modified_at\":null,\"name_by_user\":null,\"name\":null,\"next_name_part\":null,\"parent_device_id\":null,\"primary_config_entry\":${if config.is_empty() { "null" } else { quote(config) }},\"serial_number\":null,\"sw_version\":null,\"via_device_id\":null}")))
+    changes.push(("identifiers", .List(names)))
+    changes.push(("area_id", room))
+    changes.push(("created_at", now.clone()))
+    changes.push(("modified_at", now))
+    let _ = renew(mut fresh, changes)
+    b.devices.push(.Dict(fresh.clone()))
+    b.tell_device("create", id)
+    .Dict(fresh)
+}
+
+/// An entity joins the registry, or is brought up to date there; then the house.
+fn Home.lodge(mut h: Home, mut b: Books, e: Entrant, device: Val, t: Texts, config: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let row = MATTER_ROWS[e.row]
+    let off = row_has(row, "off")
+    let (own, key) = t.call(e)
+    let now = stamp(wall())
+    let at = b.entities.find_index({ x => word_at(x, "unique_id") == e.unique && word_at(x, "platform") == "matter" })
+    let id = match at { .Some(i) => word_at(b.entities[i], "entity_id"), .None => h.free_id(b, "${row_kind(row)}.${slug(full_name(device_name(device), own))}") }
+    let was: Val = .None
+    if at is .Some(i) { was = read_json(h.file("registry/$id.json", "")); if was is .None { was = b.entities[i].clone() } }
+    else { was = read_json("{\"area_id\":null,\"categories\":{},\"config_entry_id\":null,\"config_subentry_id\":null,\"created_at\":$now,\"device_id\":null,\"disabled_by\":${if off { "\"integration\"" } else { "null" }},\"entity_category\":null,\"entity_id\":${quote(id)},\"hidden_by\":null,\"icon\":null,\"id\":\"${random_hex(16)}\",\"labels\":[],\"modified_at\":$now,\"name\":null,\"next_name_part\":\"device\",\"options\":${birth_options(e).json(h.zone)},\"original_name\":null,\"platform\":\"matter\",\"translation_key\":null,\"unique_id\":${quote(e.unique)},\"aliases\":[null],\"capabilities\":null,\"device_class\":null,\"original_device_class\":null,\"original_icon\":null}") }
+    let entry = as_members(.Some(was))
+    let changes: Vec<(str, Val)> = [("config_entry_id", or_null(config)), ("device_id", text(word_at(device, "id"))), ("entity_category", or_null(of_row(row, "cat"))), ("original_name", or_null(own)), ("translation_key", or_null(key)), ("capabilities", abilities(e)), ("original_device_class", .None)]
+    for f in e.fixed { if f.0 == "device_class" { changes[6] = ("original_device_class", read_json(f.1)) } }
+    if renew(mut entry, changes) || at is .None {
+        put(mut entry, "modified_at", read_json(now))
+        std.sys.Fs.make_dir_all("${h.dir}/registry") ?? ()
+        std.sys.Fs.write_durable("${h.dir}/registry/$id.json", std.bytes.of_str(Val.Dict(entry.clone()).json(h.zone)), .Stable) catch { _ => h.complain(id, "can't write its registry entry") }
+        if at is .Some(i) { b.entities[i] = brief_entry(entry) } else { b.entities.push(brief_entry(entry)) }
+        b.shown.retain({ s => word_at(s, "ei") != id })
+        if !off { b.shown.push(shown_entry(.Dict(entry.clone()))) }
+        b.tell_entity(if at is .None { "create" } else { "update" }, id)
+    }
+    h.saved.matter.ids.insert(e.unique.clone(), id.clone())
+    if off { return }
+    let name = full_name(device_name(device), own_name(.Dict(entry)))
+    if h.index.contains(id) {
+        let more: Vec<(str, str)> = [("friendly_name", quote(name))]
+        for f in e.fixed { more.push(f.clone()) }
+        h.learn(Report { entity: id.clone(), state: "", more })
+        if h.index.lookup(id) is .Some(i) { h.saved.entities[i].name = name.clone(); h.saved.entities[i].device = word_at(device, "id") }
+    } else { h.place(id, name, "matter", word_at(device, "id"), "unavailable", members_json(e.fixed)) }
+    h.fixed.insert(id, LASTING[..].to_vec())
+}
+
+/// Takes in a node as it is now: `comers` its devices, `entrants` their entities. Without any, it leaves.
+fn Home.receive(mut h: Home, prefix: str, comers: Vec<Comer>, entrants: Vec<Entrant>, doubtful: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let b = h.books()
+    let config = ""
+    for e in as_list(.Some(read_json(h.file("registry/integrations.json", "[]")))) { if word_at(e, "domain") == "matter" { config = word_at(e, "entry_id") } }
+    let t = if entrants.is_empty() { Texts { own: [], plain: [] } } else { h.texts() }
+    // A device behind a bridge comes after it.
+    let homes: Map<str, Val> = Map.new()
+    for late in [false, true] { for c in comers { if c.via.is_empty() != late { homes.insert(c.ident.clone(), h.house(mut b, c, config)) } } }
+    for e in entrants { if homes.lookup(e.device) is .Some(d) { h.lodge(mut b, e, d, t, config) } }
+    let gone: Vec<(str, str)> = []
+    for x in b.entities {
+        let unique = word_at(x, "unique_id")
+        if word_at(x, "platform") == "matter" && unique.starts_with(prefix) && !entrants.any({ e => e.unique == unique }) && !doubtful.contains(unique) { gone.push((word_at(x, "entity_id"), unique)) }
+    }
+    for g in gone {
+        let id = g.0.clone()
+        b.entities.retain({ x => word_at(x, "entity_id") != id })
+        b.shown.retain({ x => word_at(x, "ei") != id })
+        if looks_like_entity(id) && !id.contains("/") { std.sys.Fs.remove("${h.dir}/registry/$id.json") ?? () }
+        let _ = h.saved.matter.ids.remove(g.1.clone())
+        let _ = h.saved.matter.last.remove(id.clone())
+        let _ = h.fixed.remove(id.clone())
+        h.drop(id)
+        b.tell_entity("remove", id)
+    }
+    let left: Vec<Val> = []
+    for d in move std.mem.take(mut b.devices) {
+        let old = idents_of(d).filter { i => i.starts_with(prefix) && !comers.any({ c => c.ident == i }) }
+        if old.is_empty() { left.push(move d); continue }
+        // Paired again under another number: only the old one goes.
+        if idents_of(d).len() > old.len() {
+            let ms = as_members(.Some(d.clone()))
+            put(mut ms, "identifiers", .List(as_list(d.member("identifiers")).filter { i => !old.any({ o => equals(i, .List([text("matter"), text("deviceid_$o")])) }) }))
+            left.push(.Dict(ms))
+            continue
+        }
+        b.tell_device("remove", word_at(d, "id"))
+    }
+    b.devices = move left
+    if (b.events.is_empty() || h.write_books(b)) && !comers.is_empty() { h.saved.matter.marks.insert(prefix.clone(), node_mark(h.tongue(), comers, entrants)) } else { let _ = h.saved.matter.marks.remove(prefix.clone()) }
+    h.touch()
+}
+fn node_mark(language: str, comers: Vec<Comer>, entrants: Vec<Entrant>) -> str {
+    let all: Vec<str> = [language.clone()]
+    for c in comers { all.push(std.json.encode(c)) }
+    for e in entrants { all.push("${e.unique}|${e.postfix}|${members_json(e.fixed)}|${MATTER_ROWS[e.row]}") }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.text.join(all, "\n"))))
+}
+/// "FABRIC-NODE-…" up to the node, with its dash: how all that is of a node begins.
+fn node_prefix(ident: str) -> str { let p = ident.split("-"); if p.len() < 3 { ident.clone() } else { "${p[0]}-${p[1]}-" } }
+
+/// Takes in what the Matter thread says.
+pub fn Home.welcome(mut h: Home, w: Word) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match w {
+        .Node { comers, entrants, doubtful, .. } => {
+            if comers.is_empty() { return }
+            let prefix = node_prefix(comers[0].ident)
+            let known = h.file("registry/devices.json", "")
+            let same = h.saved.matter.marks.lookup(prefix) == .Some(node_mark(h.tongue(), comers, entrants)) && comers.all({ c => known.contains("\"deviceid_${c.ident}\"") })
+            for e in entrants {
+                if row_has(MATTER_ROWS[e.row], "off") { continue }
+                let id = h.saved.matter.ids.lookup(e.unique) ?? ""
+                if h.index.contains(id) { h.fixed.insert(id, LASTING[..].to_vec()) } else { same = false }
+            }
+            if !same { h.receive(prefix, comers, entrants, doubtful) }
+        },
+        .Gone { id } => h.receive("${h.saved.matter.fabric}-${hex16(std.num.parse_u64(id) ?? 0)}-", [], [], []),
+        .All { fabric, ids } => {
+            let here = ids.map { i => "$fabric-${hex16(std.num.parse_u64(i) ?? 0)}-" }
+            let old = h.saved.matter.marks.keys().filter { p => !here.contains(p) }
+            // A server that lost everything has another fabric and no node: what the house knows stays until one is paired there.
+            for p in old { if ids.is_empty() && !p.starts_with("$fabric-") { h.complain("matter", "the server has lost the devices of ${p[..p.len() - 1].clone()}") } else { h.receive(p, [], [], []) } }
+            h.saved.matter.fabric = fabric.clone()
+            h.touch()
+        },
+        .Away => for e in h.saved.entities.clone() { if e.platform == "matter" && e.state != "unavailable" { h.show_matter(e.id, "unavailable", [], "", "") } },
+        .Said { unique, state, more, context, user } => if h.saved.matter.ids.lookup(unique) is .Some(id) { h.show_matter(id, state, more, context, user) },
+        .Answer { ticket, code, body } => h.news.push(.Reply { ticket: ticket.clone(), code: code.clone(), body: body.clone() }),
+        .Trouble { what, why } => h.complain(h.saved.matter.ids.lookup(what) ?? what, why),
+    }
+}
+
+/// Shows what an entity became. What was last pressed is kept aside, since it comes back with the device.
+fn Home.show_matter(mut h: Home, id: str, state: str, more: Vec<(str, str)>, context: str, user: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(e) = h.entity(id) else { return }
+    let (now, all) = (state.clone(), more.clone())
+    if id.starts_with("event.") || id.starts_with("button.") {
+        if state == "unavailable" && e.state != "unavailable" && e.state != "unknown" {
+            let told: Map<str, str> = Map.new()
+            told.insert("", quote(e.state))
+            e.attrs.for_each({ k, v => if !LASTING[..].to_vec().contains(k) { told.insert(k.clone(), v.clone()) } })
+            h.saved.matter.last.insert(id.clone(), object(told))
+        }
+        if state == "back" && e.state == "unavailable" {
+            if h.saved.matter.last.lookup(id) is .Some(kept) { for m in as_members(.Some(read_json(kept))) { if m.key.is_empty() { now = m.value.show(h.zone) } else { all.push((m.key.clone(), m.value.json(h.zone))) } } }
+            else if id.starts_with("event.") { all.push(("event_type", "null")) }
+        }
+        // What came with the press before this one goes.
+        if id.starts_with("event.") && !more.is_empty() { e.attrs.for_each({ k, _ => if !LASTING[..].to_vec().contains(k) && !more.any({ m => m.0 == k }) { all.push((k.clone(), "")) } }) }
+    }
+    h.learn(Report { entity: id.clone(), state: now, more: all, context: context.clone(), user: user.clone() })
+}
+
+/// Without a Matter server, nobody answers for the entities it had.
+pub fn Home.await_matter(mut h: Home, set: Matter) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    h.matter = !set.url.is_empty()
+    for e in h.saved.entities { if e.platform == "matter" { h.fixed.insert(e.id.clone(), LASTING[..].to_vec()) } }
+    if !h.matter { h.welcome(.Away) }
+}
+
+/// The unique id its driver knows a Matter entity by; "" for any other.
+pub fn Home.matter_id(h: Home, entity: str) -> str {
+    if entity == "matter" { return entity.clone() }
+    let found = ""
+    if h.entity(entity) is .Some(e) { if e.platform == "matter" { h.saved.matter.ids.for_each({ k, v => if v == entity { found = k.clone() } }) } }
+    found
+}
+
+/// Asks the server what the interface wants to know or do. Why not, when that can't be; else the answer comes as a Reply with this ticket.
+pub fn Home.ask_matter(mut h: Home, kind: str, v: Val, ticket: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let node = ""
+    let device = word_at(v, "device_id")
+    if !h.matter { return .Some(("not_loaded", "Matter n'est pas réglé dans Lava")) }
+    if v.member("device_id") is .Some(_) {
+        let all = as_list(.Some(read_json(h.file("registry/devices.json", "[]"))))
+        let .Some(i) = all.find_index({ d => word_at(d, "id") == device }) else { return .Some(("node_not_found", "Invalid device ID: $device")) }
+        for ident in idents_of(all[i]) { if ident.starts_with("${h.saved.matter.fabric}-") { node = "${std.num.parse_u64_radix(ident.split("-")[1], 16) ?? 0}" } }
+        if node.is_empty() { return .Some(("node_not_found", "Could not resolve Matter node from device id $device")) }
+    }
+    if matter_ask(kind, node, v) is .None { return .Some(("unknown_command", "Unknown command.")) }
+    h.commands.push(Command { entity: "matter", service: kind.clone(), data: v.clone(), context: ticket.clone(), user: node })
+    .None
+}
+
+/// Changes the name, the room or the labels of a device. The answer is its new entry; or why not. The names of its Matter entities follow.
+pub fn Home.amend_device(mut h: Home, v: std.json.Value) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !text_at(v, "disabled_by").is_empty() { return .Err("Lava ne désactive pas un appareil") }
+    let b = h.books()
+    let id = text_at(v, "device_id")
+    let .Some(i) = b.devices.find_index({ d => word_at(d, "id") == id }) else { return .Err("Device not found") }
+    let ms = as_members(.Some(b.devices[i].clone()))
+    for key in ["area_id", "name_by_user", "labels"] { if v.get_view(key) is .Some(x) { let given = from_json(x); put(mut ms, key, if equals(given, text("")) { .None } else { given }) } }
+    put(mut ms, "modified_at", read_json(stamp(wall())))
+    let device: Val = .Dict(ms)
+    b.devices[i] = device.clone()
+    b.tell_device("update", id)
+    if !h.write_books(b) { return .Err("Can't write the registry") }
+    for x in b.entities { if word_at(x, "platform") == "matter" && word_at(x, "device_id") == id { h.rename(word_at(x, "entity_id"), full_name(device_name(device), own_name(x))) } }
+    .Ok(device.json(h.zone))
+}
+fn Home.rename(mut h: Home, entity: str, name: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.index.lookup(entity) else { return }
+    h.saved.entities[i].name = name.clone()
+    h.learn(Report { entity: entity.clone(), state: "", more: [("friendly_name", quote(name))] })
+}
+/// The name a Matter entity shows, from its entry.
+fn Home.matter_name(h: Home, entry: Val) -> str needs { std.sys.Fs } {
+    let device = word_at(entry, "device_id")
+    for d in as_list(.Some(read_json(h.file("registry/devices.json", "[]")))) { if word_at(d, "id") == device { return full_name(device_name(d), own_name(entry)) } }
+    own_name(entry)
+}

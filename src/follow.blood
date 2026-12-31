@@ -1,0 +1,78 @@
+/// history/stream and logbook/event_stream: the past first, then what happens, as it happens.
+namespace lava
+
+fn Session.follow(mut s: Session, mut h: Home, id: u64, states: bool, v: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall()
+    let from: i64 = match moment_at(h, v, "start_time") { .At(t) => t, _ => return s.error(id, "invalid_start_time", "Invalid start_time") }
+    if from > now { return s.error(id, "invalid_start_time", "Invalid start_time") }
+    let to: i64 = match moment_at(h, v, "end_time") { .Absent => 0, .Wrong => return s.error(id, "invalid_end_time", "Invalid end_time"), .At(t) => t }
+    if to != 0 && to < from { return s.error(id, "invalid_end_time", "Invalid end_time") }
+    let w = wanted(v, from, to)
+    if states && unknown_names(h, w.ids) { return s.error(id, "invalid_entity_ids", "Invalid entity_ids") }
+    let ids = w.ids.clone()
+    let past = to != 0 && to <= now
+    let edge = if past { to } else { now }
+    s.result(id, "null")
+    if !states && !ids.is_empty() { ids = h.loggable(ids) }
+    // Devices have no entries of their own yet; a question about nothing but them has an empty answer.
+    if w.ids.is_empty() && (states || !names_at(v, "device_ids").is_empty()) || ids.is_empty() && !w.ids.is_empty() {
+        let end = if to != 0 { to } else { now }
+        return s.event(id, "{${if states { "\"states\":{}" } else { "\"events\":[]" }},\"start_time\":${figure(.Some(instant(from)))},\"end_time\":${figure(.Some(instant(end)))}}")
+    }
+    h.write_down()
+    let body: str = "{${if states { "\"states\":{}" } else { "\"events\":[]" }},\"start_time\":${figure(.Some(instant(from)))},\"end_time\":${figure(.Some(instant(edge)))}}"
+    let db: Option<bsqlite.Database> = try { .Some(bsqlite.Database.open("${h.dir}/$BOOK")?) } catch { _ => .None }
+    if db is .None { s.event(id, body) }
+    match move db {
+        .None => (),
+        .Some(d) => {
+            let book = move d
+            try {
+                let _ = book.exec("pragma cache_size = -1000")?
+                if states {
+                    let some = w.clone()
+                    some.to = edge
+                    let r = states_during(mut book, some)?
+                    body = "{\"states\":{${r.0}},\"start_time\":${figure(.Some(instant(from)))},\"end_time\":${figure(.Some(if r.1 == 0.0 { instant(edge) } else { r.1 }))}}"
+                } else {
+                    let all = h.events_during(mut book, from, edge, ids, "")?
+                    body = "{\"events\":[${std.text.join(all, ",")}],\"start_time\":${figure(.Some(instant(from)))},\"end_time\":${figure(.Some(instant(edge)))}}"
+                }
+            } catch { _ => () }
+            book.close()
+            // A logbook that goes on is told in two parts: what was read, then what happened meanwhile. Here nothing did.
+            if states || past { s.event(id, body) } else {
+                s.event(id, "${body[..body.len() - 1]},\"partial\":true}")
+                s.event(id, "{\"events\":[],\"start_time\":${figure(.Some(instant(edge)))},\"end_time\":${figure(.Some(instant(edge)))}}")
+            }
+        },
+    }
+    if past { return }
+    s.subs.push(Sub { id, to: if states { .History { w } } else { .Logbook { ids, until: to } } })
+}
+
+/// A state that was just written, for a client that follows its history.
+fn live_state(h: Home, w: Wanted, l: Line) -> Option<str> {
+    let .Some(was) = l.was.clone() else { return .None }
+    let domain = domain_of(l.entity)
+    if (w.significant || w.minimal) && was == (l.state ?? "") && !is_significant(domain) { return .None }
+    let .Some(e) = h.entity(l.entity) else { return .None }
+    let attrs = if !w.bare || needs_attributes(domain) { ",\"a\":${object(e.attrs)}" } else { "" }
+    let changed = if l.changed != l.at { ",\"lc\":${stamp(l.changed)}" } else { "" }
+    .Some("{\"states\":{${quote(l.entity)}:[{\"s\":${json_text(l.state)}$attrs,\"lu\":${stamp(l.at)}$changed}]}}")
+}
+
+/// What just happened, for a client that follows the logbook; none when it has nothing to say there.
+fn Home.live_entry(h: Home, l: Line, ids: Vec<str>) -> Option<str> {
+    if l.kind.is_empty() {
+        if l.was is .None || l.was == l.state || l.changed != l.at || always_counting(domain_of(l.entity)) || h.measures(l.entity) { return .None }
+        if !ids.is_empty() && !ids.contains(l.entity) { return .None }
+    } else {
+        if !told_kinds(!ids.is_empty()).contains(l.kind) { return .None }
+        if !ids.is_empty() && !ids.contains(word_at(read_json(l.data), "entity_id")) { return .None }
+    }
+    let seen: Map<str, Line> = Map.new()
+    for o in h.origins { seen.insert(o.context.clone(), o.clone()) }
+    let all = h.told_lines([l.clone()], mut seen, false)
+    if all.is_empty() { .None } else { .Some("{\"events\":[${all[0]}]}") }
+}

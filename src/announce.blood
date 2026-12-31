@@ -1,0 +1,80 @@
+/// Says on the local network where the server and its Apple Home bridge are (mDNS), through the system's Avahi, over D-Bus.
+namespace lava
+
+pub struct Sign { name: str, kind: str, port: u64, words: Vec<str> }
+
+const AVAHI: str = "org.freedesktop.Avahi"
+
+/// What Apple Home reads before it connects.
+pub fn Bridge.sign(b: Bridge) -> Sign {
+    let hash = std.crypto.sha512(std.bytes.of_str("${b.setup}${b.mac}"))
+    Sign { name: "${b.name} ${b.mac[b.mac.len() - 8..].clone().replace(":", "")}", kind: "_hap._tcp", port: b.port, words: [
+        "md=${b.name}", "pv=1.1", "id=${b.mac}", "c#=${b.version}", "s#=1", "ff=0", "ci=2", "sf=${if b.clients.is_empty() { 1u8 } else { 0u8 }}", "sh=${std.enc.base64_str(hash[..4], .Standard)}",
+    ] }
+}
+
+/// What the app reads to propose this server to a new phone.
+pub fn Home.sign(h: Home, port: u64) -> Sign needs { std.sys.Net } {
+    let here = ""
+    for a in std.sys.Net.local_addrs() ?? [] { let s = "$a"; if here.is_empty() && !s.starts_with("127.") && !s.starts_with("172.") && !s.starts_with("100.") { here = "http://$s:$port" } }
+    Sign { name: h.place.name.clone(), kind: "_home-assistant._tcp", port, words: ["location_name=${h.place.name}", "uuid=${h.saved.instance}", "version=${h.version}", "external_url=", "internal_url=$here", "base_url=$here", "requires_api_password=True"] }
+}
+
+/// Puts up one sign, for as long as this connection lasts. A name already on the network gets a number, as Home Assistant does.
+fn Bus.post(mut b: Bus, fd: std.os.Fd, s: Sign) -> bool needs { Radio } {
+    for turn in 1..20u64 {
+        let made = b.call(fd, AVAHI, "/", "$AVAHI.Server", "EntryGroupNew", "", [], 5000) ?? []
+        if made.is_empty() { return false }
+        let group = word_of(made[0])
+        let p = Pack {}
+        // Every interface, IPv4 and IPv6.
+        p.u32(4294967295)
+        p.u32(4294967295)
+        p.u32(0)
+        for t in [if turn == 1 { s.name.clone() } else { "${s.name} $turn" }, s.kind.clone(), "", ""] { p.text(t) }
+        p.pad(2)
+        p.b.push((s.port & 255).to_u8())
+        p.b.push((s.port >> 8).to_u8())
+        let words = Pack {}
+        for w in s.words { words.bytes(std.bytes.of_str(w)) }
+        p.bytes(words.b)
+        b.news = []
+        let added = b.call(fd, AVAHI, group, "$AVAHI.EntryGroup", "AddService", "iiussssqaay", p.b, 5000) is .Some(_)
+        if added && b.call(fd, AVAHI, group, "$AVAHI.EntryGroup", "Commit", "", [], 5000) is .Some(_) {
+            match b.settled(fd, group) { 2 => return true, 3 => (), _ => return false }
+        }
+        if b.dead { return false }
+        let _ = b.call(fd, AVAHI, group, "$AVAHI.EntryGroup", "Free", "", [], 5000)
+    }
+    false
+}
+/// What becomes of a group: 2 is up, 3 is a name already taken.
+fn Bus.settled(mut b: Bus, fd: std.os.Fd, group: str) -> i64 needs { Radio } {
+    let end = std.sys.Clock.now() + 8000000000
+    while !b.dead && std.sys.Clock.now() < end {
+        for t in b.news { if t.member == "StateChanged" && t.path == group && !t.body.is_empty() { if t.body[0] is .Int(n) { if n >= 2 { return n } } } }
+        while b.next() is .Some(t) { if t.kind == 4 { b.news.push(t.clone()) } }
+        b.fill(fd, 200)
+    }
+    0
+}
+
+pub fn work_signs(bus: str, asked: std.sync.Channel<Vec<Sign>>) needs { Radio } {
+    let signs: Vec<Sign> = []
+    while true {
+        if signs.is_empty() { match move asked.recv_timeout(3600000000000) { .Ok(s) => signs = s.clone(), .Err(.Closed) => return, .Err(.Timeout) => continue } }
+        let fd = std.sys.Unix.connect(bus) catch { _ => { match move asked.recv_timeout(30000000000) { .Ok(s) => signs = s.clone(), .Err(.Closed) => return, .Err(.Timeout) => () }; continue } }
+        let b = Bus {}
+        let up = b.enter(fd)
+        for s in signs { up = up && b.post(fd, s) }
+        // Until there is something else to say, or the bus goes away.
+        while true {
+            match move asked.recv_timeout(if up { 60000000000 } else { 30000000000 }) { .Ok(s) => { signs = s.clone(); break }, .Err(.Closed) => { std.sys.Net.close_quiet(move fd); return }, .Err(.Timeout) => () }
+            if !up { break }
+            // Avahi started again without us?
+            if b.call(fd, AVAHI, "/", "$AVAHI.Server", "GetState", "", [], 5000) is .None || b.dead { break }
+            b.news = []
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}

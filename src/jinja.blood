@@ -1,0 +1,564 @@
+/// Reads a Jinja template into a tree. template.blood runs it.
+namespace lava
+
+/// Why a template can't be read or run.
+pub struct BadTemplate { why: str }
+
+@derive(Copy, Eq)
+pub enum TokKind { Data, Open, Close, Begin, Finish, Name, Int, Float, Str, Op, End }
+struct Tok { kind: TokKind, text: str }
+
+@derive(Copy, Eq)
+pub enum Op {
+    Body, Data, Print, If, For, Set, SetBlock, SetAttr, Macro, Break, Continue,
+    Lit, Name, List, Tuple, Dict, Attr, Item, Slice, Call, Filter, Test, Not, Neg, Bin, And, Or, Cond, Compare, Absent,
+}
+
+/// `kids` by op. If: condition, body, condition, body, [else]. For: list, filter or Absent, body, else or Absent.
+/// Attr: object. Item: object, key. Slice: object, from, to, step. Cond: yes, condition, no or Absent.
+/// Call, Filter, Test: callee or operand, then arguments; the last `names.len()` of them are named.
+/// Compare: operand, operand..; `names` holds the operators between them.
+pub struct Node { op: Op, text: str = "", names: Vec<str> = [], value: Val = .None, kids: Vec<Node> = [] }
+
+fn bad(why: str) -> BadTemplate { BadTemplate { why: why.clone() } }
+
+/// Python's str.strip(): what is white at both ends goes.
+fn blank(s: str, start: bool) -> str { if start { std.text.trim_start(s) } else { std.text.trim_end(s) } }
+
+// ---- words ----
+
+/// The end of a tag at `i` ("}}" or "-%}"), as how many bytes it takes; 0 when there is none.
+fn closes(src: str, i: u64, tag: str) -> u64 {
+    if std.text.matches_at(src, i, tag) { return 2 }
+    if (src.byte(i) == '-' || src.byte(i) == '+') && std.text.matches_at(src, i + 1, tag) { return 3 }
+    0
+}
+
+fn lex(src: str) -> Vec<Tok> fails { BadTemplate } {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let n = src.len()
+    let eat = false   // the last tag ended with "-": what is white after it goes
+    while i < n {
+        let at = i
+        while at < n && !(src.byte(at) == '{' && at + 1 < n && (src.byte(at + 1) == '{' || src.byte(at + 1) == '%' || src.byte(at + 1) == '#')) { at += 1 }
+        let data = src[i..at].clone()
+        if eat { data = blank(data, true); eat = false }
+        let what: u8 = if at < n { src.byte(at + 1) } else { 0 }
+        if what != 0 && at + 2 < n && src.byte(at + 2) == '-' { data = blank(data, false) }
+        if !data.is_empty() { out.push(Tok { kind: .Data, text: move data }) }
+        if what == 0 { break }
+        i = at + 2
+        if i < n && (src.byte(i) == '-' || src.byte(i) == '+') { i += 1 }
+        if what == '#' {
+            let end = src.find_from("#}", i) catch { NotFound { .. } => fail bad("TemplateSyntaxError: Missing end of comment tag") }
+            eat = end > i && src.byte(end - 1) == '-'
+            i = end + 2
+            continue
+        }
+        let tag: str = if what == '{' { "}}" } else { "%}" }
+        out.push(Tok { kind: if what == '{' { .Open } else { .Begin }, text: "" })
+        let first = out.len()
+        let deep: Vec<u8> = []
+        loop {
+            while i < n && std.text.is_ascii_space(src.byte(i)) { i += 1 }
+            if i >= n { fail bad("TemplateSyntaxError: unexpected end of template") }
+            let took: u64 = if deep.is_empty() { closes(src, i, tag) } else { 0 }
+            if took > 0 { eat = took == 3 && src.byte(i) == '-'; i += took; break }
+            i = lex_one(src, i, mut deep, mut out)?
+        }
+        // {% raw %} .. {% endraw %}: nothing in between is read.
+        if what == '%' && out.len() == first + 1 && out[first].text == "raw" {
+            let from = i
+            loop {
+                let b = src.find_from("{%", from) catch { NotFound { .. } => fail bad("TemplateSyntaxError: Missing end of raw directive") }
+                let e = src.find_from("%}", b) catch { NotFound { .. } => fail bad("TemplateSyntaxError: Missing end of raw directive") }
+                let inside = src[b + 2..e].clone()
+                if std.text.trim_matches(inside, "-").trim() == "endraw" {
+                    let kept = src[i..b].clone()
+                    if eat { kept = blank(kept, true) }
+                    if inside.starts_with("-") { kept = blank(kept, false) }
+                    out.truncate(first - 1)
+                    out.push(Tok { kind: .Data, text: move kept })
+                    eat = inside.ends_with("-")
+                    i = e + 2
+                    break
+                }
+                from = b + 2
+            }
+            continue
+        }
+        out.push(Tok { kind: if what == '{' { .Close } else { .Finish }, text: "" })
+    }
+    out.push(Tok { kind: .End, text: "" })
+    out
+}
+
+/// Reads one word of an expression at `at`; answers where it ends.
+fn lex_one(src: str, at: u64, mut deep: Vec<u8>, mut out: Vec<Tok>) -> u64 fails { BadTemplate } {
+    let n = src.len()
+    let i = at
+    let c = src.byte(i)
+    if c == '"' || c == '\'' {
+        let s: str = ""
+        i += 1
+        loop {
+            if i >= n { fail bad("TemplateSyntaxError: unexpected char at ${at}") }
+            let b = src.byte(i)
+            if b == c { break }
+            if b != '\\' || i + 1 >= n {
+                let d = std.text.scalar_len(b)
+                s.push(src[i..i + d].clone())
+                i += d
+                continue
+            }
+            let e = src.byte(i + 1)
+            i += 2
+            match e {
+                'n' => s.push("\n"),
+                't' => s.push("\t"),
+                'r' => s.push("\r"),
+                '\\' => s.push("\\"),
+                '\'' => s.push("'"),
+                '"' => s.push("\""),
+                '\n' => (),
+                'x' | 'u' => {
+                    let size: u64 = if e == 'x' { 2 } else { 4 }
+                    let code: u32 = 0
+                    for k in 0..size {
+                        let digit: u8 = if i + k < n { std.text.ascii_lower(src.byte(i + k)) } else { 0 }
+                        if !std.text.is_ascii_hexdigit(digit) { fail bad("TemplateSyntaxError: truncated escape in text") }
+                        code = code * 16 + (if digit <= '9' { digit - '0' } else { digit - 'a' + 10 }).to_u32()
+                    }
+                    if code >= 0xd800 && code < 0xe000 { fail bad("TemplateSyntaxError: surrogates not allowed") }
+                    std.text.push_scalar(mut s, code)
+                    i += size
+                },
+                _ => { s.push("\\"); i -= 1 },
+            }
+        }
+        out.push(Tok { kind: .Str, text: move s })
+        return i + 1
+    }
+    if std.text.is_ascii_digit(c) {
+        let float = false
+        while i < n && (std.text.is_ascii_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+        if i + 1 < n && src.byte(i) == '.' && std.text.is_ascii_digit(src.byte(i + 1)) { float = true; i += 1; while i < n && std.text.is_ascii_digit(src.byte(i)) { i += 1 } }
+        if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+            let j = i + 1
+            if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
+            if j < n && std.text.is_ascii_digit(src.byte(j)) { float = true; i = j; while i < n && std.text.is_ascii_digit(src.byte(i)) { i += 1 } }
+        }
+        out.push(Tok { kind: if float { .Float } else { .Int }, text: src[at..i].clone() })
+        return i
+    }
+    if std.text.is_ascii_alpha(c) || c == '_' || c >= 128 {
+        while i < n && (std.text.is_ascii_alnum(src.byte(i)) || src.byte(i) == '_' || src.byte(i) >= 128) { i += 1 }
+        out.push(Tok { kind: .Name, text: src[at..i].clone() })
+        return i
+    }
+    for two in ["==", "!=", "<=", ">=", "//", "**"] { if std.text.matches_at(src, i, two) { out.push(Tok { kind: .Op, text: two.clone() }); return i + 2 } }
+    match c {
+        '(' => deep.push(')'),
+        '[' => deep.push(']'),
+        '{' => deep.push('}'),
+        ')' | ']' | '}' => {
+            let want = deep.pop() catch { NotFound { .. } => fail bad("TemplateSyntaxError: unexpected '${src[i..i + 1].clone()}'") }
+            if want != c { let w: str = ""; w.push_byte(want); fail bad("TemplateSyntaxError: unexpected '${src[i..i + 1].clone()}', expected '$w'") }
+        },
+        '+' | '-' | '*' | '/' | '%' | '~' | '<' | '>' | '=' | '.' | ',' | ':' | '|' => (),
+        _ => fail bad("TemplateSyntaxError: unexpected char '${src[i..i + 1].clone()}' at $i"),
+    }
+    out.push(Tok { kind: .Op, text: src[i..i + 1].clone() })
+    i + 1
+}
+
+// ---- sentences ----
+
+/// `long`: how many operators the expression has so far; each one is a level when it runs.
+struct Parser { toks: Vec<Tok>, i: u64 = 0, deep: u64 = 0, long: u64 = 0 }
+
+const MAX_DEEP: u64 = 60
+const MAX_LONG: u64 = 1500
+
+fn Parser.kind(p: Parser) -> TokKind { p.toks[p.i].kind }
+fn Parser.op(p: Parser, s: str) -> bool { p.toks[p.i].kind == .Op && p.toks[p.i].text == s }
+fn Parser.word(p: Parser, s: str) -> bool { p.toks[p.i].kind == .Name && p.toks[p.i].text == s }
+fn Parser.next_word(p: Parser, s: str) -> bool { p.i + 1 < p.toks.len() && p.toks[p.i + 1].kind == .Name && p.toks[p.i + 1].text == s }
+fn Parser.take_op(mut p: Parser, s: str) -> bool { if p.op(s) { p.i += 1; p.long += 1; true } else { false } }
+fn Parser.take_word(mut p: Parser, s: str) -> bool { if p.word(s) { p.i += 1; true } else { false } }
+fn Parser.lost(p: Parser) -> BadTemplate {
+    let what: str = match p.kind() { .Finish => "end of statement block", .Close => "end of print statement", .End | .Data => "end of template", _ => p.toks[p.i].text.clone() }
+    bad("TemplateSyntaxError: unexpected '$what'")
+}
+fn Parser.need_op(mut p: Parser, s: str) fails { BadTemplate } { if !p.take_op(s) { fail p.lost() } }
+fn Parser.need_name(mut p: Parser) -> str fails { BadTemplate } {
+    if p.kind() != .Name { fail p.lost() }
+    let s = p.toks[p.i].text.clone()
+    p.i += 1
+    s
+}
+fn Parser.finish(mut p: Parser) fails { BadTemplate } { if p.kind() != .Finish { fail p.lost() }; p.i += 1 }
+fn Parser.enter(mut p: Parser) fails { BadTemplate } { p.deep += 1; if p.deep > MAX_DEEP || p.long > MAX_LONG { fail bad("TemplateSyntaxError: nested too deeply") } }
+
+pub fn parse_template(src: str) -> Node fails { BadTemplate } {
+    let p = Parser { toks: lex(src)? }
+    let body = p.body([])?
+    if p.kind() != .End { fail p.lost() }
+    body
+}
+
+/// The value a text spells, when it is a literal: how Home Assistant gives results their type.
+pub fn parse_literal(src: str) -> Option<Node> {
+    let toks: Vec<Tok> = []
+    let deep: Vec<u8> = []
+    let i: u64 = 0
+    while i < src.len() {
+        if std.text.is_ascii_space(src.byte(i)) { i += 1; continue }
+        i = lex_one(src, i, mut deep, mut toks) catch { BadTemplate { .. } => return .None }
+    }
+    for t in toks { if t.kind == .Name && !among(t.text, ["None", "True", "False"]) { return .None } }
+    toks.push(Tok { kind: .End, text: "" })
+    let p = Parser { toks }
+    let e = p.tuple() catch { BadTemplate { .. } => return .None }
+    if p.kind() == .End && deep.is_empty() { .Some(e) } else { .None }
+}
+
+/// Everything up to a tag among `ends`, which is left for the caller, or the end.
+fn Parser.body(mut p: Parser, ends: Vec<str>) -> Node fails { BadTemplate } {
+    p.enter()?
+    let kids: Vec<Node> = []
+    loop {
+        match p.kind() {
+            .End => {
+                if !ends.is_empty() { fail bad("TemplateSyntaxError: Unexpected end of template. Jinja was looking for the following tags: '${std.text.join(ends, "' or '")}'.") }
+                break
+            },
+            .Data => { kids.push(Node { op: .Data, text: p.toks[p.i].text.clone() }); p.i += 1 },
+            .Open => {
+                p.i += 1
+                p.long = 0
+                let e = p.tuple()?
+                if p.kind() != .Close { fail p.lost() }
+                p.i += 1
+                kids.push(Node { op: .Print, kids: [move e] })
+            },
+            .Begin => {
+                if p.toks[p.i + 1].kind == .Name && ends.contains(p.toks[p.i + 1].text) { break }
+                p.i += 1
+                p.long = 0
+                let s = p.statement()?
+                kids.push(move s)
+            },
+            _ => fail p.lost(),
+        }
+    }
+    p.deep -= 1
+    Node { op: .Body, kids }
+}
+
+fn Parser.end_tag(mut p: Parser, name: str) fails { BadTemplate } { p.i += 1; if !p.take_word(name) { fail p.lost() }; p.finish()? }
+
+fn Parser.statement(mut p: Parser) -> Node fails { BadTemplate } {
+    let tag = p.need_name()?
+    match tag {
+        "if" => {
+            let kids: Vec<Node> = []
+            loop {
+                kids.push(p.tuple()?)
+                p.finish()?
+                kids.push(p.body(["elif", "else", "endif"])?)
+                p.i += 1
+                if p.take_word("elif") { continue }
+                if p.take_word("else") { p.finish()?; kids.push(p.body(["endif"])?); p.i += 1 }
+                if !p.take_word("endif") { fail p.lost() }
+                p.finish()?
+                break
+            }
+            Node { op: .If, kids }
+        },
+        "for" => {
+            let names: Vec<str> = []
+            if p.kind() != .Name && !p.op("(") { fail p.lost() }
+            let open = p.take_op("(")
+            loop { names.push(p.need_name()?); if !p.take_op(",") { break } }
+            if open { p.need_op(")")? }
+            if !p.take_word("in") { fail p.lost() }
+            let list = p.or_()?
+            let filter = Node { op: .Absent }
+            if p.take_word("if") { filter = p.expr()? }
+            let _ = p.take_word("recursive")
+            p.finish()?
+            let body = p.body(["else", "endfor"])?
+            let other = Node { op: .Absent }
+            p.i += 1
+            if p.take_word("else") { p.finish()?; other = p.body(["endfor"])?; p.i += 1 }
+            if !p.take_word("endfor") { fail p.lost() }
+            p.finish()?
+            Node { op: .For, names, kids: [move list, move filter, move body, move other] }
+        },
+        "set" => {
+            let names: Vec<str> = [p.need_name()?]
+            if p.take_op(".") {
+                let attr = p.need_name()?
+                p.need_op("=")?
+                let v = p.tuple()?
+                p.finish()?
+                return Node { op: .SetAttr, text: move attr, names, kids: [move v] }
+            }
+            while p.take_op(",") { names.push(p.need_name()?) }
+            if p.take_op("=") {
+                let v = p.tuple()?
+                p.finish()?
+                return Node { op: .Set, names, kids: [move v] }
+            }
+            p.finish()?
+            let b = p.body(["endset"])?
+            p.end_tag("endset")?
+            Node { op: .SetBlock, names, kids: [move b] }
+        },
+        "macro" => {
+            let name = p.need_name()?
+            let names: Vec<str> = []
+            let kids: Vec<Node> = []
+            p.need_op("(")?
+            while !p.take_op(")") {
+                names.push(p.need_name()?)
+                kids.push(if p.take_op("=") { p.expr()? } else { Node { op: .Absent } })
+                if !p.op(")") { p.need_op(",")? }
+            }
+            p.finish()?
+            kids.push(p.body(["endmacro"])?)
+            p.end_tag("endmacro")?
+            Node { op: .Macro, text: move name, names, kids }
+        },
+        "break" => { p.finish()?; Node { op: .Break } },
+        "continue" => { p.finish()?; Node { op: .Continue } },
+        _ => fail bad("TemplateSyntaxError: Encountered unknown tag '$tag'."),
+    }
+}
+
+/// An expression, or several with commas between them.
+fn Parser.tuple(mut p: Parser) -> Node fails { BadTemplate } {
+    if p.kind() == .Finish { fail bad("TemplateSyntaxError: Expected an expression, got 'end of statement block'") }
+    if p.kind() == .Close { fail bad("TemplateSyntaxError: Expected an expression, got 'end of print statement'") }
+    let first = p.expr()?
+    if !p.op(",") { return first }
+    let kids: Vec<Node> = [move first]
+    while p.take_op(",") {
+        if p.kind() == .Close || p.kind() == .Finish || p.kind() == .End || p.op(")") { break }
+        kids.push(p.expr()?)
+    }
+    Node { op: .Tuple, kids }
+}
+
+fn Parser.expr(mut p: Parser) -> Node fails { BadTemplate } {
+    p.enter()?
+    let e = p.or_()?
+    while p.take_word("if") {
+        let c = p.or_()?
+        let no = if p.take_word("else") { p.expr()? } else { Node { op: .Absent } }
+        e = Node { op: .Cond, kids: [move e, move c, move no] }
+    }
+    p.deep -= 1
+    e
+}
+
+fn Parser.or_(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.and_()?
+    while p.take_word("or") { let b = p.and_()?; a = Node { op: .Or, kids: [move a, move b] } }
+    a
+}
+
+fn Parser.and_(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.not_()?
+    while p.take_word("and") { let b = p.not_()?; a = Node { op: .And, kids: [move a, move b] } }
+    a
+}
+
+fn Parser.not_(mut p: Parser) -> Node fails { BadTemplate } {
+    if p.word("not") && !p.next_word("in") {
+        p.enter()?
+        p.i += 1
+        let a = p.not_()?
+        p.deep -= 1
+        return Node { op: .Not, kids: [move a] }
+    }
+    let first = p.sum()?
+    let names: Vec<str> = []
+    let kids: Vec<Node> = [move first]
+    loop {
+        let op: str = ""
+        for x in ["==", "!=", "<", ">", "<=", ">="] { if p.op(x) { op = x.clone() } }
+        if !op.is_empty() { p.i += 1 }
+        else if p.take_word("in") { op = "in" }
+        else if p.word("not") && p.next_word("in") { p.i += 2; op = "notin" }
+        else { break }
+        names.push(move op)
+        kids.push(p.sum()?)
+    }
+    if names.is_empty() { return kids.pop() catch { NotFound { .. } => fail p.lost() } }
+    Node { op: .Compare, names, kids }
+}
+
+fn binary(op: str, move a: Node, move b: Node) -> Node { Node { op: .Bin, text: op.clone(), kids: [move a, move b] } }
+
+fn Parser.sum(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.concat()?
+    loop {
+        if p.take_op("+") { let b = p.concat()?; a = binary("+", move a, move b) }
+        else if p.take_op("-") { let b = p.concat()?; a = binary("-", move a, move b) }
+        else { return a }
+    }
+}
+
+fn Parser.concat(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.product()?
+    while p.take_op("~") { let b = p.product()?; a = binary("~", move a, move b) }
+    a
+}
+
+fn Parser.product(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.power()?
+    loop {
+        let op: str = ""
+        for x in ["*", "/", "//", "%"] { if p.op(x) { op = x.clone() } }
+        if op.is_empty() { return a }
+        p.i += 1
+        let b = p.power()?
+        a = binary(op, move a, move b)
+    }
+}
+
+fn Parser.power(mut p: Parser) -> Node fails { BadTemplate } {
+    let a = p.unary(true)?
+    while p.take_op("**") { let b = p.unary(true)?; a = binary("**", move a, move b) }
+    a
+}
+
+fn Parser.unary(mut p: Parser, filters: bool) -> Node fails { BadTemplate } {
+    p.enter()?
+    let a = if p.take_op("-") { let x = p.unary(false)?; Node { op: .Neg, kids: [move x] } }
+        else if p.take_op("+") { p.unary(false)? }
+        else { let x = p.primary()?; p.postfix(move x)? }
+    if filters { a = p.filters(move a)? }
+    p.deep -= 1
+    a
+}
+
+fn literal(move v: Val) -> Node { Node { op: .Lit, value: move v } }
+
+fn Parser.primary(mut p: Parser) -> Node fails { BadTemplate } {
+    let kind = p.kind()
+    let s = p.toks[p.i].text.clone()
+    match kind {
+        .Name => {
+            p.i += 1
+            match s {
+                "true" | "True" => literal(.Bool(true)),
+                "false" | "False" => literal(.Bool(false)),
+                "none" | "None" => literal(.None),
+                _ => Node { op: .Name, text: move s },
+            }
+        },
+        .Int => { p.i += 1; literal(match parse_int(s) { .Some(i) => .Int(i), .None => .Float(parse_float(s) ?? 0.0) }) },
+        .Float => { p.i += 1; literal(.Float(parse_float(s) ?? 0.0)) },
+        .Str => {
+            p.i += 1
+            while p.kind() == .Str { s.push(p.toks[p.i].text); p.i += 1 }
+            literal(.Text(s))
+        },
+        .Op => {
+            if p.take_op("(") {
+                if p.take_op(")") { return Node { op: .Tuple } }
+                let e = p.tuple()?
+                p.need_op(")")?
+                return e
+            }
+            if p.take_op("[") {
+                let kids: Vec<Node> = []
+                while !p.take_op("]") { kids.push(p.expr()?); if !p.op("]") { p.need_op(",")? } }
+                return Node { op: .List, kids }
+            }
+            if p.take_op("{") {
+                let kids: Vec<Node> = []
+                while !p.take_op("}") {
+                    kids.push(p.expr()?)
+                    p.need_op(":")?
+                    kids.push(p.expr()?)
+                    if !p.op("}") { p.need_op(",")? }
+                }
+                return Node { op: .Dict, kids }
+            }
+            fail p.lost()
+        },
+        _ => fail p.lost(),
+    }
+}
+
+fn Parser.postfix(mut p: Parser, move a: Node) -> Node fails { BadTemplate } {
+    loop {
+        if p.take_op(".") {
+            if p.kind() == .Int { let n = p.primary()?; a = Node { op: .Item, kids: [move a, move n] }; continue }
+            let name = p.need_name()?
+            a = Node { op: .Attr, text: move name, kids: [move a] }
+        } else if p.take_op("[") {
+            let parts: Vec<Node> = []
+            let sliced = false
+            loop {
+                if p.op(":") || p.op("]") { parts.push(Node { op: .Absent }) } else { parts.push(p.expr()?) }
+                if p.take_op(":") { sliced = true; continue }
+                p.need_op("]")?
+                break
+            }
+            if !sliced && parts[0].op == .Absent { fail bad("TemplateSyntaxError: Expected subscript expression") }
+            while sliced && parts.len() < 3 { parts.push(Node { op: .Absent }) }
+            let kids: Vec<Node> = [move a]
+            for x in move parts { kids.push(move x) }
+            a = Node { op: if sliced { .Slice } else { .Item }, kids }
+        } else if p.op("(") {
+            let call = Node { op: .Call, kids: [move a] }
+            p.arguments(mut call)?
+            a = move call
+        } else { return a }
+    }
+}
+
+/// The arguments between parentheses, added to `call`.
+fn Parser.arguments(mut p: Parser, mut call: Node) fails { BadTemplate } {
+    p.need_op("(")?
+    while !p.take_op(")") {
+        if p.op("*") || p.op("**") { fail bad("TemplateSyntaxError: * in arguments is not available on this server") }
+        if p.kind() == .Name && p.toks[p.i + 1].kind == .Op && p.toks[p.i + 1].text == "=" { call.names.push(p.need_name()?); p.i += 1 }
+        else if !call.names.is_empty() { fail bad("TemplateSyntaxError: invalid syntax for function call expression") }
+        call.kids.push(p.expr()?)
+        if !p.op(")") { p.need_op(",")? }
+    }
+}
+
+fn Parser.filters(mut p: Parser, move a: Node) -> Node fails { BadTemplate } {
+    loop {
+        if p.take_op("|") {
+            let f = Node { op: .Filter, text: p.need_name()?, kids: [move a] }
+            if !is_filter(f.text) { fail bad("TemplateAssertionError: No filter named '${f.text}'.") }
+            if p.op("(") { p.arguments(mut f)? }
+            a = move f
+        } else if p.take_word("is") {
+            let negated = p.take_word("not")
+            let t = Node { op: .Test, text: p.need_name()?, kids: [move a] }
+            if !is_test(t.text) { fail bad("TemplateAssertionError: No test named '${t.text}'.") }
+            if p.op("(") { p.arguments(mut t)? }
+            else {
+                let k = p.kind()
+                let plain = k == .Int || k == .Float || k == .Str || p.op("[") || p.op("{")
+                let name = k == .Name && !among(p.toks[p.i].text, ["else", "or", "and", "if", "is", "in", "not"])
+                if plain || name { let x = p.primary()?; t.kids.push(p.postfix(move x)?) }
+            }
+            a = if negated { Node { op: .Not, kids: [move t] } } else { move t }
+        } else if p.op("(") {
+            let call = Node { op: .Call, kids: [move a] }
+            p.arguments(mut call)?
+            a = move call
+        } else { return a }
+    }
+}

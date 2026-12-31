@@ -1,0 +1,174 @@
+/// Signing in: Home Assistant's login flow and OAuth tokens, for one kind of account (name and password).
+namespace lava
+
+const ROUNDS: u64 = 200000
+const IOS: str = "https://home-assistant.io/iOS"
+const ANDROID: str = "https://home-assistant.io/android"
+
+pub fn hash_password(password: str, salt: str, rounds: u64) -> str {
+    std.enc.hex_str(std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), std.bytes.of_str(salt), rounds.to_u32(), 32) catch { _ => return "" })
+}
+
+pub fn new_user(name: str, username: str, password: str) -> User needs { std.sys.Random } {
+    let salt = random_hex(16)
+    User { id: random_hex(16), name: name.clone(), username: username.clone(), hash: hash_password(password, salt, ROUNDS), salt, rounds: ROUNDS }
+}
+
+fn User.opens_with(u: User, password: str) -> bool { if u.hash.starts_with("$$2") { bcrypt_matches(password, u.hash) } else { same(hash_password(password, u.salt, u.rounds), u.hash) } }
+
+pub fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+/// scheme://host[:port]
+fn origin(url: str) -> str {
+    let u = std.url.parse(url) catch { _ => return "" }
+    if u.scheme != "http" && u.scheme != "https" || !u.userinfo.is_empty() { return "" }
+    "${u.scheme}://${u.host}:${u.port ?? (if u.scheme == "https" { 443 } else { 80 })}"
+}
+
+/// Where a login may send its code: back to the page it came from, or to the official apps.
+pub fn may_redirect(client: str, redirect: str) -> bool {
+    if (client == IOS || client == ANDROID) && redirect == "homeassistant://auth-callback" { return true }
+    let from = origin(client)
+    !from.is_empty() && from == origin(redirect)
+}
+
+pub fn verifies(verifier: str, challenge: str) -> bool {
+    verifier.len() >= 43 && verifier.len() <= 128 && same(std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad), challenge)
+}
+
+fn refuse(mut out: std.bytes.Bytes, error: str) { json(mut out, "400 Bad Request", "{\"error\":\"$error\"}") }
+
+const FORM: str = "\"data_schema\":[{\"type\":\"string\",\"name\":\"username\",\"required\":true},{\"type\":\"string\",\"name\":\"password\",\"required\":true}],\"description_placeholders\":null,\"last_step\":null,\"preview\":null,\"step_id\":\"init\""
+
+fn login_form(id: str, errors: str) -> str { "{\"type\":\"form\",\"flow_id\":\"$id\",\"handler\":[\"homeassistant\",null],\"errors\":$errors,$FORM}" }
+
+pub fn Home.begin_login(mut h: Home, body: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
+    let v = std.json.Value.parse(body) catch { _ => return json(mut out, "400 Bad Request", "{\"message\":\"Invalid JSON specified.\"}") }
+    let client = text_at(v, "client_id")
+    let redirect = text_at(v, "redirect_uri")
+    if client.len() > 2000 || redirect.len() > 2000 || text_at(v, "code_challenge").len() > 200 || !may_redirect(client, redirect) { return json(mut out, "403 Forbidden", "{\"message\":\"invalid client id or redirect uri\"}") }
+    let challenge = text_at(v, "code_challenge")
+    if !challenge.is_empty() && text_at(v, "code_challenge_method") != "S256" { return json(mut out, "400 Bad Request", "{\"message\":\"Invalid code challenge\"}") }
+    let now = seconds()
+    let old: Vec<str> = []
+    h.flows.for_each({ k, f => if f.until < now { old.push(k.clone()) } })
+    for k in old { let _ = h.flows.remove(k) }
+    // Too many begun: the oldest goes, so that nobody can keep the others out.
+    if h.flows.len() >= 200 {
+        let oldest: str = ""
+        let least: u64 = now + 601
+        h.flows.for_each({ k, f => if f.until < least { least = f.until; oldest = k.clone() } })
+        let _ = h.flows.remove(oldest)
+    }
+    let id = random_hex(16)
+    h.flows.insert(id.clone(), Flow { client, redirect, challenge, until: now + 600 })
+    json(mut out, "200 OK", login_form(id, "{}"))
+}
+
+/// `from`: the address that asks.
+pub fn Home.continue_login(mut h: Home, id: str, body: str, from: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
+    let v = std.json.Value.parse(body) catch { _ => return json(mut out, "400 Bad Request", "{\"message\":\"Invalid JSON specified.\"}") }
+    let now = seconds()
+    let .Some(f) = h.flows.get_view(id) else { return json(mut out, "404 Not Found", "{\"message\":\"Invalid flow specified\"}") }
+    if f.until < now || f.client != text_at(v, "client_id") { return json(mut out, "400 Bad Request", "{\"message\":\"Invalid client id\"}") }
+    // Checking a password takes a while on purpose; five wrong ones close the door for a minute, to that address only.
+    h.wrong.retain({ w => w.until > now })
+    let tried = h.wrong.find_index({ w => w.from == from })
+    if tried is .Some(i) { if h.wrong[i].count >= 5 { return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}")) } }
+    let name = std.text.ascii_lower_str(text_at(v, "username").trim())
+    let found: str = ""
+    for u in h.saved.users {
+        if u.username == name && u.opens_with(text_at(v, "password")) { found = u.id.clone() }
+    }
+    if found.is_empty() {
+        if tried is .Some(i) { h.wrong[i].count += 1; h.wrong[i].until = now + 60 } else { h.wrong.push(Wrong { from: from.clone(), count: 1, until: now + 60 }) }
+        return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}"))
+    }
+    h.wrong.retain({ w => w.from != from })
+    let .Some(f) = h.flows.remove(id) else { return }
+    let code = random_hex(16)
+    h.codes.insert(code.clone(), Code { client: f.client.clone(), user: found, challenge: f.challenge.clone(), until: now + 600 })
+    json(mut out, "200 OK", "{\"version\":1,\"type\":\"create_entry\",\"flow_id\":\"$id\",\"handler\":[\"homeassistant\",null],\"description\":null,\"description_placeholders\":null,\"context\":{},\"title\":\"Home Assistant Local\",\"minor_version\":1,\"options\":{},\"subentries\":[],\"result\":\"$code\"}")
+}
+
+fn Home.grant(mut h: Home, user: str, refresh: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let now = seconds()
+    let old: Vec<str> = []
+    h.access.for_each({ k, a => if a.until < now { old.push(k.clone()) } })
+    for k in old { let _ = h.access.remove(k) }
+    let token = random_hex(32)
+    h.access.insert(token.clone(), Access { user: user.clone(), refresh: refresh.clone(), until: now + 1800 })
+    token
+}
+
+/// The user an access token belongs to.
+pub fn Home.user_of(h: Home, token: str) -> Option<User> needs { std.sys.Clock } { match h.holder(token) { .Some(x) => .Some(x.0), .None => .None } }
+
+/// The user an access token belongs to, and the refresh token it came from.
+pub fn Home.holder(h: Home, token: str) -> Option<(User, str)> needs { std.sys.Clock } {
+    let .Some(a) = h.access.get_view(token) else { return h.signed_for(token) }
+    if a.until < seconds() { return .None }
+    for u in h.saved.users { if u.id == a.user { return .Some((u.clone(), a.refresh.clone())) } }
+    .None
+}
+
+/// Home Assistant's own access tokens (JWT, HS256): the ones made to last, and those the phones still held at the takeover.
+/// Nothing of a token is read before its signature is known to be good.
+fn Home.signed_for(h: Home, token: str) -> Option<(User, str)> needs { std.sys.Clock } {
+    if token.len() > 4096 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    for r in h.saved.refresh {
+        if r.key.is_empty() || !same(std.enc.base64_str(std.crypto.hmac_sha256(std.bytes.of_str(r.key), signed), .UrlNoPad), parts[2]) { continue }
+        let said = read_json(std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) catch { _ => return .None }))
+        let head = read_json(std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad) catch { _ => return .None }))
+        if word_at(head, "alg") != "HS256" || word_at(said, "iss") != r.id || ((said.member("exp") ?? .None).number() ?? 0.0) < (wall() / 1000000000).to_f64() { return .None }
+        for u in h.saved.users { if u.id == r.user { return .Some((u.clone(), r.token.clone())) } }
+    }
+    .None
+}
+
+/// Forgets a refresh token, and closes what was opened with it.
+pub fn Home.revoke(mut h: Home, token: str) needs { std.sys.Clock } {
+    let before = h.saved.refresh.len()
+    if token.is_empty() { return }
+    h.saved.refresh.retain({ r => r.token != token })
+    if h.saved.refresh.len() == before { return }
+    let dead: Vec<str> = []
+    h.access.for_each({ k, a => if a.refresh == token { dead.push(k.clone()) } })
+    for k in dead { let _ = h.access.remove(k) }
+    h.revoked.push(token.clone())
+    h.touch()
+}
+
+pub fn Home.token(mut h: Home, request: Request, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
+    if form(request, "action") == .Some("revoke") {
+        h.revoke(form(request, "token") ?? "")
+        return answer(mut out, "200 OK", "text/plain", "", [])
+    }
+    let client = form(request, "client_id") ?? ""
+    match form(request, "grant_type") ?? "" {
+        "authorization_code" => {
+            let .Some(c) = h.codes.remove(form(request, "code") ?? "") else { return refuse(mut out, "invalid_request") }
+            if c.until < seconds() || c.client != client { return refuse(mut out, "invalid_request") }
+            let verifier = form(request, "code_verifier") ?? ""
+            if c.challenge.is_empty() != verifier.is_empty() { return refuse(mut out, "invalid_request") }
+            if !c.challenge.is_empty() && !verifies(verifier, c.challenge) { return refuse(mut out, "invalid_grant") }
+            let refresh = random_hex(64)
+            h.saved.refresh.push(Refresh { token: refresh.clone(), client, user: c.user.clone() })
+            h.touch()
+            let access = h.grant(c.user, refresh)
+            json(mut out, "200 OK", "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"refresh_token\":\"$refresh\",\"expires_in\":1800,\"ha_auth_provider\":\"homeassistant\"}")
+        },
+        "refresh_token" => {
+            let token = form(request, "refresh_token") ?? ""
+            let user: str = ""
+            for r in h.saved.refresh { if !token.is_empty() && same(r.token, token) && (client.is_empty() || r.client == client) { user = r.user.clone() } }
+            if user.is_empty() { return refuse(mut out, "invalid_grant") }
+            let access = h.grant(user, token)
+            json(mut out, "200 OK", "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"expires_in\":1800}")
+        },
+        _ => refuse(mut out, "unsupported_grant_type"),
+    }
+}

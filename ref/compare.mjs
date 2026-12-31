@@ -1,0 +1,6 @@
+// Lists, command by command, the fields the reference gives and we don't. node compare.mjs gold-ws.json out-ws.json
+import fs from 'node:fs'; const [g,o]=process.argv.slice(2).map(f=>JSON.parse(fs.readFileSync(f)));
+const parse=x=>{if(typeof x?.b==='string'){try{return{s:x.s,t:x.t,b:JSON.parse(x.b)}}catch{return{s:x.s,t:x.t}}}return x};
+const DATA=/translations|get_icons|services|panels|subscribe_entities|state_changed|\.attributes|components|manifest|history|logbook/;
+const walk=(a,b,p,out)=>{if(a===null||typeof a!=='object')return;if(Array.isArray(a)){if(!Array.isArray(b))out.push(p+' not a list');else if(a.length&&b.length)walk(a[0],b[0],p+'[]',out);return}if(b===null||typeof b!=='object'){out.push(p+' missing');return}for(const k in a){if(!(k in b))out.push(p+'.'+k);else if(!DATA.test(p+'.'+k))walk(a[k],b[k],p+'.'+k,out)}};
+for(const k in g){const b=o[k];if(!b){console.log('ABSENT',k);continue}const x=parse(g[k]),y=parse(b),out=[];if(x.s!==y.s)out.push('status '+x.s+' -> '+y.s);if(Array.isArray(x)&&x[0]?.success!==y[0]?.success)out.push('success '+x[0]?.success+' -> '+y[0]?.success+' '+(y[0]?.error?.code||''));else if(!DATA.test(k))walk(x,y,'',out);if(out.length)console.log(k.slice(0,70),'=>',out.slice(0,14).join(', '))}

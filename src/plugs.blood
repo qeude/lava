@@ -1,0 +1,88 @@
+/// Meross plugs, over the local network: a signed JSON message to http://HOST/config.
+namespace lava
+
+/// Each name is an entity; empty when the house does not use it.
+@derive(std.Json)
+pub struct Plug { host: str, key: str, name: str, outlet: str, signal: str, dnd: str, refresh: str, reload: str, firmware: str, version: str, device: str, uuid: str, mac: str, sealed: bool }
+
+/// The newer ones want their messages encrypted, with a key made of what they are.
+fn Plug.cipher(p: Plug) -> Aes { Aes.new(std.bytes.of_str(std.enc.hex_str(std.crypto.md5(std.bytes.of_str("${p.uuid[3..22]}${p.key[1..9]}${p.mac}${p.key[10..28]}"))))) }
+
+const PLUG_START: str = "0000000000000000"
+
+/// `due`: when to ask it again. `slow`: when to ask what seldom changes.
+pub struct PlugState { due: u64, slow: u64 = 0, missed: u64 = 0 }
+
+const PLUG_ROUND: u64 = 30000000000
+const PLUG_SLOW: u64 = 300000000000
+
+pub fn Plug.has(p: Plug, id: str) -> bool { among(id, [p.outlet.clone(), p.dnd.clone(), p.refresh.clone(), p.reload.clone()]) }
+
+fn Plug.ask(p: Plug, method: str, what: str, payload: str) -> Val needs { Hands } {
+    let id = random_hex(16)
+    let at = floor_div(wall(), 1000000000)
+    let sign = std.enc.hex_str(std.crypto.md5(std.bytes.of_str("$id${p.key}$at")))
+    let body = "{\"header\":{\"messageId\":\"$id\",\"namespace\":\"$what\",\"method\":\"$method\",\"payloadVersion\":1,\"from\":\"/app/0/subscribe\",\"timestamp\":$at,\"timestampMs\":0,\"sign\":\"$sign\"},\"payload\":$payload}"
+    if p.sealed {
+        let plain = std.bytes.of_str(body)
+        for _ in 0..16 - plain.len() % 16 { plain.push(0) }
+        body = std.enc.base64_str(p.cipher().cbc_hide(std.bytes.of_str(PLUG_START), plain), .Standard)
+    }
+    // They hang up on a second question which comes too soon: two more tries.
+    for n in 0..3u64 {
+        if n > 0 { std.sys.Clock.sleep(std.time.millis(400 * n.to_i64())) }
+        let .Some(answer) = local_post(p.host, "/config", body, 4000) else { continue }
+        if p.sealed {
+            let hidden = std.enc.base64_decode_vec(std.bytes.of_str(answer.trim()), .Standard) catch { _ => continue }
+            answer = std.text.from_utf8_lossy(p.cipher().cbc_show(std.bytes.of_str(PLUG_START), hidden)).replace("\0", "").trim()
+        }
+        let v = read_json(answer)
+        if word_at(v.member("header") ?? .None, "method") == "ERROR" { return .None }
+        return match v.member("payload") { .Some(x) => x.clone(), .None => .None }
+    }
+    .None
+}
+
+fn deep(v: Val, path: Vec<str>) -> Val {
+    let at = v.clone()
+    for k in path { let next: Val = match at.member(k) { .Some(x) => x.clone(), .None => .None }; at = next }
+    at
+}
+
+fn on_word(v: Val) -> str { match v.number() { .Some(n) => if n != 0.0 { "on" } else { "off" }, .None => "" } }
+
+pub fn Plug.poll(p: Plug, mut s: PlugState, mut said: Vec<Report>) needs { Hands } {
+    s.due = std.sys.Clock.now() + PLUG_ROUND
+    let all = p.ask("GET", "Appliance.System.All", "{}")
+    if all is .None {
+        s.missed += 1
+        // One lost question is not a lost plug.
+        if s.missed == 2 { for id in [p.outlet.clone(), p.signal.clone(), p.dnd.clone(), p.firmware.clone()] { if !id.is_empty() { said.push(Report { entity: id.clone(), state: "unavailable" }) } } }
+        return
+    }
+    if s.missed > 1 { s.slow = 0 }
+    s.missed = 0
+    let toggles = as_list(.Some(deep(all, ["all", "digest", "togglex"])))
+    if !p.outlet.is_empty() && !toggles.is_empty() { said.push(Report { entity: p.outlet.clone(), state: on_word(toggles[0].member("onoff") ?? .None) }) }
+    let version = word_at(deep(all, ["all", "system", "firmware"]), "version")
+    if !p.firmware.is_empty() { said.push(Report { entity: p.firmware.clone(), state: "off", more: [("installed_version", quote(version)), ("latest_version", quote(version))] }) }
+    if s.slow > std.sys.Clock.now() { return }
+    s.slow = std.sys.Clock.now() + PLUG_SLOW
+    let run = deep(p.ask("GET", "Appliance.System.Runtime", "{}"), ["runtime", "signal"])
+    if run.number() is .Some(n) { if !p.signal.is_empty() { said.push(Report { entity: p.signal.clone(), state: show_float(n) }) } }
+    p.say_dnd("", "", mut said)
+}
+
+fn Plug.say_dnd(p: Plug, context: str, user: str, mut said: Vec<Report>) needs { Hands } {
+    if p.dnd.is_empty() { return }
+    // "Do not disturb" on means its small light is off.
+    if deep(p.ask("GET", "Appliance.System.DNDMode", "{}"), ["DNDMode", "mode"]).number() is .Some(n) { said.push(Report { entity: p.dnd.clone(), state: if n == 0.0 { "on" } else { "off" }, more: [("color_mode", if n == 0.0 { "\"onoff\"" } else { "null" })], context: context.clone(), user: user.clone() }) }
+}
+
+pub fn Plug.obey(p: Plug, mut s: PlugState, o: Order, mut said: Vec<Report>) needs { Hands } {
+    if o.entity == p.refresh || o.entity == p.reload { s.slow = 0; return p.poll(mut s, mut said) }
+    let on = o.service == "turn_on"
+    let done = if o.entity == p.outlet { p.ask("SET", "Appliance.Control.ToggleX", "{\"togglex\":{\"channel\":0,\"onoff\":${if on { "1" } else { "0" }}}}") } else { p.ask("SET", "Appliance.System.DNDMode", "{\"DNDMode\":{\"mode\":${if on { "0" } else { "1" }}}}") }
+    if done is .None { said.push(Report { entity: o.entity.clone(), state: "", trouble: "${p.name} did not answer" }); s.due = 0; return }
+    if o.entity == p.dnd { p.say_dnd(o.context, o.user, mut said) } else { said.push(Report { entity: o.entity.clone(), state: if on { "on" } else { "off" }, context: o.context.clone(), user: o.user.clone() }) }
+}

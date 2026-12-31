@@ -1,0 +1,122 @@
+/// The Freebox, over its own HTTPS API on the local network.
+namespace lava
+
+/// `entities`: what each entity shows, by the name the box gives it ("temp_t1", "lan_port 3 link", "host 60:7A:..").
+@derive(std.Json)
+pub struct Freebox { base: str = "", token: str = "", mac: str = "", version: str = "", entities: Map<str, str> = Map.new() }
+
+const BOX_ROUND: u64 = 30000000000
+
+fn hex_of(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..b.len() { let x = b[i].to_u64(); out = "$out${digits[x / 16..x / 16 + 1]}${digits[x % 16..x % 16 + 1]}" }
+    out
+}
+
+/// Opens a session: the box gives a challenge, and takes back what the token makes of it.
+fn Freebox.open(b: Freebox, trust: str) -> str needs { std.sys.Process, std.sys.Random } {
+    let asked = fetch([Errand { key: "", url: "${b.base}login" }], trust)
+    let challenge = word_at(read_json(asked[0].body).member("result") ?? .None, "challenge")
+    if challenge.is_empty() { return "" }
+    let password = hex_of(std.crypto.hmac_sha1(std.bytes.of_str(b.token), std.bytes.of_str(challenge)))
+    let got = fetch([Errand { key: "", url: "${b.base}login/session/", method: "POST", body: "{\"app_id\":\"hass\",\"password\":\"$password\"}" }], trust)
+    word_at(read_json(got[0].body).member("result") ?? .None, "session_token")
+}
+
+/// Asks each of `paths`; opens a session first when there is none or when it has ended. Empty when the box doesn't answer all of them.
+fn Freebox.ask(b: Freebox, mut session: str, method: str, paths: Vec<str>, trust: str) -> Vec<Val> needs { std.sys.Process, std.sys.Random } {
+    for turn in 0..2u64 {
+        if session.is_empty() { session = b.open(trust) }
+        if session.is_empty() { return [] }
+        let heads: Vec<str> = ["X-Fbx-App-Auth: $session"]
+        let out: Vec<Val> = []
+        for a in fetch(paths.map { p => Errand { key: "", url: "${b.base}$p", method: method.clone(), heads: heads.clone() } }, trust) {
+            let v = read_json(a.body)
+            if equals(v.member("success") ?? .None, .Bool(true)) { out.push(v.member("result") ?? .None) }
+            else if ["auth_required", "invalid_session"][..].to_vec().contains(word_at(v, "error_code")) { session = ""; break }
+            else { return [] }
+        }
+        if !session.is_empty() { return out }
+    }
+    []
+}
+
+fn local_time(zone: time.TimeZone, seconds: i64) -> str { quote(show_time(zone, ns_of(seconds), offset_at(zone, ns_of(seconds), LOCAL), "T")[..19]) }
+
+fn Freebox.say(b: Freebox, mut said: Vec<Report>, key: str, state: str, more: Vec<(str, str)>) { if b.entities.lookup(key) is .Some(e) { said.push(Report { entity: e.clone(), state: state.clone(), more: more.clone() }) } }
+
+/// Everything the box knows of itself, as reports.
+fn Freebox.read(b: Freebox, mut session: str, trust: str, zone: time.TimeZone) -> Vec<Report> needs { std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let hosts = false
+    b.entities.for_each({ k, _ => if k.starts_with("host ") { hosts = true } })
+    let paths: Vec<str> = ["system/", "connection/", "call/log/", "switch/status/"]
+    if hosts { paths.push("lan/browser/pub/") }
+    let got = b.ask(mut session, "GET", paths, trust)
+    let said: Vec<Report> = []
+    if got.is_empty() { return said }
+    let system = got[0]
+    let line = got[1]
+    for s in as_list(system.member("sensors")) { b.say(mut said, word_at(s, "id"), (s.member("value") ?? .None).show(zone), []) }
+    for s in as_list(system.member("fans")) { b.say(mut said, word_at(s, "id"), (s.member("value") ?? .None).show(zone), []) }
+    for k in ["state", "ipv4", "ipv6"] { let w = word_at(line, k); b.say(mut said, k, if w.is_empty() { "unknown" } else { w }, []) }
+    for k in ["bandwidth_down", "bandwidth_up"] { if (line.member(k) ?? .None).number() is .Some(x) { b.say(mut said, k, show_float(x / 1000000.0), []) } }
+    for k in ["rate_down", "rate_up"] { if (line.member(k) ?? .None).number() is .Some(x) { b.say(mut said, k, show_float(std.f64.round_ties_even(x / 10.0) / 100.0), []) } }
+    let missed: Vec<(str, str)> = []
+    for c in as_list(.Some(got[2].clone())) {
+        if word_at(c, "type") != "missed" || !equals(c.member("new") ?? .None, .Bool(true)) { continue }
+        missed.push((iso_plain(ns_of(((c.member("datetime") ?? .None).number() ?? 0.0).to_i64())), quote(word_at(c, "name"))))
+    }
+    b.say(mut said, "missed", "${missed.len()}", missed)
+    for p in as_list(.Some(got[3].clone())) {
+        let id = (p.member("id") ?? .None).show(zone)
+        let up = word_at(p, "link") == "up"
+        b.say(mut said, "lan_port $id link", if up { "on" } else { "off" }, [])
+        // A port that is down still tells a speed.
+        b.say(mut said, "lan_port $id speed", if up { (p.member("speed") ?? .None).show(zone) } else { "unknown" }, [])
+    }
+    // The hour it started, to the second: worked out from how long it has run, so it may move by one.
+    let since = wall() / 1000000000 - ((system.member("uptime_val") ?? .None).number() ?? 0.0).to_i64()
+    b.say(mut said, "box", "home", [("in_zones", "[\"zone.home\"]"), ("IPv4", quote(word_at(line, "ipv4"))), ("IPv6", quote(word_at(line, "ipv6"))), ("connection_type", quote(word_at(line, "media"))),
+        ("uptime", local_time(zone, since)), ("firmware_version", quote(word_at(system, "firmware_version"))), ("serial", quote(word_at(system, "serial")))])
+    if hosts { for d in as_list(.Some(got[4].clone())) {
+        let active = equals(d.member("active") ?? .None, .Bool(true))
+        b.say(mut said, "host ${word_at(d.member("l2ident") ?? .None, "id")}", if active { "home" } else { "not_home" }, [("in_zones", if active { "[\"zone.home\"]" } else { "[]" }),
+            ("last_time_reachable", local_time(zone, ((d.member("last_time_reachable") ?? .None).number() ?? 0.0).to_i64())), ("last_time_activity", local_time(zone, ((d.member("last_activity") ?? .None).number() ?? 0.0).to_i64()))])
+    } }
+    said
+}
+
+pub fn work_freebox(b: Freebox, trust: str, zone: time.TimeZone, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let session = ""
+    let failed = false
+    let first = true
+    let due: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        let order: Option<Order> = .None
+        match move orders.recv_timeout(if due > now { due - now } else { 0 }) { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => return, .Err(.Timeout) => () }
+        if b.base.is_empty() { due = now + 3600000000000; continue }
+        if order is .Some(o) {
+            for (key, path) in [("reboot", "system/reboot/"), ("mark_calls_as_read", "call/log/mark_all_as_read/")] {
+                if b.entities.lookup(key) != .Some(o.entity.clone()) || o.service != "press" { continue }
+                if b.ask(mut session, "POST", [path.clone()], trust).is_empty() { let _ = reports.try_send(Report { entity: o.entity.clone(), state: "", trouble: "the Freebox did not take it" }) }
+                due = 0
+            }
+            continue
+        }
+        due = std.sys.Clock.now() + BOX_ROUND
+        let said = b.read(mut session, trust, zone)
+        if said.is_empty() {
+            if !failed { b.entities.for_each({ k, e => said.push(Report { entity: e.clone(), state: "unavailable", trouble: if k == "box" { "the Freebox does not answer" } else { "" } }) }) }
+            failed = true
+        } else {
+            // The buttons say nothing of themselves; they come back with the rest.
+            if failed || first { for k in ["reboot", "mark_calls_as_read"] { if b.entities.lookup(k) is .Some(e) { said.push(Report { entity: e.clone(), state: "back" }) } } }
+            failed = false
+            first = false
+        }
+        for r in move said { let _ = reports.try_send(move r) }
+        bell.wake()
+    }
+}

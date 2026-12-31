@@ -1,0 +1,264 @@
+{
+ "first": [
+  "end_time",
+  "events",
+  "partial",
+  "start_time"
+ ],
+ "firstHistory": [
+  "end_time",
+  "start_time",
+  "states"
+ ],
+ "all": [
+  {
+   "state": "on",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_on",
+   "context_event_type": "call_service"
+  },
+  {
+   "state": "off",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_off",
+   "context_event_type": "call_service"
+  },
+  {
+   "name": "Soi",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.soi",
+   "context_id": "…",
+   "item_id": "soi",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Langue",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.langue",
+   "context_id": "…",
+   "item_id": "langue",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Essai",
+   "message": "avec entité",
+   "domain": "light",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "logbook",
+   "context_service": "log",
+   "context_event_type": "call_service"
+  }
+ ],
+ "some": [
+  {
+   "state": "on",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_on",
+   "context_event_type": "call_service"
+  },
+  {
+   "state": "off",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_off",
+   "context_event_type": "call_service"
+  },
+  {
+   "name": "Soi",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.soi",
+   "context_id": "…",
+   "item_id": "soi",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Langue",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.langue",
+   "context_id": "…",
+   "item_id": "langue",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Essai",
+   "message": "avec entité",
+   "domain": "light",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "logbook",
+   "context_service": "log",
+   "context_event_type": "call_service"
+  }
+ ],
+ "past": [
+  {
+   "s": "off",
+   "a": true,
+   "lu": "number"
+  },
+  {
+   "s": "on",
+   "a": true,
+   "lu": "number"
+  },
+  {
+   "s": "off",
+   "a": true,
+   "lu": "number"
+  }
+ ],
+ "whole": [
+  {
+   "s": "off",
+   "a": false,
+   "lu": "number"
+  },
+  {
+   "s": "on",
+   "lu": "number"
+  },
+  {
+   "s": "on",
+   "lu": "number",
+   "lc": "number"
+  },
+  {
+   "s": "off",
+   "lu": "number"
+  }
+ ],
+ "asked": [
+  {
+   "state": "on",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_on",
+   "context_event_type": "call_service"
+  },
+  {
+   "state": "off",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_off",
+   "context_event_type": "call_service"
+  },
+  {
+   "name": "Soi",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.soi",
+   "context_id": "…",
+   "item_id": "soi",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Langue",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.langue",
+   "context_id": "…",
+   "item_id": "langue",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number"
+  },
+  {
+   "name": "Essai",
+   "message": "avec entité",
+   "domain": "light",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "logbook",
+   "context_service": "log",
+   "context_event_type": "call_service"
+  }
+ ],
+ "askedSome": [
+  {
+   "state": "on",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_on",
+   "context_event_type": "call_service"
+  },
+  {
+   "state": "off",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "light",
+   "context_service": "turn_off",
+   "context_event_type": "call_service"
+  },
+  {
+   "name": "Soi",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.soi",
+   "context_id": "…",
+   "item_id": "soi",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number",
+   "context_user_id": "…"
+  },
+  {
+   "name": "Langue",
+   "message": "triggered by event 'essai'",
+   "source": "event 'essai'",
+   "entity_id": "automation.langue",
+   "context_id": "…",
+   "item_id": "langue",
+   "run_id": "…",
+   "domain": "automation",
+   "when": "number",
+   "context_user_id": "…"
+  },
+  {
+   "name": "Essai",
+   "message": "avec entité",
+   "domain": "light",
+   "entity_id": "LAMP",
+   "when": "number",
+   "context_user_id": "…",
+   "context_domain": "logbook",
+   "context_service": "log",
+   "context_event_type": "call_service"
+  }
+ ]
+}

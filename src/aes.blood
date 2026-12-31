@@ -1,0 +1,102 @@
+/// AES (FIPS 197) in CBC mode, which some devices of the house speak on the local network. Checked in tests.blood.
+/// Table lookups take a time that depends on the key: good enough at home, not for the internet.
+namespace lava
+
+/// The rounds' keys and both substitution tables.
+pub struct Aes { keys: Vec<u8>, there: Vec<u8>, back: Vec<u8>, turns: u64 }
+
+fn doubled(x: u8) -> u8 { ((x.to_u32() << 1) ^ (if x >= 128 { 0x11b } else { 0 }) & 0x1ff).to_u8() }
+
+fn times(x: u8, n: u8) -> u8 {
+    let out: u8 = 0
+    let a = x
+    let left = n
+    while left > 0 { if (left & 1) == 1 { out = out ^ a }; a = doubled(a); left = left >> 1 }
+    out
+}
+
+/// `key`: 16, 24 or 32 bytes.
+pub fn Aes.new(key: Vec<u8>) -> Aes {
+    let there: Vec<u8> = Vec.zeroed_u8(256)
+    let back: Vec<u8> = Vec.zeroed_u8(256)
+    // Powers of 3 give every byte but 0; `q` runs the other way and stays the inverse of `p`.
+    let p: u8 = 1
+    let q: u8 = 1
+    for _ in 0..255u64 {
+        p = p ^ doubled(p)
+        q = times(q, 0xf6)
+        let x = q.to_u32() | (q.to_u32() << 8)
+        let s = (((x ^ (x >> 7) ^ (x >> 6) ^ (x >> 5) ^ (x >> 4)) & 255) ^ 0x63).to_u8()
+        there[p.to_u64()] = s
+    }
+    there[0] = 0x63
+    for i in 0..256u64 { back[there[i].to_u64()] = i.to_u8() }
+    let n = key.len() / 4
+    let turns = n + 6
+    let keys = key.clone()
+    let ring: u8 = 1
+    for i in n..(turns + 1) * 4 {
+        let w: Vec<u8> = keys[keys.len() - 4..].to_vec()
+        if i % n == 0 {
+            w = [there[w[1].to_u64()] ^ ring, there[w[2].to_u64()], there[w[3].to_u64()], there[w[0].to_u64()]]
+            ring = doubled(ring)
+        } else if n > 6 && i % n == 4 { for k in 0..4u64 { w[k] = there[w[k].to_u64()] } }
+        for k in 0..4u64 { keys.push(keys[(i - n) * 4 + k] ^ w[k]) }
+    }
+    Aes { keys, there, back, turns }
+}
+
+fn Aes.mask(a: Aes, mut b: Vec<u8>, turn: u64) { for i in 0..16u64 { b[i] = b[i] ^ a.keys[turn * 16 + i] } }
+
+fn Aes.hide(a: Aes, mut b: Vec<u8>) {
+    a.mask(mut b, 0)
+    for turn in 1..a.turns + 1 {
+        let c: Vec<u8> = Vec.zeroed_u8(16)
+        for i in 0..16u64 { c[i] = a.there[b[(i * 5) % 16].to_u64()] }
+        if turn < a.turns { for k in 0..4u64 { mix(mut c, k * 4, 2, 3, 1, 1) } }
+        b = move c
+        a.mask(mut b, turn)
+    }
+}
+
+fn Aes.show(a: Aes, mut b: Vec<u8>) {
+    for left in 0..a.turns {
+        let turn = a.turns - left
+        a.mask(mut b, turn)
+        if turn < a.turns { for k in 0..4u64 { mix(mut b, k * 4, 14, 11, 13, 9) } }
+        let c: Vec<u8> = Vec.zeroed_u8(16)
+        for i in 0..16u64 { c[(i * 5) % 16] = a.back[b[i].to_u64()] }
+        b = move c
+    }
+    a.mask(mut b, 0)
+}
+
+fn mix(mut b: Vec<u8>, at: u64, x: u8, y: u8, z: u8, t: u8) {
+    let v: Vec<u8> = b[at..at + 4].to_vec()
+    for i in 0..4u64 { b[at + i] = times(v[i], x) ^ times(v[(i + 1) % 4], y) ^ times(v[(i + 2) % 4], z) ^ times(v[(i + 3) % 4], t) }
+}
+
+/// `data` must be whole blocks of 16 bytes; what is over is left out.
+pub fn Aes.cbc_hide(a: Aes, start: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let last = start.clone()
+    for n in 0..data.len() / 16 {
+        for i in 0..16u64 { last[i] = last[i] ^ data[n * 16 + i] }
+        a.hide(mut last)
+        for i in 0..16u64 { out.push(last[i]) }
+    }
+    out
+}
+
+pub fn Aes.cbc_show(a: Aes, start: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let last = start.clone()
+    for n in 0..data.len() / 16 {
+        let c: Vec<u8> = data[n * 16..n * 16 + 16].to_vec()
+        let b = c.clone()
+        a.show(mut b)
+        for i in 0..16u64 { out.push(b[i] ^ last[i]) }
+        last = move c
+    }
+    out
+}

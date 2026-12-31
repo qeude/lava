@@ -1,0 +1,17 @@
+ref/config
+ref/www
+ref/node_modules
+ref/token.json
+ref/gold-ui*
+ref/*.png
+web/
+data/
+build/
+ref/token*
+ref/out-*
+release/
+ref/real/
+data-*/
+__pycache__
+tools/house.env
+ref/zigbee_blueprint.yaml

@@ -1,0 +1,1243 @@
+/// The Zigbee devices, a bulb and a remote, through a USB dongle that speaks EZSP (Silicon Labs), as ZHA drives them.
+/// The network is the one the dongle remembers: nothing here forms, leaves or changes one.
+namespace lava
+
+/// A device as the settings know it. `known`: its attributes at that time, by "cluster:attribute". `entities`: by what they show.
+@derive(std.Json)
+pub struct ZigbeeThing { ieee: str = "", id: str = "", nwk: u64 = 0, seen: i64 = 0, build: str = "", known: Map<str, i64> = Map.new(), entities: Map<str, str> = Map.new() }
+
+/// Without a port there is no dongle. The silences, in seconds, are how long the bulb and the remote may say nothing; `check`, the time between two looks at that (0: 30 to 45 s).
+@derive(std.Json)
+pub struct Zigbee { port: str = "", bulb: ZigbeeThing = ZigbeeThing {}, remote: ZigbeeThing = ZigbeeThing {}, mains_silence: i64 = 7200, battery_silence: i64 = 21600, check: u64 = 0 }
+
+bundle Serial = { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Fs }
+
+const BULB: u64 = 0
+const REMOTE: u64 = 1
+const SECOND: u64 = 1000000000
+
+// ---- bytes, the low one first ----
+
+/// A whole number of `size` bytes; what is missing counts as 0.
+fn low(b: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { if at + i < b.len() { n = n | (b[at + i].to_u64() << (8 * i)) } }
+    n
+}
+fn put_low(mut out: Vec<u8>, n: u64, size: u64) { for i in 0..size { out.push(((n >> (8 * i)) & 255).to_u8()) } }
+fn put_all(mut out: Vec<u8>, b: [u8]) { for i in 0..b.len() { out.push(b[i]) } }
+fn signed(n: u64, size: u64) -> i64 {
+    if size >= 8 { return (n & 0x7FFFFFFFFFFFFFFF).to_i64() }
+    if n >= 1u64 << (size * 8 - 1) { n.to_i64() - (1u64 << (size * 8)).to_i64() } else { n.to_i64() }
+}
+/// "08:dd:…" as it travels, last byte first.
+pub fn ieee_bytes(s: str) -> Vec<u8> {
+    let b = std.enc.hex_decode_vec(s.replace(":", "")) ?? []
+    let out: Vec<u8> = []
+    for i in 0..b.len() { out.push(b[b.len() - 1 - i]) }
+    out
+}
+
+// ---- the port ----
+
+/// Opens a serial port raw at 115200 bauds; -1 when it isn't there.
+fn open_port(path: str) -> i32 needs { Serial } {
+    // Read and write, not as our terminal, without waiting.
+    let fd = std.os.Libc.open(path, 0x902, 0) catch { _ => return -1 }
+    let t = std.os.SockValue { bytes: [0; 128] }
+    // The kernel's termios: four words of flags, the line, then the characters. TCGETS, then TCSETS.
+    let _ = std.os.Libc.ioctl(fd, 0x5401, mut t) catch { _ => { close_port(fd); return -1 } }
+    t.put_u32_le(0, 0)
+    t.put_u32_le(4, 0)
+    // 115200 bauds, 8 bits, may read, without modem lines.
+    t.put_u32_le(8, 0x1002 | 0x30 | 0x80 | 0x800)
+    t.put_u32_le(12, 0)
+    // VTIME and VMIN: a read gives what there is.
+    t.bytes[17 + 5] = 0
+    t.bytes[17 + 6] = 0
+    let _ = std.os.Libc.ioctl(fd, 0x5402, mut t) catch { _ => { close_port(fd); return -1 } }
+    fd
+}
+fn close_port(fd: i32) needs { Serial } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+// ---- the dongle: EZSP, one command at a time, and what it tells by itself ----
+
+const EZSP_VERSIONS: [u64; 6] = [13, 14, 16, 17, 18, 19]
+const EZSP_PATIENCE: u64 = 10000000000
+
+/// `told`: what came without being asked, by its number.
+struct Dongle { fd: i32 = -1, line: Ash = Ash {}, version: u64 = 0, count: u8 = 0, told: Vec<(u64, Vec<u8>)> = [], answer: Option<Vec<u8>> = .None, awaited: u64 = 0, lost: str = "", ieee: Vec<u8> = [], missed: u64 = 0 }
+
+/// Writes what waits, then takes in what comes within `patience` milliseconds.
+fn Dongle.turn(mut d: Dongle, patience: i32) needs { Serial } {
+    d.flush()
+    if !d.lost.is_empty() { return }
+    // Readable, or hung up.
+    let watched = std.os.poll_batch(d.fd, 1)
+    let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), patience) catch { _ => 0 }
+    if ready > 0 {
+        let room: Vec<u8> = Vec.zeroed_u8(4096)
+        let n = std.os.Libc.read(d.fd, mut room) catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { -1 } else { 0 } }
+        if n == 0 { d.lost = "the dongle is unplugged"; return }
+        if n > 0 { d.line.take(room[..n.to_u64()], std.sys.Clock.now()) }
+    }
+    d.line.tend(std.sys.Clock.now())
+    d.flush()
+    if !d.line.lost.is_empty() { d.lost = d.line.lost.clone(); return }
+    let frames = std.mem.replace(mut d.line.got, [])
+    for f in frames { d.sort(f) }
+}
+
+fn Dongle.flush(mut d: Dongle) needs { Serial } {
+    while !d.line.out.is_empty() && d.lost.is_empty() {
+        let n = std.os.Libc.write(d.fd, d.line.out) catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { 0 } else { -1 } }
+        if n < 0 { d.lost = "the dongle is unplugged"; return }
+        // The port is full: the rest goes at the next turn.
+        if n == 0 { return }
+        d.line.out = d.line.out[n.to_u64()..].to_vec()
+    }
+}
+
+/// Tells the answer that is waited for from the rest.
+fn Dongle.sort(mut d: Dongle, f: Vec<u8>) {
+    if f.len() < 4 { return }
+    // Only the very first answer has a one-byte number.
+    let old = d.version == 0
+    if !old && f.len() < 5 { return }
+    let id = if old { f[2].to_u64() } else { low(f, 3, 2) }
+    let body = f[if old { 3 } else { 5 }..].to_vec()
+    // 88: it knows no such command.
+    if d.answer is .None && f[0] == d.count && (id == d.awaited || id == 88) { d.answer = .Some(if id == 88 { [] } else { body }); return }
+    if d.told.len() < 1000 { d.told.push((id, move body)) }
+}
+
+/// One command and its answer; none when it doesn't come.
+fn Dongle.ask(mut d: Dongle, id: u64, data: [u8]) -> Option<Vec<u8>> needs { Serial } {
+    if !d.lost.is_empty() { return .None }
+    d.count = if d.count == 255 { 0 } else { d.count + 1 }
+    let f: Vec<u8> = [d.count, 0]
+    if d.version == 0 { f.push(id.to_u8()) } else { f.push(1); put_low(mut f, id, 2) }
+    put_all(mut f, data)
+    d.awaited = id
+    d.answer = .None
+    let now = std.sys.Clock.now()
+    d.line.send(f, now)
+    while d.lost.is_empty() && std.sys.Clock.now() < now + EZSP_PATIENCE {
+        d.turn(100)
+        if d.answer is .Some(a) { let got = a.clone(); return .Some(got) }
+    }
+    .None
+}
+
+/// Whether an answer begins with a status that says yes. It takes four bytes since version 14.
+fn Dongle.fine(d: Dongle, answer: Option<Vec<u8>>) -> bool {
+    let .Some(a) = answer else { return false }
+    !a.is_empty() && low(a, 0, d.status_size()) == 0
+}
+fn Dongle.status_size(d: Dongle) -> u64 { if d.version >= 14 { 4 } else { 1 } }
+
+fn Dongle.wait_told(mut d: Dongle, id: u64, value: u64, patience: u64) -> bool needs { Serial } {
+    let end = std.sys.Clock.now() + patience * SECOND
+    while d.lost.is_empty() {
+        for t in d.told { if t.0 == id && low(t.1, 0, d.status_size()) == value { return true } }
+        if std.sys.Clock.now() >= end { return false }
+        d.turn(100)
+    }
+    false
+}
+
+/// What ZHA sets before the network comes up: a number, its value, and whether a greater one may stay.
+const EZSP_SETTINGS: [(u64, u64, bool); 15] = [
+    (26, 200, true), (19, 8, false), (56, 90, false), (18, 7680, false), (12, 2, false), (45, 1, true), (6, 16, true), (25, 2, true),
+    (13, 5, false), (5, 16, true), (34, 2, false), (30, 4, true), (17, 32, true), (42, 3, false), (1, 255, false),
+]
+
+/// Takes up the network the dongle remembers. What went wrong, or "".
+fn Dongle.begin(mut d: Dongle) -> str needs { Serial } {
+    let up = false
+    for _ in 0..3u64 {
+        d.line.reset()
+        let end = std.sys.Clock.now() + 2500000000
+        while d.lost.is_empty() && !d.line.open && std.sys.Clock.now() < end { d.turn(100) }
+        if !d.lost.is_empty() { return d.lost.clone() }
+        if d.line.open { up = true; break }
+    }
+    if !up { return "the dongle does not answer" }
+    let .Some(first) = d.ask(0, [4]) else { return "the dongle does not answer" }
+    let version = low(first, 0, 1)
+    if !EZSP_VERSIONS[..].to_vec().contains(version) { return "the dongle speaks EZSP $version, which is not known here" }
+    d.version = version
+    if d.ask(0, [version.to_u8()]) is .None { return "the dongle does not answer" }
+    // One more try when the air is busy.
+    let _ = d.ask(171, [0x3A, 1, 1])
+    for s in EZSP_SETTINGS {
+        let (id, value, at_least) = s
+        let was = d.ask(82, [id.to_u8()])
+        if at_least && d.fine(was) && low(was ?? [], d.status_size(), 2) >= value { continue }
+        let set: Vec<u8> = [id.to_u8()]
+        put_low(mut set, value, 2)
+        let _ = d.ask(83, set)
+    }
+    // The endpoints ZHA shows to the devices.
+    for e in ["0104010004000604000006000a001900250001050100200000050205", "025ec020080001000000", "f2e0a1660000010121002100"] { let _ = d.ask(2, hex_bytes(e)) }
+    let state = d.ask(24, [])
+    if low(state ?? [], 0, 1) != 2 {
+        let went = d.ask(23, [0, 0])
+        if !d.fine(went) {
+            if !d.lost.is_empty() { return d.lost.clone() }
+            let why = low(went ?? [], 0, d.status_size())
+            return if why == (if d.version >= 14 { 0x17 } else { 0x93 }) { NO_NETWORK } else { "the dongle does not take up its network (status $why)" }
+        }
+        if !d.wait_told(25, if d.version >= 14 { 0x15 } else { 0x90 }, 10) { return if d.lost.is_empty() { "the Zigbee network does not come up" } else { d.lost.clone() } }
+    }
+    d.ieee = d.ask(38, []) ?? []
+    if d.ieee.len() != 8 { return "the dongle does not give its address" }
+    let _ = d.ask(16, hex_bytes("00f9ff0a003c00030100"))
+    let _ = d.ask(90, [0])
+    // Keys are given again to who has them; nobody new comes in.
+    for p in [[5u8, 0x51], [6, 0x60], [0, 3]] { let _ = d.ask(85, p) }
+    // The group the remotes of IKEA speak to.
+    let _ = d.ask(100, hex_bytes("0000000100"))
+    let _ = d.ask(34, [0])
+    d.lost.clone()
+}
+const NO_NETWORK: str = "the dongle holds no network"
+fn hex_bytes(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+/// The address of a message within a device. `options`: 0x40 asks for a receipt, 0x100 finds a way when none is known, 0x200 finds a new one.
+struct Way { profile: u64 = 0x104, cluster: u64, from: u64 = 1, to: u64 = 1, options: u64 = 0x100 }
+
+pub fn aps_frame(w: Way, sequence: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_low(mut out, w.profile, 2)
+    put_low(mut out, w.cluster, 2)
+    put_low(mut out, w.from, 1)
+    put_low(mut out, w.to, 1)
+    put_low(mut out, w.options, 2)
+    put_low(mut out, 0, 2)
+    out.push(sequence)
+    out
+}
+
+/// The body of sendUnicast.
+pub fn unicast_body(version: u64, nwk: u64, w: Way, sequence: u8, tag: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    put_low(mut out, nwk, 2)
+    put_all(mut out, aps_frame(w, sequence))
+    put_low(mut out, tag.to_u64(), if version >= 14 { 2 } else { 1 })
+    out.push(data.len().to_u8())
+    put_all(mut out, data)
+    out
+}
+
+/// Hands a message over to the dongle, which says later whether it arrived. `patient`: the device sleeps, and fetches its messages when it wakes.
+fn Dongle.send(mut d: Dongle, index: u64, ieee: [u8], nwk: u64, w: Way, sequence: u8, tag: u8, data: [u8], patient: bool) -> bool needs { Serial } {
+    let had = d.ask(127, ieee)
+    let was = if d.version >= 14 { d.fine(had) } else { low(had ?? [], 0, 1) == 1 }
+    if was != patient {
+        let found = d.ask(96, ieee) ?? []
+        let known = if d.version >= 14 { d.fine(.Some(found.clone())) && low(found, 4, 2) != 0xFFFF } else { found.len() >= 2 && low(found, 0, 2) != 0xFFFF }
+        let set: Vec<u8> = []
+        if !known { set.push(index.to_u8()) }
+        put_all(mut set, ieee)
+        if !known { put_low(mut set, nwk, 2) }
+        set.push(if patient { 1 } else { 0 })
+        let _ = d.ask(if known { 126 } else { 130 }, set)
+    }
+    let sent = d.ask(52, unicast_body(d.version, nwk, w, sequence, tag, data))
+    d.fine(sent)
+}
+
+fn Dongle.broadcast(mut d: Dongle, to: u64, w: Way, sequence: u8, data: [u8]) needs { Serial } {
+    let out: Vec<u8> = []
+    if d.version >= 14 { put_low(mut out, 0xFFFF, 2) }
+    put_low(mut out, to, 2)
+    if d.version >= 14 { out.push(0) }
+    put_all(mut out, aps_frame(w, sequence))
+    out.push(0)
+    put_low(mut out, sequence.to_u64(), if d.version >= 14 { 2 } else { 1 })
+    out.push(data.len().to_u8())
+    put_all(mut out, data)
+    let _ = d.ask(54, out)
+}
+
+// ---- what is kept from one run to the next ----
+
+/// `x` below 0: the colour is a warmth, `mired`. -1: not known. `fade_off`, `off_level`: how it was turned off, for the next time it is turned on.
+@derive(std.Json)
+pub struct Lamp { on: bool = false, level: i64 = -1, mired: i64 = -1, x: f64 = -1.0, y: f64 = -1.0, warm: bool = true, looping: bool = false, fade_off: bool = false, off_level: i64 = -1 }
+
+@derive(std.Json)
+struct ZigbeeMemo { nwk: u64 = 0, seen: i64 = 0, build: str = "", known: Map<str, i64> = Map.new() }
+
+/// `pressed`: when each button was, and `presses`: how.
+@derive(std.Json)
+struct ZigbeeKept { bulb: ZigbeeMemo, remote: ZigbeeMemo, lamp: Lamp, pressed: Map<str, str> = Map.new(), presses: Map<str, str> = Map.new() }
+
+fn ZigbeeThing.memo(t: ZigbeeThing) -> ZigbeeMemo { ZigbeeMemo { nwk: t.nwk, seen: t.seen * 1000000000, build: t.build.clone(), known: t.known.clone() } }
+
+fn ZigbeeThing.last(t: ZigbeeThing, key: str) -> i64 { t.known.lookup(key) ?? -1 }
+fn ZigbeeThing.lamp(t: ZigbeeThing) -> Lamp {
+    let (x, y) = (t.last("768:3"), t.last("768:4"))
+    let warm = t.last("768:8") == 2
+    Lamp { on: t.last("6:0") == 1, level: t.last("8:0"), mired: if warm { t.last("768:7") } else { -1 }, x: if warm || x < 0 { -1.0 } else { x.to_f64() / 65535.0 }, y: if warm || y < 0 { -1.0 } else { y.to_f64() / 65535.0 }, warm, looping: t.last("768:16386") == 1 }
+}
+
+// ---- what goes on: requests, each part of a duty ----
+
+struct Thing { set: ZigbeeThing, memo: ZigbeeMemo, ieee: Vec<u8>, sleepy: bool, silence: i64, answers: bool = false, left: bool = false, missed: u64 = 0, look: u64 = 0, pinging: bool = false, count: u8 = 0, recent: Vec<(u64, Vec<u8>)> = [] }
+fn Thing.there(t: Thing) -> bool { t.answers && !t.left }
+fn Thing.last(t: Thing, key: str) -> i64 { t.memo.known.lookup(key) ?? -1 }
+
+/// A message to a device. `phase`: 0 waits for its turn, 1 is with the dongle, 2 has arrived and its answer is awaited. `duty`: 0 when nobody waits for its end.
+struct Ask { thing: u64, duty: u64, way: Way, data: Vec<u8>, number: u8, answered: bool, tries: u64, again: bool = false, tag: u8 = 0, phase: u64 = 0, due: u64 = 0 }
+
+/// `Fresh` reads a device that is back, `Ping` asks one that has been silent whether it is there, `Poll` reads the lamp now and then, `Join` sets up one that has a new address,
+/// `Groups` asks for its groups, `Build` its version, to know how it counts its battery.
+@derive(Copy, Eq)
+enum Chore { On, Off, Write, Press, Fresh, Ping, Poll, Join, Groups, Build }
+
+/// What a call wants of the lamp; below 0 or empty: nothing said.
+pub struct Want { level: i64 = -1, mired: i64 = -1, x: f64 = -1.0, y: f64 = -1.0, fade: f64 = -1.0, effect: str = "", flash: str = "" }
+
+/// `left`: how many of its messages are not finished. `settle`: how long the lamp takes to get there, in nanoseconds.
+struct Duty { id: u64, job: Chore, thing: u64, stage: u64 = 0, left: u64 = 0, order: Option<Order> = .None, want: Want = Want {}, settle: u64 = 0, setting: u64 = 0, value: i64 = 0 }
+
+struct Cause { context: str = "", user: str = "", until: u64 = 0 }
+
+/// `busy`: the lamp is on its way to what was asked, and what it says meanwhile waits in `buffer`, until `timer`. `held`: the arrow that is held down.
+/// `cause`: the last order for the lamp, which what follows closely is put down to.
+struct Hive {
+    set: Zigbee, things: Vec<Thing>, lamp: Lamp, busy: bool = false, buffer: i64 = -1, timer: u64 = 0, cause: Cause = Cause {}
+    asks: Vec<Ask> = [], duties: Vec<Duty> = [], count: u64 = 0, tag: u8 = 0, said: Vec<Report> = [], pressed: Map<str, str> = Map.new(), presses: Map<str, str> = Map.new()
+    held: str = "", direction: i64 = -1, arrow: u64 = 0, poll: u64 = 0, sought: Map<u64, u64> = Map.new(), dirty: bool = false, saved: u64 = 0
+}
+
+/// The settings of the bulb: name, cluster, attribute, type, least and most.
+const ZIGBEE_SETTINGS: [(str, u64, u64, u8, i64, i64); 5] = [
+    ("on_off_transition_time", 8, 0x10, 0x21, 0, 65535), ("on_level", 8, 0x11, 0x20, 0, 255), ("start_up_current_level", 8, 0x4000, 0x20, 0, 255),
+    ("start_up_color_temperature", 0x300, 0x4010, 0x21, 250, 454), ("start_up_behavior", 6, 0x4003, 0x30, 0, 255),
+]
+const START_UPS: [(str, i64); 4] = [("Off", 0), ("On", 1), ("Toggle", 2), ("PreviousValue", 255)]
+/// The clusters each device answers on, and those it gives orders with.
+const BULB_IN: [u64; 9] = [0, 3, 4, 5, 6, 8, 0x300, 0x1000, 0xFC7C]
+const BULB_OUT: [u64; 1] = [25]
+const REMOTE_IN: [u64; 6] = [0, 1, 3, 0x20, 0x1000, 0xFC57]
+const REMOTE_OUT: [u64; 6] = [3, 5, 6, 8, 25, 0x1000]
+
+fn way_to(cluster: u64) -> Way { Way { cluster } }
+
+/// A command (ZCL); its number is filled in when it is asked.
+pub fn zcl(control: u8, command: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [control, 0, command]
+    put_all(mut out, body)
+    out
+}
+fn zcl_read(attributes: [u64]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for i in 0..attributes.len() { put_low(mut body, attributes[i], 2) }
+    zcl(0, 0, body)
+}
+pub fn zcl_level(level: i64, fade: f64) -> Vec<u8> { let b: Vec<u8> = [level.to_u8()]; put_low(mut b, tenths(fade), 2); zcl(1, 4, b) }
+pub fn zcl_warmth(mired: i64, fade: f64) -> Vec<u8> { let b: Vec<u8> = []; put_low(mut b, mired.to_u64(), 2); put_low(mut b, tenths(fade), 2); zcl(1, 10, b) }
+pub fn zcl_color(x: f64, y: f64, fade: f64) -> Vec<u8> { let b: Vec<u8> = []; put_low(mut b, (x * 65535.0).to_u64(), 2); put_low(mut b, (y * 65535.0).to_u64(), 2); put_low(mut b, tenths(fade), 2); zcl(1, 7, b) }
+pub fn zcl_loop(on: bool, time: u64) -> Vec<u8> { let b: Vec<u8> = if on { [7, 2, 1] } else { [1, 0, 0] }; put_low(mut b, time, 2); put_low(mut b, 0, 2); zcl(1, 0x44, b) }
+fn tenths(fade: f64) -> u64 { std.f64.clamp(fade * 10.0, 0.0, 65535.0).to_u64() }
+
+/// A value of the given type: the number, the text, and where the next one starts; 0 there when the type isn't known.
+fn zcl_value(b: [u8], at: u64, kind: u8) -> (i64, str, u64) {
+    if kind == 0x41 || kind == 0x42 {
+        let end = at + 1 + low(b, at, 1)
+        return if at >= b.len() || end > b.len() { (0, "", at + 1) } else { (0, std.text.from_utf8_lossy(b[at + 1..end]), end) }
+    }
+    let k = kind.to_u64()
+    let size: u64 = if k == 0x10 { 1 } else if k >= 0x08 && k <= 0x0F { k - 7 } else if k >= 0x18 && k <= 0x1F { k - 0x17 } else if k >= 0x20 && k <= 0x27 { k - 0x1F } else if k >= 0x28 && k <= 0x2F { k - 0x27 }
+        else if k == 0x30 { 1 } else if k == 0x31 || k == 0x38 || k == 0xE8 || k == 0xE9 { 2 } else if k == 0x39 || k == 0xE0 || k == 0xE1 || k == 0xE2 || k == 0xEA { 4 } else if k == 0x3A || k == 0xF0 { 8 } else { 0 }
+    if size == 0 || at + size > b.len() { return (0, "", 0) }
+    let n = low(b, at, size)
+    (if k >= 0x28 && k <= 0x2F { signed(n, size) } else { (n & 0x7FFFFFFFFFFFFFFF).to_i64() }, "", at + size)
+}
+
+fn Hive.thing_of(h: Hive, nwk: u64) -> Option<u64> { for i in 0..h.things.len() { if h.things[i].memo.nwk == nwk { return .Some(i) } }; .None }
+
+/// Puts a message in line. A request takes the next number of its device, an answer has the one it answers.
+fn Hive.post(mut h: Hive, thing: u64, duty: u64, way: Way, move data: Vec<u8>, now: u64) {
+    h.things[thing].count = if h.things[thing].count == 255 { 0 } else { h.things[thing].count + 1 }
+    let number = h.things[thing].count
+    let at: u64 = if way.to == 0 { 0 } else { 1 }
+    data[at] = number
+    for i in 0..h.duties.len() { if h.duties[i].id == duty { h.duties[i].left += 1 } }
+    h.asks.push(Ask { thing, duty, way: way.clone(), data: move data, number, answered: true, tries: 3, due: now })
+}
+fn Hive.reply(mut h: Hive, thing: u64, way: Way, data: Vec<u8>, number: u8, now: u64) {
+    let w = way.clone()
+    w.options = 0x140
+    // A device that sleeps would be asleep again at a second try.
+    h.asks.push(Ask { thing, duty: 0, way: w, data: data.clone(), number, answered: false, tries: if h.things[thing].sleepy { 1 } else { 3 }, due: now })
+}
+
+fn Hive.take_on(mut h: Hive, job: Chore, thing: u64) -> u64 {
+    h.count += 1
+    h.duties.push(Duty { id: h.count, job, thing })
+    h.duties.len() - 1
+}
+fn Hive.done(mut h: Hive, id: u64) { h.duties.retain({ d => d.id != id }) }
+
+/// Sends what may leave, and counts as lost what took too long.
+fn Hive.pump(mut h: Hive, mut d: Dongle) needs { Serial } {
+    let i: u64 = 0
+    while i < h.asks.len() && d.lost.is_empty() {
+        let now = std.sys.Clock.now()
+        if h.asks[i].due > now { i += 1; continue }
+        if h.asks[i].phase > 0 { if h.fell(i, now) { i += 1 }; continue }
+        let a = h.asks[i].clone()
+        let flying: u64 = 0
+        for o in h.asks { if o.thing == a.thing && o.answered && o.phase > 0 { flying += 1 } }
+        // A device has at most two questions at once.
+        if a.answered && flying >= 2 { i += 1; continue }
+        h.tag = if h.tag == 255 { 0 } else { h.tag + 1 }
+        h.asks[i].tag = h.tag
+        h.asks[i].phase = 1
+        let sleepy = h.things[a.thing].sleepy
+        h.asks[i].due = now + if sleepy { 8 * SECOND } else { 3 * SECOND }
+        let w = a.way.clone()
+        if a.again { w.options = 0x240 }
+        // The receipts it asks for and a longer patience do not go together.
+        let sent = d.send(a.thing, h.things[a.thing].ieee, h.things[a.thing].memo.nwk, w, a.number, h.tag, a.data, sleepy && a.answered)
+        if sent || h.fell(i, std.sys.Clock.now()) { i += 1 }
+    }
+}
+
+/// One try failed; false when it was the last, and the message is gone.
+fn Hive.fell(mut h: Hive, i: u64, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    h.asks[i].tries -= 1
+    if h.asks[i].tries > 0 {
+        h.asks[i].phase = 0
+        h.asks[i].again = true
+        h.asks[i].due = now + SECOND / 10
+        return true
+    }
+    let duty = h.asks[i].duty
+    let _ = h.asks.remove(i) catch { _ => return false }
+    h.over(duty, .None, now)
+    false
+}
+
+/// The dongle says whether a message arrived.
+fn Hive.receipt(mut h: Hive, tag: u64, good: bool, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    for i in 0..h.asks.len() {
+        if h.asks[i].phase != 1 || h.asks[i].tag.to_u64() != tag & 255 { continue }
+        if !good { let _ = h.fell(i, now) } else if h.asks[i].answered { h.asks[i].phase = 2; h.asks[i].due = now + if h.things[h.asks[i].thing].sleepy { 28 * SECOND } else { 5 * SECOND } } else { let _ = h.asks.remove(i) catch { _ => return } }
+        return
+    }
+}
+
+/// Gives an answer to the message that waits for it; false when none does.
+fn Hive.matches(mut h: Hive, thing: u64, cluster: u64, number: u8, body: Vec<u8>, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    for i in 0..h.asks.len() {
+        let a = h.asks[i].clone()
+        if a.thing != thing || !a.answered || a.phase == 0 || a.number != number || a.way.cluster != cluster { continue }
+        let _ = h.asks.remove(i) catch { _ => return false }
+        h.over(a.duty, .Some(body.clone()), now)
+        return true
+    }
+    false
+}
+
+/// A message of a duty ended, with its answer or lost.
+fn Hive.over(mut h: Hive, id: u64, answer: Option<Vec<u8>>, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.duties.find_index({ d => d.id == id }) else { return }
+    h.duties[i].left -= 1
+    let duty = h.duties[i].clone()
+    let read = if answer is .Some(a) { h.read_all(duty.thing, a, now) } else { Map.new() }
+    match duty.job {
+        .On => h.lighten(id, answer, now),
+        .Off => h.darken(id, answer, now),
+        .Write => {
+            let (name, cluster, attribute, _, _, _) = ZIGBEE_SETTINGS[duty.setting]
+            // The answer is one "yes", or what was refused.
+            let good = answer is .Some(a) && a.len() >= 4 && a[2] == 4 && a[3] == 0
+            if good { h.things[BULB].memo.known.insert("$cluster:$attribute", duty.value); h.dirty = true; h.show_for(BULB, name, duty.order) } else { h.trouble(duty.order, if answer is .None { "the bulb does not answer" } else { "the bulb refuses" }) }
+            h.done(id)
+        },
+        .Press => { if answer is .None { h.trouble(duty.order, "the device does not answer") }; h.done(id) },
+        .Fresh => if duty.left == 0 { h.show_all(duty.thing); h.done(id) },
+        .Ping => {
+            h.things[duty.thing].pinging = false
+            h.things[duty.thing].look = now + h.pause()
+            if read.contains("0:4") { h.things[duty.thing].missed = 0 }
+            h.done(id)
+        },
+        .Poll => h.glance(id, read, now),
+        .Join => if duty.left == 0 {
+            // Set up again: the next sign of it brings a fresh reading.
+            h.things[duty.thing].answers = false
+            h.done(id)
+        },
+        .Groups => h.done(id),
+        .Build => {
+            if h.things[REMOTE].old_count() { h.things[REMOTE].memo.known.insert("1:33", duty.value * 2); h.dirty = true; h.show(REMOTE, "battery") }
+            h.done(id)
+        },
+    }
+}
+
+/// Takes in the attributes of an answer to a reading.
+fn Hive.read_all(mut h: Hive, thing: u64, b: Vec<u8>, now: u64) -> Map<str, i64> needs { std.sys.Clock, std.sys.Random } {
+    let out: Map<str, i64> = Map.new()
+    // Its cluster comes along after it.
+    if b.len() < 5 || b[0] & 3 != 0 || b[2] != 1 { return out }
+    let cluster = low(b, b.len() - 2, 2)
+    let end = b.len() - 2
+    let at: u64 = 3
+    while at + 3 <= end {
+        let attribute = low(b, at, 2)
+        if b[at + 2] != 0 { at += 3; continue }
+        if at + 4 > end { break }
+        let (value, words, next) = zcl_value(b[..end], at + 4, b[at + 3])
+        if next == 0 { break }
+        h.hears(thing, cluster, attribute, value, words, now)
+        out.insert("$cluster:$attribute", value)
+        at = next
+    }
+    out
+}
+
+/// Battery percentages count for half with the old programs of the remote.
+fn Thing.old_count(t: Thing) -> bool {
+    let parts = t.memo.build.split(".")
+    if parts.len() < 2 { return false }
+    let first = std.num.parse_i64(parts[0]) catch { _ => return false }
+    let second = std.num.parse_i64(parts[1]) catch { _ => return false }
+    !(first >= 3 || first >= 2 && second >= 4)
+}
+
+/// An attribute of a device, reported or read.
+fn Hive.hears(mut h: Hive, thing: u64, cluster: u64, attribute: u64, value: i64, words: str, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    if cluster == 0 && attribute == 0x4000 { h.things[thing].memo.build = words.clone(); h.dirty = true; return }
+    let v = value
+    if thing == REMOTE && cluster == 1 && attribute == 33 {
+        if h.things[REMOTE].memo.build.is_empty() {
+            let i = h.take_on(.Build, REMOTE)
+            h.duties[i].value = value
+            h.post(REMOTE, h.duties[i].id, way_to(0), zcl_read([0x4000]), now)
+        } else if h.things[REMOTE].old_count() { v = value * 2 }
+    }
+    h.things[thing].memo.known.insert("$cluster:$attribute", v)
+    h.dirty = true
+    if thing == REMOTE { if cluster == 1 && (attribute == 32 || attribute == 33) { h.show(REMOTE, "battery") }; return }
+    if cluster == 6 && attribute == 0 {
+        if h.busy { if v == 0 { h.buffer = 0 }; return }
+        h.lamp.on = v != 0
+        if v != 0 { h.lamp.fade_off = false; h.lamp.off_level = -1 }
+        h.show(BULB, "light")
+    }
+    if cluster == 8 && attribute == 0 {
+        let level = std.num.clamp(v, 0, 254)
+        if h.busy { h.buffer = level; return }
+        h.lamp.level = level
+        h.show(BULB, "light")
+    }
+    for s in ZIGBEE_SETTINGS { if s.1 == cluster && s.2 == attribute { h.show(BULB, s.0) } }
+}
+
+// ---- what the entities show ----
+
+fn Hive.say(mut h: Hive, thing: u64, role: str, state: str, more: Vec<(str, str)>, context: str, user: str) {
+    if h.things[thing].set.entities.lookup(role) is .Some(e) { h.said.push(Report { entity: e.clone(), state: state.clone(), more: more.clone(), context: context.clone(), user: user.clone() }) }
+}
+fn Hive.trouble(mut h: Hive, order: Option<Order>, why: str) { if order is .Some(o) { h.said.push(Report { entity: o.entity.clone(), state: "", trouble: why.clone() }) } }
+
+fn Hive.show_all(mut h: Hive, thing: u64) needs { std.sys.Clock } {
+    let roles: Vec<str> = []
+    h.things[thing].set.entities.for_each({ k, _ => roles.push(k.clone()) })
+    for r in roles { h.show(thing, r) }
+}
+/// What follows an order for the lamp within 5 seconds is put down to it.
+fn Hive.show(mut h: Hive, thing: u64, role: str) needs { std.sys.Clock } {
+    let c = h.cause.clone()
+    if role == "light" && std.sys.Clock.now() < c.until { h.show_as(thing, role, c.context, c.user) } else { h.show_as(thing, role, "", "") }
+}
+fn Hive.show_for(mut h: Hive, thing: u64, role: str, order: Option<Order>) needs { std.sys.Clock } { if order is .Some(o) { h.show_as(thing, role, o.context, o.user) } else { h.show(thing, role) } }
+
+fn Hive.show_as(mut h: Hive, thing: u64, role: str, context: str, user: str) {
+    if !h.things[thing].there() { h.say(thing, role, "unavailable", [], "", ""); return }
+    if role == "light" { let (state, more) = h.lamp.shows(); h.say(thing, role, state, more, context, user); return }
+    if role == "battery" {
+        let (n, v) = (h.things[thing].last("1:33"), h.things[thing].last("1:32"))
+        h.say(thing, role, if n < 0 { "unknown" } else { "${n / 2}.${n % 2 * 5}" }, [("battery_size", "\"AAA\""), ("battery_quantity", "2"), ("battery_voltage", if v < 0 { "" } else { "${v / 10}.${v % 10}" })], context, user)
+        return
+    }
+    if role == "firmware" {
+        let n = h.things[thing].last("25:2")
+        let more: Vec<(str, str)> = [("auto_update", "false"), ("display_precision", "2"), ("installed_version", if n < 0 { "null" } else { "\"0x${eight_digits(n.to_u64())}\"" }), ("in_progress", "false")]
+        for k in ["latest_version", "release_summary", "release_url", "skipped_version", "title", "update_percentage"] { more.push((k.clone(), "null")) }
+        h.say(thing, role, "unknown", more, context, user)
+        return
+    }
+    if role == "identify" || role.starts_with("button_") {
+        let entity = h.things[thing].set.entities.lookup(role) ?? ""
+        let how = h.presses.lookup(entity) ?? ""
+        let more: Vec<(str, str)> = if role == "identify" { [] } else { [("event_type", if how.is_empty() { "null" } else { quote(how) })] }
+        h.say(thing, role, h.pressed.lookup(entity) ?? "unknown", more, context, user)
+        return
+    }
+    for s in ZIGBEE_SETTINGS {
+        if s.0 != role { continue }
+        let n = h.things[thing].last("${s.1}:${s.2}")
+        let state = if n < 0 { "unknown" } else { "$n" }
+        if role == "start_up_behavior" { state = "unknown"; for o in START_UPS { if o.1 == n { state = o.0.clone() } } }
+        h.say(thing, role, state, [], context, user)
+    }
+}
+fn eight_digits(n: u64) -> str {
+    let b: Vec<u8> = []
+    for i in 0..4u64 { b.push(((n >> (24 - 8 * i)) & 255).to_u8()) }
+    std.enc.hex_str(b)
+}
+
+fn two_floats(a: f64, b: f64) -> str { "[${Val.Float(a).json(time.TimeZone.utc())},${Val.Float(b).json(time.TimeZone.utc())}]" }
+
+/// The state of the lamp and its attributes, with the colour in every way Home Assistant gives it.
+pub fn Lamp.shows(l: Lamp) -> (str, Vec<(str, str)>) {
+    let more: Vec<(str, str)> = [("off_with_transition", "${l.fade_off}"), ("off_brightness", if l.off_level < 0 { "null" } else { "${l.off_level}" })]
+    if !l.on {
+        for k in ["brightness", "color_mode", "color_temp_kelvin", "effect", "hs_color", "rgb_color", "xy_color"] { more.push((k.clone(), "null")) }
+        return ("off", more)
+    }
+    more.push(("brightness", if l.level < 0 { "null" } else { "${l.level}" }))
+    more.push(("effect", if l.looping { "\"colorloop\"" } else { "\"off\"" }))
+    more.push(("color_mode", if l.warm { "\"color_temp\"" } else { "\"xy\"" }))
+    let kelvin = if l.warm && l.mired > 0 { 1000000 / l.mired } else { 0 }
+    more.push(("color_temp_kelvin", if kelvin > 0 { "$kelvin" } else { "null" }))
+    let (hs, rgb, xy) = ("null", "null", "null")
+    if kelvin > 0 {
+        let (r, g, b) = white_at(kelvin)
+        let (hue, sat) = hue_of(r, g, b)
+        let (red, green, blue) = rgb_of(hue, sat)
+        hs = two_floats(hue, sat)
+        rgb = "[$red,$green,$blue]"
+        xy = color_ways(red, green, blue).1
+    } else if !l.warm && l.x >= 0.0 {
+        let (red, green, blue) = rgb_at(l.x, l.y)
+        hs = color_ways(red, green, blue).0
+        rgb = "[$red,$green,$blue]"
+        xy = two_floats(std.f64.round(l.x * 1000000.0) / 1000000.0, std.f64.round(l.y * 1000000.0) / 1000000.0)
+    }
+    more.push(("hs_color", hs))
+    more.push(("rgb_color", rgb))
+    more.push(("xy_color", xy))
+    ("on", more)
+}
+
+/// The colour of a white (T. Helland's formula, as Home Assistant has it), from 0 to 255.
+fn white_at(kelvin: i64) -> (f64, f64, f64) {
+    let t = std.f64.clamp(kelvin.to_f64(), 1000.0, 40000.0) / 100.0
+    let red = if t <= 66.0 { 255.0 } else { 329.698727446 * std.f64.pow(t - 60.0, -0.1332047592) }
+    let green = if t <= 66.0 { 99.4708025861 * std.f64.ln(t) - 161.1195681661 } else { 288.1221695283 * std.f64.pow(t - 60.0, -0.0755148492) }
+    let blue = if t >= 66.0 { 255.0 } else if t <= 19.0 { 0.0 } else { 138.5177312231 * std.f64.ln(t - 10.0) - 305.0447927307 }
+    (std.f64.clamp(red, 0.0, 255.0), std.f64.clamp(green, 0.0, 255.0), std.f64.clamp(blue, 0.0, 255.0))
+}
+fn thousandth(v: f64) -> f64 { std.f64.round(v * 1000.0) / 1000.0 }
+fn hue_of(r: f64, g: f64, b: f64) -> (f64, f64) {
+    let (hue, sat) = hue_and_strength(r / 255.0, g / 255.0, b / 255.0)
+    (thousandth(hue * 360.0), thousandth(sat * 100.0))
+}
+
+/// The brightest colour at a place of the diagram.
+fn rgb_at(x: f64, y: f64) -> (u8, u8, u8) {
+    let v = std.f64.max(y, 0.00000000001)
+    let (big, deep) = (x / v, (1.0 - x - v) / v)
+    let all = [bend(big * 1.656492 - 0.354851 - deep * 0.255038), bend(1.655397 - big * 0.707196 + deep * 0.036152), bend(big * 0.051713 - 0.121364 + deep * 1.011530)]
+    let top = std.f64.max(1.0, std.f64.max(all[0], std.f64.max(all[1], all[2])))
+    ((all[0] / top * 255.0).to_u8(), (all[1] / top * 255.0).to_u8(), (all[2] / top * 255.0).to_u8())
+}
+fn bend(v: f64) -> f64 { std.f64.max(0.0, if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) }
+
+// ---- the lamp ----
+
+fn number_in(v: Val, key: str) -> Option<f64> { (v.member(key) ?? .None).number() }
+fn two_parts(v: Val, key: str) -> Option<(f64, f64)> {
+    let all = as_list(v.member(key)).map { x => x.number() ?? 0.0 }
+    if all.len() == 2 { .Some((all[0], all[1])) } else { .None }
+}
+/// Rounded the way Python does it, halves to the even side.
+fn whole_level(x: f64) -> i64 { std.f64.clamp(std.f64.round_ties_even(x), 0.0, 255.0).to_i64() }
+
+/// Reads a call as Home Assistant's light service does.
+pub fn Lamp.wants(l: Lamp, v: Val) -> Want {
+    let w = Want { effect: word_at(v, "effect"), flash: word_at(v, "flash") }
+    let base = if l.on && l.level > 0 { l.level.to_f64() } else { 0.0 }
+    if number_in(v, "brightness") is .Some(b) { w.level = std.f64.clamp(b, 0.0, 255.0).to_i64() }
+    if number_in(v, "brightness_pct") is .Some(p) { w.level = whole_level(255.0 * p / 100.0) }
+    if number_in(v, "brightness_step") is .Some(s) { w.level = whole_level(base + s) }
+    if number_in(v, "brightness_step_pct") is .Some(s) { w.level = whole_level((std.f64.round_ties_even(base / 255.0 * 100.0) + s) / 100.0 * 255.0) }
+    if number_in(v, "transition") is .Some(t) { w.fade = std.f64.max(0.0, t) }
+    if number_in(v, "color_temp_kelvin") is .Some(k) { if k >= 1.0 { w.mired = 1000000 / k.to_i64() } }
+    if two_parts(v, "xy_color") is .Some(p) { w.x = std.f64.clamp(p.0, 0.0, 1.0); w.y = std.f64.clamp(p.1, 0.0, 1.0) }
+    let rgb: Option<(u8, u8, u8)> = .None
+    if two_parts(v, "hs_color") is .Some(p) { rgb = .Some(rgb_of(p.0, p.1)) }
+    let given = as_list(v.member("rgb_color")).map { x => std.f64.clamp(x.number() ?? 0.0, 0.0, 255.0).to_u8() }
+    if given.len() == 3 { rgb = .Some((given[0], given[1], given[2])) }
+    if rgb is .Some(c) {
+        let place = as_list(.Some(read_json(color_ways(c.0, c.1, c.2).1)))
+        if place.len() == 2 { w.x = place[0].number() ?? 0.0; w.y = place[1].number() ?? 0.0 }
+    }
+    w
+}
+
+/// From now on what the lamp says waits, since it says where it is on its way.
+fn Hive.hush(mut h: Hive) { h.busy = true; h.buffer = -1; h.timer = 0 }
+fn Hive.settles(mut h: Hive, after: u64, now: u64) { h.timer = now + after + if after >= 10 * SECOND { 2 * SECOND } else { 0 } }
+fn Hive.settled(mut h: Hive) needs { std.sys.Clock } {
+    h.busy = false
+    h.timer = 0
+    if h.buffer == 0 { h.lamp.on = false } else if h.buffer > 0 { h.lamp.level = h.buffer }
+    h.buffer = -1
+    h.dirty = true
+    h.show(BULB, "light")
+}
+fn nanoseconds(s: f64) -> u64 { (std.f64.clamp(s, 0.0, 1000000.0) * 1000000000.0).to_u64() }
+
+/// An order for the lamp that didn't get through.
+fn Hive.unheard(mut h: Hive, duty: Duty) needs { std.sys.Clock } {
+    if h.busy && h.timer == 0 { h.settled() }
+    h.trouble(duty.order, "the bulb does not answer")
+    h.done(duty.id)
+}
+/// Whether an answer says that a command was carried out.
+fn agreed(answer: Vec<u8>) -> bool { answer.len() >= 5 && answer[2] == 11 && answer[4] == 0 }
+
+fn Hive.turn_on(mut h: Hive, order: Order, want: Want, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let i = h.take_on(.On, BULB)
+    let w = want.clone()
+    let shaped = w.level >= 0 || w.fade >= 0.0 || h.lamp.fade_off && h.lamp.off_level >= 0 || w.mired >= 0 || w.x >= 0.0
+    h.duties[i].settle = if shaped { nanoseconds(w.fade) + SECOND / 2 } else { SECOND * 3 / 2 }
+    // Turned off by a slow fade: it would come back at the level that fade ended on.
+    if w.level < 0 && h.lamp.fade_off && h.lamp.off_level >= 0 { w.level = h.lamp.off_level }
+    let bright = w.level >= 0 || w.fade >= 0.0
+    let level = if w.level >= 0 { std.num.min(w.level, 254) } else if h.lamp.level > 0 { h.lamp.level } else { 254 }
+    h.duties[i].order = .Some(order.clone())
+    h.duties[i].value = level
+    h.duties[i].stage = if bright { 1 } else { 2 }
+    let id = h.duties[i].id
+    h.hush()
+    h.post(BULB, id, way_to(if bright { 8 } else { 6 }), if bright { zcl_level(level, w.fade) } else { zcl(1, 1, []) }, now)
+    h.duties[i].want = w
+}
+
+/// Goes on with turning on: brightness or "on", then the colour, the effect and the flash, each once the one before is agreed.
+fn Hive.lighten(mut h: Hive, id: u64, answer: Option<Vec<u8>>, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.duties.find_index({ d => d.id == id }) else { return }
+    let duty = h.duties[i].clone()
+    let w = duty.want.clone()
+    let .Some(a) = answer else { h.unheard(duty); return }
+    let good = agreed(a)
+    if !good && duty.stage <= 4 {
+        // Nothing moved after a refused brightness; after that, something may still be on its way.
+        if duty.stage > 1 { h.settles(duty.settle, now) } else if h.timer == 0 { h.settled() }
+        h.trouble(duty.order, "the bulb refuses")
+        h.done(id)
+        return
+    }
+    let stage = duty.stage
+    if stage == 1 { h.lamp.on = duty.value > 0; if duty.value > 0 { h.lamp.level = duty.value } }
+    if stage == 2 { h.lamp.on = true }
+    if stage == 3 { h.lamp.warm = true; h.lamp.mired = w.mired; h.lamp.x = -1.0; h.lamp.y = -1.0 }
+    if stage == 4 { h.lamp.warm = false; h.lamp.mired = -1; h.lamp.x = w.x; h.lamp.y = w.y }
+    if stage == 5 { h.lamp.looping = w.effect == "colorloop" }
+    h.dirty = true
+    if stage < 3 && w.mired >= 0 { h.duties[i].stage = 3; h.post(BULB, id, way_to(0x300), zcl_warmth(w.mired, w.fade), now); return }
+    if stage < 4 && w.x >= 0.0 { h.duties[i].stage = 4; h.post(BULB, id, way_to(0x300), zcl_color(w.x, w.y, w.fade), now); return }
+    if stage < 5 {
+        h.settles(duty.settle, now)
+        let starts = w.effect == "colorloop"
+        if starts || h.lamp.looping { h.duties[i].stage = 5; h.post(BULB, id, way_to(0x300), zcl_loop(starts, if !starts { 0 } else if w.fade > 0.0 { std.f64.min(w.fade, 65535.0).to_u64() } else { 7 }), now); return }
+    }
+    if stage < 6 && !w.flash.is_empty() { h.duties[i].stage = 6; h.post(BULB, id, way_to(3), zcl(1, 0x40, [if w.flash == "long" { 1 } else { 0 }, 0]), now); return }
+    h.lamp.fade_off = false
+    h.lamp.off_level = -1
+    h.show_for(BULB, "light", duty.order)
+    h.done(id)
+}
+
+fn Hive.turn_off(mut h: Hive, order: Order, fade: f64, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let i = h.take_on(.Off, BULB)
+    h.duties[i].order = .Some(order.clone())
+    h.duties[i].want = Want { fade }
+    h.duties[i].settle = (if fade >= 0.0 { nanoseconds(fade) } else { SECOND }) + SECOND / 2
+    let id = h.duties[i].id
+    h.hush()
+    h.post(BULB, id, way_to(if fade >= 0.0 { 8 } else { 6 }), if fade >= 0.0 { zcl_level(0, fade) } else { zcl(1, 0, []) }, now)
+}
+fn Hive.darken(mut h: Hive, id: u64, answer: Option<Vec<u8>>, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.duties.find_index({ d => d.id == id }) else { return }
+    let duty = h.duties[i].clone()
+    let .Some(a) = answer else { h.unheard(duty); return }
+    h.settles(duty.settle, now)
+    if !agreed(a) { h.trouble(duty.order, "the bulb refuses"); h.done(id); return }
+    h.lamp.on = false
+    if !h.lamp.fade_off {
+        h.lamp.off_level = h.lamp.level
+        // It ends such a fade at its lowest level.
+        if duty.want.fade >= 0.0 { h.lamp.level = 1; h.lamp.fade_off = true }
+    }
+    h.dirty = true
+    h.show_for(BULB, "light", duty.order)
+    h.done(id)
+}
+
+/// The look at the lamp every hour or so: on or off, its level, then its colour.
+fn Hive.glance(mut h: Hive, id: u64, read: Map<str, i64>, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.duties.find_index({ d => d.id == id }) else { return }
+    if h.busy { h.done(id); return }
+    h.duties[i].stage += 1
+    let stage = h.duties[i].stage
+    if stage == 1 { h.post(BULB, id, way_to(8), zcl_read([0]), now); return }
+    if stage == 2 { h.post(BULB, id, way_to(0x300), zcl_read([8, 3, 4, 7, 0x4002]), now); return }
+    if read.lookup("768:8") is .Some(mode) {
+        h.lamp.warm = mode == 2
+        if mode == 2 { if read.lookup("768:7") is .Some(m) { h.lamp.mired = m; h.lamp.x = -1.0; h.lamp.y = -1.0 } } else if read.lookup("768:3") is .Some(x) && read.lookup("768:4") is .Some(y) { h.lamp.x = x.to_f64() / 65535.0; h.lamp.y = y.to_f64() / 65535.0; h.lamp.mired = -1 }
+    }
+    if read.lookup("768:16386") is .Some(on) { h.lamp.looping = on == 1 }
+    h.show(BULB, "light")
+    h.done(id)
+}
+
+// ---- whether the devices are there ----
+
+fn Hive.pause(h: Hive) -> u64 needs { std.sys.Random } { if h.set.check > 0 { h.set.check * SECOND } else { between(30, 45) } }
+/// A time picked between two, in seconds, so that things don't all fall together.
+fn between(least: u64, most: u64) -> u64 needs { std.sys.Random } { let b = std.sys.Random.bytes(4) catch { _ => return least * SECOND }; least * SECOND + low(b, 0, 4) % ((most - least) * 1000) * 1000000 }
+
+fn Hive.freshen(mut h: Hive, thing: u64, now: u64) {
+    let i = h.take_on(.Fresh, thing)
+    let id = h.duties[i].id
+    if thing == REMOTE { h.post(thing, id, way_to(1), zcl_read([32, 33]), now); return }
+    h.post(thing, id, way_to(6), zcl_read([0]), now)
+    h.post(thing, id, way_to(8), zcl_read([0]), now)
+    h.post(thing, id, way_to(0x300), zcl_read([3, 4, 7, 8, 0x4002]), now)
+}
+
+fn Hive.set_there(mut h: Hive, thing: u64, answers: bool, now: u64) needs { std.sys.Clock } {
+    let was = h.things[thing].there()
+    h.things[thing].answers = answers
+    let is = h.things[thing].there()
+    if is && !was { h.freshen(thing, now) }
+    if was && !is {
+        h.show_all(thing)
+        let t = h.things[thing].set.clone()
+        h.said.push(Report { entity: "event", state: "zha_event", more: [("device_ieee", quote(t.ieee)), ("unique_id", quote(t.ieee)), ("device_id", quote(t.id)), ("device_event_type", "\"device_offline\"")] })
+    }
+}
+
+/// At the start, a device is there when it was heard not long ago.
+fn Hive.start(mut h: Hive, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    for i in 0..h.things.len() {
+        let t = h.things[i].clone()
+        h.things[i].answers = t.memo.seen > 0 && wall() - t.memo.seen < t.silence * 1000000000
+        h.things[i].look = now + h.pause()
+        h.show_all(i)
+        if h.things[i].there() && !t.sleepy { h.freshen(i, now) }
+    }
+    h.poll = now + between(2700, 4500)
+}
+
+/// What time alone brings: silences, the end of a fade, the look at the lamp.
+fn Hive.tick(mut h: Hive, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    if h.timer > 0 && now >= h.timer { h.settled() }
+    for i in 0..h.things.len() {
+        let t = h.things[i].clone()
+        if t.pinging || now < t.look { continue }
+        h.things[i].look = now + h.pause()
+        if t.memo.seen > 0 && wall() - t.memo.seen < t.silence * 1000000000 { h.things[i].missed = 0; h.set_there(i, true, now) } else if t.memo.seen == 0 || t.missed >= 2 { h.set_there(i, false, now) } else {
+            // Two questions before it counts as away.
+            h.things[i].missed += 1
+            h.things[i].pinging = true
+            let k = h.take_on(.Ping, i)
+            h.post(i, h.duties[k].id, way_to(0), zcl_read([4]), now)
+        }
+    }
+    if now >= h.poll {
+        h.poll = now + between(2700, 4500)
+        if h.things[BULB].there() && !h.busy { let k = h.take_on(.Poll, BULB); h.post(BULB, h.duties[k].id, way_to(6), zcl_read([0]), now) }
+    }
+}
+
+/// The dongle is gone: nothing can be said of the devices any more.
+fn Hive.go_dark(mut h: Hive) needs { std.sys.Clock } {
+    for d in h.duties { if d.order is .Some(o) { h.said.push(Report { entity: o.entity.clone(), state: "", trouble: "the dongle is gone" }) } }
+    h.duties = []
+    h.asks = []
+    h.busy = false
+    h.timer = 0
+    h.buffer = -1
+    for i in 0..h.things.len() { h.things[i].answers = false; h.things[i].pinging = false; h.show_all(i) }
+}
+
+// ---- what comes in ----
+
+/// A device came back on the network, or says where it is. `aloud`: it said so itself.
+fn Hive.joins(mut h: Hive, nwk: u64, ieee: [u8], aloud: bool, home: [u8], now: u64) needs { std.sys.Clock, std.sys.Random } {
+    for i in 0..h.things.len() {
+        if h.things[i].ieee.is_empty() || !std.bytes.eq(h.things[i].ieee, ieee) { continue }
+        h.things[i].memo.seen = wall()
+        h.dirty = true
+        // What waited for the old address is given up, except its setting up.
+        let given_up: Vec<u64> = []
+        for a in h.asks { if a.thing == i && a.phase == 0 && !a.again && a.duty > 0 && !h.is_joining(a.duty) { given_up.push(a.duty) } }
+        h.asks.retain({ a => !(a.thing == i && a.phase == 0 && !a.again && given_up.contains(a.duty)) })
+        for id in given_up { h.over(id, .None, now) }
+        if h.things[i].memo.nwk != nwk { h.things[i].memo.nwk = nwk; h.set_up(i, home, now) } else if aloud && i == BULB {
+            let k = h.take_on(.Groups, i)
+            h.post(i, h.duties[k].id, way_to(4), zcl(1, 2, [0]), now)
+        }
+    }
+}
+fn Hive.is_joining(h: Hive, id: u64) -> bool { for d in h.duties { if d.id == id { return d.job == .Join } }; false }
+
+/// Has a device send its reports and its presses here, as ZHA does whenever it comes with a new address.
+fn Hive.set_up(mut h: Hive, thing: u64, home: [u8], now: u64) {
+    let k = h.take_on(.Join, thing)
+    let id = h.duties[k].id
+    let clusters: Vec<u64> = if thing == BULB { [6, 8, 0x300] } else { [1, 6, 8, 5] }
+    for c in clusters {
+        let b: Vec<u8> = [0]
+        put_all(mut b, h.things[thing].ieee)
+        b.push(1)
+        put_low(mut b, c, 2)
+        b.push(3)
+        put_all(mut b, home)
+        b.push(1)
+        h.post(thing, id, Way { profile: 0, cluster: 0x21, from: 0, to: 0 }, b, now)
+        // Attribute, type, at least and at most so many seconds apart, and by how much it must change.
+        let reports = match c { 6 => if thing == BULB { "000000100000 8403" } else { "" }, 8 => if thing == BULB { "000000200100 840301" } else { "" }, 0x300 => "000300211e00 84030100 000400211e00 84030100 000700211e00 84030100", 1 => "00200020100e 302a01 00210020100e 302a01", _ => "" }
+        if !reports.is_empty() { h.post(thing, id, way_to(c), zcl(0, 6, hex_bytes(reports.replace(" ", ""))), now) }
+        if c == 1 { h.post(thing, id, way_to(0), zcl_read([0x4000]), now) }
+    }
+    // The remote has this cluster on both sides.
+    for _ in 0..if thing == BULB { 1u64 } else { 2 } { h.post(thing, id, way_to(0x1000), zcl(1, 0x41, [0]), now) }
+    h.post(thing, id, way_to(3), zcl(1, 0x40, [2, 0]), now)
+}
+
+/// What the dongle told by itself.
+fn Hive.told(mut h: Hive, mut d: Dongle, id: u64, b: Vec<u8>) needs { Serial } {
+    let now = std.sys.Clock.now()
+    let late = d.version >= 14
+    if id == 25 { if low(b, 0, d.status_size()) == (if late { 0x16 } else { 0x91 }) { d.lost = "the Zigbee network went down" } }
+    if id == 63 { if late { h.receipt(low(b, 18, 2), low(b, 0, 4) == 0, now) } else { h.receipt(low(b, 14, 1), low(b, 15, 1) == 0, now) } }
+    if id == 36 && b.len() >= 12 {
+        if b[10] == 2 {
+            for i in 0..h.things.len() { if std.bytes.eq(h.things[i].ieee, b[2..10]) { h.set_there(i, false, now); h.things[i].left = true } }
+        } else if b[10] == 0 && b[11] != 2 { h.joins(low(b, 0, 2), b[2..10], true, d.ieee, now) }
+    }
+    if id == 69 {
+        let at: u64 = if late { 31 } else { 19 }
+        if b.len() < at || b[0] == 3 || b[0] > 4 { return }
+        let end = std.num.min(b.len(), at + b[at - 1].to_u64())
+        let way = Way { profile: low(b, 1, 2), cluster: low(b, 3, 2), from: low(b, 5, 1), to: low(b, 6, 1) }
+        h.heard(mut d, low(b, if late { 12 } else { 14 }, 2), way, b[at..end].to_vec(), b[0] >= 2, now)
+    }
+}
+
+fn Hive.heard(mut h: Hive, mut d: Dongle, nwk: u64, way: Way, b: Vec<u8>, to_all: bool, now: u64) needs { Serial } {
+    let plain = way.from == 0 || way.to == 0
+    // Whoever says where a device is, it may be ours.
+    if plain && way.cluster == 0x13 && b.len() >= 11 { h.joins(low(b, 1, 2), b[3..11], true, d.ieee, now) }
+    if plain && (way.cluster == 0x8000 || way.cluster == 0x8001) && b.len() >= 12 { if b[1] == 0 { h.joins(low(b, 10, 2), b[2..10], false, d.ieee, now) } }
+    let .Some(i) = h.thing_of(nwk) else {
+        // Unknown, or one of ours that has moved: its full address will tell.
+        if nwk == 0 || now < (h.sought.lookup(nwk) ?? 0) || h.sought.len() > 200 { return }
+        h.sought.insert(nwk, now + 30 * SECOND)
+        h.tag = if h.tag == 255 { 0 } else { h.tag + 1 }
+        let q: Vec<u8> = [h.tag]
+        put_low(mut q, nwk, 2)
+        put_low(mut q, 0, 2)
+        d.broadcast(0xFFFD, Way { profile: 0, cluster: 1, from: 0, to: 0 }, h.tag, q)
+        return
+    }
+    if !h.things[i].there() { h.things[i].left = false; h.things[i].answers = false; h.set_there(i, true, now) }
+    if wall() - h.things[i].memo.seen > 300000000000 { h.dirty = true }
+    h.things[i].memo.seen = wall()
+    // The same message may come by two ways.
+    let mark = b.clone()
+    put_low(mut mark, way.profile, 2)
+    put_low(mut mark, way.cluster, 2)
+    put_low(mut mark, way.from, 1)
+    put_low(mut mark, way.to, 1)
+    mark.push(if to_all { 1 } else { 0 })
+    h.things[i].recent.retain({ r => r.0 > now })
+    for r in h.things[i].recent { if std.bytes.eq(r.1, mark) { return } }
+    h.things[i].recent.push((now + 10 * SECOND, move mark))
+    if plain { h.heard_plain(i, way.cluster, b, d.ieee, now) } else if b.len() >= 3 { h.heard_zcl(i, way, b, now) }
+}
+
+/// What the network itself asks (ZDO): our address, and who has a service.
+fn Hive.heard_plain(mut h: Hive, thing: u64, cluster: u64, b: Vec<u8>, home: [u8], now: u64) needs { std.sys.Clock, std.sys.Random } {
+    if b.is_empty() { return }
+    if cluster >= 0x8000 { let _ = h.matches(thing, cluster - 0x8000, b[0], b, now); return }
+    let out: Vec<u8> = [b[0], 0]
+    if cluster == 0 && b.len() >= 9 && std.bytes.eq(b[1..9], home) || cluster == 1 && b.len() >= 3 && (low(b, 1, 2) == 0 || low(b, 1, 2) >= 0xFFFC && low(b, 1, 2) != 0xFFFE) { put_all(mut out, home); put_low(mut out, 0, 4) } else if cluster == 6 && b.len() >= 5 {
+        put_low(mut out, 0, 2)
+        put_all(mut out, if low(b, 3, 2) == 0x104 { [1u8, 1][..] } else { [0u8][..] })
+    } else { return }
+    h.reply(thing, Way { profile: 0, cluster: cluster + 0x8000, from: 0, to: 0 }, out, b[0], now)
+}
+
+fn Hive.heard_zcl(mut h: Hive, thing: u64, way: Way, b: Vec<u8>, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let at: u64 = if b[0] & 4 != 0 { 4 } else { 2 }
+    if b.len() <= at { return }
+    let (control, number, command) = (b[0], b[at - 1], b[at])
+    let from_server = control & 8 != 0
+    let ins = if thing == BULB { BULB_IN[..].to_vec() } else { REMOTE_IN[..].to_vec() }
+    let outs = if thing == BULB { BULB_OUT[..].to_vec() } else { REMOTE_OUT[..].to_vec() }
+    if way.from != 1 || !ins.contains(way.cluster) && !outs.contains(way.cluster) { return }
+    let body = b[at + 1..].to_vec()
+    let back = Way { cluster: way.cluster }
+    // Every message is answered, unless it is itself an answer or asks for none.
+    let polite = control & 16 == 0
+    if control & 3 == 0 {
+        if command != 10 {
+            // Those that answer us carry the cluster along, for the reading.
+            let whole: Vec<u8> = [control, number, command]
+            put_all(mut whole, body)
+            put_low(mut whole, way.cluster, 2)
+            if from_server && h.matches(thing, way.cluster, number, whole, now) || command == 11 { return }
+        } else {
+            let k: u64 = 0
+            while k + 3 <= body.len() {
+                let (value, words, next) = zcl_value(body, k + 3, body[k + 2])
+                if next == 0 { break }
+                h.hears(thing, way.cluster, low(body, k, 2), value, words, now)
+                k = next
+            }
+        }
+    } else if from_server {
+        if h.matches(thing, way.cluster, number, b, now) { return }
+        if way.cluster == 0x20 && command == 0 {
+            // It calls in: it is told to stay awake when something waits for it.
+            let waits = h.asks.find_index({ a => a.thing == thing && a.answered && a.phase > 0 }) is .Some(_)
+            h.reply(thing, back, [0x11, number, 0, if waits { 1 } else { 0 }, if waits { 120 } else { 0 }, 0], number, now)
+        }
+    } else if way.cluster == 25 && command == 1 {
+        if body.len() < 9 { return }
+        h.things[thing].memo.known.insert("25:2", low(body, 5, 4).to_i64())
+        h.dirty = true
+        h.show(thing, "firmware")
+        // No newer program here.
+        h.reply(thing, back, [0x19, number, 2, 0x98], number, now)
+        return
+    } else if thing == REMOTE { if !h.command(way.cluster, command, body, now) { return } }
+    if polite { h.reply(thing, back, [if from_server { 0x10 } else { 0x18 }, number, 11, command, 0], number, now) }
+}
+
+// ---- the buttons of the remote ----
+
+/// What dimming commands may end with.
+fn with_options(first: Vec<(str, u64, bool)>) -> Vec<(str, u64, bool)> {
+    let all = first.clone()
+    all.push(("options_mask", 1, true))
+    all.push(("options_override", 1, true))
+    all
+}
+
+/// The commands the remote gives: name, then each part with its size and whether it may be missing.
+fn remote_word(cluster: u64, command: u8) -> Option<(str, Vec<(str, u64, bool)>)> {
+    .Some(match (cluster, command) {
+        (6, 0) => ("off", []), (6, 1) => ("on", []), (6, 2) => ("toggle", []),
+        (8, 0) => ("move_to_level", with_options([("level", 1, false), ("transition_time", 2, false)])), (8, 4) => ("move_to_level_with_on_off", with_options([("level", 1, false), ("transition_time", 2, false)])),
+        (8, 1) => ("move", with_options([("move_mode", 1, false), ("rate", 1, false)])), (8, 5) => ("move_with_on_off", with_options([("move_mode", 1, false), ("rate", 1, false)])),
+        (8, 2) => ("step", with_options([("step_mode", 1, false), ("step_size", 1, false), ("transition_time", 2, false)])), (8, 6) => ("step_with_on_off", with_options([("step_mode", 1, false), ("step_size", 1, false), ("transition_time", 2, false)])),
+        (8, 3) => ("stop", with_options([])), (8, 7) => ("stop_with_on_off", with_options([])),
+        (5, 5) => ("recall", [("group_id", 2, false), ("scene_id", 1, false), ("transition_time", 2, true)]),
+        (5, 7) => ("press", [("param1", 2, false), ("param2", 1, false), ("param3", 1, false)]), (5, 8) => ("hold", [("param1", 2, false), ("param2", 1, false)]), (5, 9) => ("release", [("param1", 2, false)]),
+        _ => return .None,
+    })
+}
+
+/// Tells a command of the remote; false when it can't be read.
+fn Hive.command(mut h: Hive, cluster: u64, command: u8, body: Vec<u8>, now: u64) -> bool needs { std.sys.Clock } {
+    let .Some(word) = remote_word(cluster, command) else { return true }
+    let (name, parts) = word
+    let args: Vec<str> = []
+    let params: Vec<str> = []
+    let values: Vec<i64> = []
+    let at: u64 = 0
+    for p in parts {
+        if at + p.1 > body.len() { if !p.2 { return false }; params.push("${quote(p.0)}:null"); continue }
+        let raw = low(body, at, p.1)
+        // IKEA's own three count below zero.
+        let n = if cluster == 5 && command >= 7 { signed(raw, p.1) } else { raw.to_i64() }
+        args.push("$n")
+        params.push("${quote(p.0)}:$n")
+        values.push(n)
+        at += p.1
+    }
+    // An arrow held down begins with a release, then an "on" nobody pressed.
+    if cluster == 5 { h.arrow = if command == 9 && values[0] == 0 { now } else { 0 } }
+    if cluster == 6 && command == 1 && h.arrow > 0 && now - h.arrow <= SECOND * 7 / 10 { return true }
+    if cluster == 6 {
+        let was = h.things[REMOTE].memo.known.lookup("6:0") ?? 0
+        let on: i64 = if command == 2 { 1 - was } else { command.to_i64() }
+        h.things[REMOTE].memo.known.insert("6:0", on)
+        h.dirty = true
+        let shown = if command == 2 { "${on == 1}" } else { "$on" }
+        h.fire(6, "attribute_updated", "{\"attribute_id\":0,\"attribute_name\":\"on_off\",\"attribute_value\":$shown,\"value\":$shown}", "{}")
+    }
+    if cluster == 8 && (command == 1 || command == 5) { h.direction = values[0] }
+    if cluster == 8 && (command == 3 || command == 7) && h.direction >= 0 {
+        let up = h.direction == 0
+        h.direction = -1
+        h.fire(8, if up { "move_up_release" } else { "move_down_release" }, "[]", "{}")
+        h.press(if up { "button_on" } else { "button_off" }, "long_press_end")
+    }
+    h.fire(cluster, name, "[${std.text.join(args, ",")}]", "{${std.text.join(params, ",")}}")
+    match (cluster, command) {
+        (6, 0) => h.press("button_off", "press_end"),
+        (6, 1) => h.press("button_on", "press_end"),
+        (8, 1) => if values[0] == 1 { h.press("button_off", "long_press_start") },
+        (8, 5) => if values[0] == 0 { h.press("button_on", "long_press_start") },
+        (5, 7) => if values[1] == 13 && values[2] == 0 { if values[0] == 257 { h.press("button_left", "press_end") } else if values[0] == 256 { h.press("button_right", "press_end") } },
+        (5, 8) => if values[1] == 0 { if values[0] == 3329 { h.press("button_left", "long_press_start"); h.held = "button_left" } else if values[0] == 3328 { h.press("button_right", "long_press_start"); h.held = "button_right" } },
+        (5, 9) => if !h.held.is_empty() { let which = h.held.clone(); h.held = ""; h.press(which, "long_press_end") },
+        _ => (),
+    }
+    true
+}
+
+fn Hive.fire(mut h: Hive, cluster: u64, command: str, args: str, params: str) {
+    let t = h.things[REMOTE].set.clone()
+    let place = "0x${eight_digits(cluster)[4..]}"
+    h.said.push(Report { entity: "event", state: "zha_event", more: [("device_ieee", quote(t.ieee)), ("unique_id", quote("${t.ieee}:1:$place")), ("device_id", quote(t.id)), ("endpoint_id", "1"), ("cluster_id", "$cluster"), ("command", quote(command)), ("args", args.clone()), ("params", params.clone())] })
+}
+fn Hive.press(mut h: Hive, role: str, how: str) needs { std.sys.Clock } {
+    let entity = h.things[REMOTE].set.entities.lookup(role) ?? ""
+    if entity.is_empty() { return }
+    // Home Assistant gives these times to the millisecond.
+    let time = iso(wall())
+    h.pressed.insert(entity.clone(), "${time[..23]}+00:00")
+    h.presses.insert(entity.clone(), how.clone())
+    h.dirty = true
+    h.show(REMOTE, role)
+}
+
+// ---- orders ----
+
+fn Hive.obey(mut h: Hive, o: Order) needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    let place: Option<(u64, str)> = .None
+    for i in 0..h.things.len() { h.things[i].set.entities.for_each({ k, e => if e == o.entity { place = .Some((i, k.clone())) } }) }
+    let .Some(p) = place else { return }
+    let (thing, role) = p
+    if !h.things[thing].there() { h.trouble(.Some(o.clone()), "the device is out of reach"); return }
+    let v = read_json(o.data)
+    if role == "light" {
+        h.cause = Cause { context: o.context.clone(), user: o.user.clone(), until: now + 5 * SECOND }
+        let w = h.lamp.wants(v)
+        if o.service == "turn_off" || w.level == 0 { h.turn_off(o, w.fade, now) } else { h.turn_on(o, w, now) }
+        return
+    }
+    if role == "identify" {
+        let k = h.take_on(.Press, thing)
+        h.duties[k].order = .Some(o.clone())
+        h.pressed.insert(o.entity.clone(), iso(wall()))
+        h.dirty = true
+        h.post(thing, h.duties[k].id, way_to(3), zcl(1, 0, [5, 0]), now)
+        return
+    }
+    for s in 0..ZIGBEE_SETTINGS.len() {
+        let (name, cluster, attribute, kind, least, most) = ZIGBEE_SETTINGS[s]
+        if name != role { continue }
+        let n: i64 = -1
+        if role == "start_up_behavior" { let asked = word_at(v, "option"); for u in START_UPS { if u.0 == asked { n = u.1 } } } else if (v.member("value") ?? .None).number() is .Some(x) { n = std.f64.clamp(x, -1.0, 70000.0).to_i64() }
+        if n < least || n > most { h.trouble(.Some(o.clone()), "no such value"); return }
+        let k = h.take_on(.Write, thing)
+        h.duties[k].order = .Some(o.clone())
+        h.duties[k].setting = s
+        h.duties[k].value = n
+        let b: Vec<u8> = []
+        put_low(mut b, attribute, 2)
+        b.push(kind)
+        put_low(mut b, n.to_u64(), if kind == 0x21 { 2 } else { 1 })
+        h.post(thing, h.duties[k].id, way_to(cluster), zcl(0, 2, b), now)
+        return
+    }
+    h.trouble(.Some(o.clone()), "that can't be done here")
+}
+
+// ---- the worker ----
+
+fn Hive.keep(mut h: Hive, dir: str) needs { Serial } {
+    h.dirty = false
+    h.saved = std.sys.Clock.now()
+    let kept = ZigbeeKept { bulb: h.things[BULB].memo.clone(), remote: h.things[REMOTE].memo.clone(), lamp: h.lamp.clone(), pressed: h.pressed.clone(), presses: h.presses.clone() }
+    std.sys.Fs.write_durable("$dir/zigbee.json", std.bytes.of_str(std.json.encode(kept)), .Stable) catch { _ => h.said.push(Report { entity: "zigbee", state: "", trouble: "zigbee.json can't be written" }) }
+}
+fn Hive.deliver(mut h: Hive, reports: std.sync.Channel<Report>, bell: std.sys.Waker) {
+    if h.said.is_empty() { return }
+    let said = std.mem.replace(mut h.said, [])
+    for r in move said { let _ = reports.try_send(move r) }
+    bell.wake()
+}
+
+/// One stay on the network, until the dongle is lost (false) or Lava stops (true).
+fn Hive.live(mut h: Hive, mut d: Dongle, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) -> bool needs { Serial } {
+    h.start(std.sys.Clock.now())
+    // As ZHA at each start: the green devices are told that nobody listens for new ones, and the routers let nobody in.
+    d.broadcast(0xFFFD, Way { profile: 0xA1E0, cluster: 0x21, from: 242, to: 242 }, 1, [0x19, 1, 2, 8])
+    d.broadcast(0xFFFC, Way { profile: 0, cluster: 0x36, from: 0, to: 0 }, 2, [2, 0, 0])
+    let beat = std.sys.Clock.now() + 10 * SECOND
+    while d.lost.is_empty() {
+        d.turn(if h.asks.is_empty() { 20 } else { 5 })
+        while !d.told.is_empty() {
+            let all = std.mem.replace(mut d.told, [])
+            for t in all { h.told(mut d, t.0, t.1) }
+        }
+        while true { match move orders.try_recv() { .Ok(o) => h.obey(o), .Err(.Closed) => { h.keep(dir); return true }, .Err(_) => break } }
+        let now = std.sys.Clock.now()
+        h.tick(now)
+        h.pump(mut d)
+        // The dongle is asked now and then whether it is still there.
+        if now >= beat { beat = now + 10 * SECOND; d.missed = if d.ask(241, []) is .None { d.missed + 1 } else { 0 }; if d.missed >= 4 && d.lost.is_empty() { d.lost = "the dongle no longer answers" } }
+        if h.dirty && now > h.saved + 10 * SECOND { h.keep(dir) }
+        h.deliver(reports, bell)
+    }
+    false
+}
+
+/// Keeps the dongle going, and tries again calmly when it is gone.
+pub fn work_zigbee(set: Zigbee, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Hands, std.sys.Fs, std.os.Libc } {
+    while set.port.is_empty() { match move orders.recv_timeout(3600 * SECOND) { .Err(.Closed) => return, _ => () } }
+    let kept: Option<ZigbeeKept> = try { .Some(std.json.decode<ZigbeeKept>(std.sys.Fs.read_text("$dir/zigbee.json")?)?) } catch { _ => .None }
+    let h = Hive { set: set.clone(), lamp: set.bulb.lamp(), things: [
+        Thing { set: set.bulb.clone(), memo: set.bulb.memo(), ieee: ieee_bytes(set.bulb.ieee), sleepy: false, silence: set.mains_silence },
+        Thing { set: set.remote.clone(), memo: set.remote.memo(), ieee: ieee_bytes(set.remote.ieee), sleepy: true, silence: set.battery_silence },
+    ] }
+    if kept is .Some(k) { h.things[BULB].memo = k.bulb.clone(); h.things[REMOTE].memo = k.remote.clone(); h.lamp = k.lamp.clone(); h.pressed = k.pressed.clone(); h.presses = k.presses.clone() }
+    let wait: u64 = 5
+    let told = ""
+    while true {
+        let d = Dongle { fd: open_port(set.port) }
+        let wrong = if d.fd < 0 { "the dongle is not there" } else { d.begin() }
+        if wrong.is_empty() {
+            wait = 5
+            told = ""
+            if h.live(mut d, dir, orders, reports, bell) { close_port(d.fd); return }
+            wrong = d.lost.clone()
+        }
+        close_port(d.fd)
+        h.go_dark()
+        if h.dirty { h.keep(dir) }
+        // Once is enough for the same trouble.
+        if wrong != told { told = wrong.clone(); h.said.push(Report { entity: set.bulb.entities.lookup("light") ?? "zigbee", state: "", trouble: wrong.clone() }) }
+        h.deliver(reports, bell)
+        // A dongle without a network won't find one by itself.
+        let until = std.sys.Clock.now() + (if wrong == NO_NETWORK { 600 } else { wait }) * SECOND
+        wait = std.num.min(wait * 2, 60)
+        while true {
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            match move orders.recv_timeout(until - now) { .Ok(o) => { h.trouble(.Some(o.clone()), "the dongle is gone"); h.deliver(reports, bell) }, .Err(.Closed) => return, .Err(.Timeout) => () }
+        }
+    }
+}

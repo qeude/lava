@@ -1,0 +1,135 @@
+namespace lava
+
+fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+test "secretbox matches libsodium" {
+    let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let nonce: Vec<u8> = []
+    for i in 100..124u64 { nonce.push(i.to_u8()) }
+    assert std.enc.hex_str(seal(key, nonce, std.bytes.of_str("{\"battery\":87}"))) == "6465666768696a6b6c6d6e6f707172737475767778797a7b497d384b33e9817190868588ad5c2166799bfba84ec2ab9bc9df19ac00f9"
+    let long = hex("000102030405060708090a0b0c0d0e0f1011121314151617f7e080af1bd9298baad4b0b699189beb5efe3a4cc3cfa417b33585356482449842b454cc983029f80fbb7d8f49dabffea3fad7f66195d32591a4cab2564b856c13705aacc7a2ea7884261d86265ca9ca9cc1bd5a41538faa5cbbcb9a863ec6cda68280a8c64b78afc161c4517e66b9f1e13b66e53be7340f4703bb24f492316753bd50eea657e81ee5bb60fa01b42ac41b488f6fbf1e5538a81208517b04ba05ce857ec7bff8781cf887e4f67f5f14b2f71787444e16e57f43892f1d5a2fa7f7298492f796d5d6d66a34533056e511007a6cb2c05cdc6604")
+    let .Some(text) = open(key, long) else { assert false; return }
+    assert text.len() == 200 && text[199] == 199
+    long[60] = long[60] ^ 1
+    assert open(key, long) is .None
+}
+
+test "websocket handshake and frames" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    // "Hello", masked (RFC 6455, 5.7).
+    let hello = hex("818537fa213d7f9f4d5158")
+    assert parse_frame(hello[..5]) is .More
+    let .Got { fin, opcode, payload, used } = parse_frame(hello) else { assert false; return }
+    assert fin && opcode == 1 && used == 11 && std.text.from_utf8_lossy(payload) == "Hello"
+    assert parse_frame(hex("8105")) is .Bad
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, 1, Vec.filled(300, 65u8))
+    assert out.len() == 304
+}
+
+test "requests and forms" {
+    let raw = "POST /auth/token?x=1 HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 28\r\n\r\ncode=a%2Bb&client_id=http%3A"
+    assert parse_request(std.bytes.of_str(raw[..40].clone())) is .More
+    let .Got { request, used } = parse_request(std.bytes.of_str(raw)) else { assert false; return }
+    assert used == raw.len() && request.path == "/auth/token" && request.query == "x=1"
+    assert form(request, "code") == .Some("a+b") && form(request, "client_id") == .Some("http:")
+    assert form(request, "nope") is .None
+    let body = "--B\r\nContent-Disposition: form-data; name=\"code\"\r\n\r\nxyz\r\n--B--\r\n"
+    let multi = Request { method: "POST", path: "/", query: "", head: "Content-Type: multipart/form-data; boundary=B\r\n", body }
+    assert form(multi, "code") == .Some("xyz")
+    assert parse_request(std.bytes.of_str("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")) is .Bad
+}
+
+test "AES-CBC gives the official answers" {
+    // NIST SP 800-38A, F.2.1 and F.2.5: two blocks each.
+    let start = read_hex("000102030405060708090a0b0c0d0e0f")
+    let plain = read_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+    for (key, hidden) in [
+        ("2b7e151628aed2a6abf7158809cf4f3c", "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"),
+        ("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d"),
+    ] {
+        let a = Aes.new(read_hex(key))
+        assert std.enc.hex_str(a.cbc_hide(start, plain)) == hidden
+        assert std.enc.hex_str(a.cbc_show(start, read_hex(hidden))) == std.enc.hex_str(plain)
+    }
+}
+
+fn read_hex(s: str) -> Vec<u8> {
+    let room: Vec<u8> = Vec.zeroed_u8(s.len() / 2)
+    let _ = std.enc.hex_decode(s, mut room) catch { _ => 0 }
+    room
+}
+
+// The frames below were made by bellows and zigpy.
+test "the serial line of a Zigbee dongle, as bellows writes it" {
+    assert ash_frame(0xC0, []) == hex("c038bc7e")
+    assert ash_frame(0x83, []) == hex("83401b7e")
+    assert ash_frame(0xA6, []) == hex("a634dc7e")
+    // Data is mixed, and the bytes that mean something to the line are written otherwise.
+    assert ash_frame(0x00, ash_mix(hex("00000004"))) == hex("004221a850ed2c7e")
+    assert ash_frame(0x2D, ash_mix(hex("7e7d1118131a42210000ff"))) == hex("2d3c5cb94c390ff078944adaff4c7e")
+}
+
+test "a Zigbee dongle that starts, answers, and is misheard" {
+    let line = Ash {}
+    line.reset()
+    line.out = []
+    line.take(hex("c1020b0a527e"), 0)
+    assert line.open
+    line.send(hex("00000004"), 0)
+    assert line.out == hex("004221a850ed2c7e")
+    line.out = []
+    // Refused: the same frame goes again, marked as such.
+    line.take(ash_frame(0xA0, []), 0)
+    assert line.out == ash_frame(0x08, ash_mix(hex("00000004")))
+    line.out = []
+    // One bit wrong: refused, and nothing is learnt.
+    let good = ash_frame(0x01, ash_mix(hex("00800002")))
+    let bad = good.clone()
+    bad[2] = bad[2] ^ 4
+    line.take(bad, 0)
+    assert line.got.is_empty()
+    assert line.out == ash_frame(0xA0, [])
+    line.out = []
+    line.take(good, 0)
+    assert line.got == [hex("00800002")]
+    assert line.out == ash_frame(0x81, [])
+}
+
+test "Zigbee messages, as zigpy writes them" {
+    // The second byte is the number of the message, given when it leaves.
+    assert zcl_level(200, 1.0) == hex("010004c80a00")
+    assert zcl_warmth(333, 0.0) == hex("01000a4d010000")
+    assert zcl_color(32767.0 / 65535.0, 26214.0 / 65535.0, 2.0) == hex("010007ff7f66661400")
+    assert zcl_loop(true, 7) == hex("01004407020107000000")
+    let way = Way { cluster: 8 }
+    let message = hex("012104c80a00")
+    assert unicast_body(13, 0x0B37, way, 0x21, 7, message) == hex("00370b04010800010100010000210706012104c80a00")
+    assert unicast_body(14, 0x0B37, way, 0x21, 7, message) == hex("00370b0401080001010001000021070006012104c80a00")
+}
+
+test "a form cut short gives nothing" {
+    // Two bytes were once taken off whatever was there: inside a character, that ended the server.
+    let head = "Content-Type: multipart/form-data; boundary=B\r\n"
+    for body in ["--B\r\nname=\"code\"\r\n\r\né", "--B\r\nname=\"code\"\r\n\r\na€", "--B\r\nname=\"code\"\r\n\r\n", "--B\r\nname=\"code\"\r\n\r\nx"] {
+        assert form(Request { method: "POST", path: "/", query: "", head: head.clone(), body: body.clone() }, "code") is .None
+    }
+}
+
+test "addresses of pictures with letters beyond ASCII" {
+    assert piece_at("brands/integration/é/icon.png", true) is .None
+    assert piece_at("map_tiles/fonts/Noto é/0-255.pbf", true) is .None
+    assert piece_at("brands/integration/sun/icon.png", true) is .Some(_)
+}
+
+test "numbers and times no device should send" {
+    assert seconds_of("9223372036854775807:59:59") == 100000 * 3600 + 59 * 60 + 59
+    assert seconds_of("0:03:20") == 200
+    assert three_digits("200 OK") == 200 && three_digits("20é") == 0 && three_digits("2") == 0
+    assert ns_of(9223372036854775807) == MAX_SECONDS * 1000000000 && ns_of(-9223372036854775807) == 0 - MAX_SECONDS * 1000000000
+    assert ns_of(1798675200) == 1798675200000000000
+}
+
+test "the last of two equal keys wins" {
+    assert equals(read_json("{\"a\":1,\"b\":2,\"a\":3}"), .Dict([Member { key: "a", value: .Int(3) }, Member { key: "b", value: .Int(2) }]))
+}

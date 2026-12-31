@@ -1,0 +1,357 @@
+{
+"end": 59,
+"steps": [
+[
+0,
+{
+"state": "input_x.t",
+"to": "off"
+}
+],
+[
+0,
+{
+"state": "input_x.u",
+"to": "off"
+}
+],
+[
+0,
+{
+"state": "cover.a",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+0,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+0,
+{
+"state": "cover.c",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+0,
+{
+"state": "cover.d",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+0,
+{
+"state": "cover.e",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+1,
+{
+"event": "essai",
+"data": {
+"quoi": "langue"
+}
+}
+],
+[
+3.5,
+{
+"state": "input_x.u",
+"to": "on"
+}
+],
+[
+3.7,
+{
+"state": "input_x.u",
+"to": "off"
+}
+],
+[
+6,
+{
+"event": "essai",
+"data": {
+"quoi": "unique"
+}
+}
+],
+[
+6.3,
+{
+"event": "essai",
+"data": {
+"quoi": "unique"
+}
+}
+],
+[
+8,
+{
+"event": "essai",
+"data": {
+"quoi": "reprend",
+"n": 1
+}
+}
+],
+[
+8.4,
+{
+"event": "essai",
+"data": {
+"quoi": "reprend",
+"n": 2
+}
+}
+],
+[
+8.6,
+{
+"event": "essai",
+"data": {
+"quoi": "reprend",
+"n": 0
+}
+}
+],
+[
+10,
+{
+"event": "essai",
+"data": {
+"quoi": "soi"
+}
+}
+],
+[
+11.5,
+{
+"state": "input_x.t",
+"to": "on"
+}
+],
+[
+13.4,
+{
+"state": "input_x.u",
+"to": "on"
+}
+],
+[
+16,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 5
+}
+}
+],
+[
+17,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 4
+}
+}
+],
+[
+17.2,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 50
+}
+}
+],
+[
+17.4,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 3
+}
+}
+],
+[
+18.5,
+{
+"state": "cover.b",
+"to": "closed",
+"attributes": {
+"current_position": 0
+}
+}
+],
+[
+20,
+{
+"call": "cover.open_cover",
+"data": {
+"entity_id": "cover.b"
+}
+}
+],
+[
+21,
+{
+"state": "cover.b",
+"to": "open",
+"attributes": {
+"current_position": 100
+}
+}
+],
+[
+23,
+{
+"call": "cover.close_cover",
+"data": {
+"entity_id": [
+"cover.a",
+"cover.b",
+"cover.c",
+"light.x"
+]
+}
+}
+],
+[
+24,
+{
+"state": "cover.a",
+"to": "closing",
+"attributes": {
+"current_position": 50
+}
+}
+],
+[
+24.5,
+{
+"state": "cover.a",
+"to": "closed",
+"attributes": {
+"current_position": 0
+}
+}
+],
+[
+24.7,
+{
+"state": "cover.c",
+"to": "open",
+"attributes": {
+"current_position": 40
+}
+}
+],
+[
+29,
+{
+"state": "cover.b",
+"to": "closed",
+"attributes": {
+"current_position": 0
+}
+}
+],
+[
+33,
+{
+"call": "cover.close_cover",
+"data": {
+"entity_id": [
+"cover.d",
+"cover.e"
+]
+}
+}
+],
+[
+34,
+{
+"call": "cover.open_cover",
+"data": {
+"entity_id": [
+"cover.e"
+]
+}
+}
+],
+[
+36,
+{
+"state": "cover.d",
+"to": "closed",
+"attributes": {
+"current_position": 0
+}
+}
+],
+[
+40,
+{
+"call": "cover.set_cover_position",
+"data": {
+"entity_id": "cover.a",
+"position": 100
+}
+}
+],
+[
+41,
+{
+"call": "cover.set_cover_position",
+"data": {
+"entity_id": "cover.b",
+"position": 40
+}
+}
+],
+[
+42,
+{
+"call": "cover.stop_cover",
+"data": {
+"entity_id": "cover.a"
+}
+}
+],
+[
+44,
+{
+"call": "cover.open_cover",
+"data": {
+"entity_id": "cover.d"
+}
+}
+]
+]
+}

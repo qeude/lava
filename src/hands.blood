@@ -1,0 +1,234 @@
+/// The devices of the house: what the settings say of them (devices.json, made by tools/takeover.py), and the entities they make.
+/// A thread of its own talks to them, since a device may take seconds to answer; it gets orders and gives back reports.
+namespace lava
+
+@derive(std.Json)
+pub struct Gear { names: Map<str, str>, plugs: Vec<Plug> = [], mirrors: Vec<Mirror> = [], groups: Vec<Group> = [], scripted: Vec<Scripted> = [], weather: str = "", readings: Vec<Reading> = [], fans: Vec<Fan> = [], placed: Vec<Placed> = [], freebox: Freebox = Freebox {}, sonos: Vec<Speaker> = [], vacuum: Vacuum = Vacuum {}, bluetooth: Bluetooth = Bluetooth {}, covers: Blinds = Blinds {}, vault: Vault = Vault {}, midea: Midea = Midea {}, zigbee: Zigbee = Zigbee {}, matter: Matter = Matter {} }
+
+/// An entity as the settings describe it: what never changes in it. Its driver says the rest.
+@derive(std.Json)
+pub struct Placed { entity: str, name: str, platform: str, device: str = "", state: str = "unavailable", attrs: str = "{}" }
+
+/// A switch that is on when `state`, a template, says so, and whose two sides are scripts.
+@derive(std.Json)
+pub struct Scripted { entity: str, state: str, on: str, off: str, icon: str = "" }
+
+/// A switch shown as another kind of entity, as a lamp for the plug it hangs on.
+@derive(std.Json)
+pub struct Mirror { entity: str, source: str, kind: str }
+
+@derive(std.Json)
+pub struct Group { entity: str, members: Vec<str>, all: bool, icon: str = "" }
+
+pub struct Order { entity: str, service: str, data: str, context: str, user: str }
+
+/// What a device says of one of its entities. An empty context: it said so by itself.
+pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "" }
+
+/// The entities of the devices; each stays "unavailable" until its device answers.
+pub fn Home.equip(mut h: Home, gear: Gear) needs { std.sys.Clock, std.sys.Random } {
+    for p in gear.plugs {
+        let entities: Vec<(str, str, str)> = [
+            (p.outlet.clone(), "unavailable", "{\"device_class\":\"outlet\"}"),
+            (p.signal.clone(), "unavailable", "{\"state_class\":\"measurement\",\"unit_of_measurement\":\"%\",\"icon\":\"mdi:wifi\"}"),
+            (p.dnd.clone(), "unavailable", "{\"supported_color_modes\":[\"onoff\"],\"color_mode\":null,\"supported_features\":0}"),
+            (p.refresh.clone(), "unknown", "{\"device_class\":\"update\"}"),
+            (p.reload.clone(), "unknown", "{\"device_class\":\"restart\"}"),
+            (p.firmware.clone(), "unavailable", "{\"device_class\":\"firmware\",\"auto_update\":false,\"installed_version\":${quote(p.version)},\"latest_version\":${quote(p.version)},\"in_progress\":false,\"update_percentage\":null,\"release_summary\":null,\"release_url\":null,\"skipped_version\":null,\"title\":${quote(p.name)},\"display_precision\":0,\"supported_features\":0}"),
+        ]
+        for e in entities { if !e.0.is_empty() { h.place(e.0, gear.names.lookup(e.0) ?? e.0, "meross_lan", p.device, e.1, e.2) } }
+    }
+    for p in gear.placed {
+        let own: Vec<str> = ["friendly_name"]
+        for m in as_members(.Some(read_json(p.attrs))) { own.push(m.key.clone()) }
+        h.fixed.insert(p.entity.clone(), own)
+        h.place(p.entity, p.name, p.platform, p.device, p.state, p.attrs)
+    }
+    for f in gear.fans {
+        let own: Vec<(str, str)> = [
+            (f.fan.clone(), "{\"preset_modes\":[\"Normal\",\"Nature\"],\"direction\":null,\"oscillating\":false,\"percentage\":null,\"percentage_step\":1.0,\"preset_mode\":null,\"supported_features\":63}"),
+            (f.angle.clone(), "{\"min\":30,\"max\":140,\"step\":30,\"mode\":\"auto\",\"unit_of_measurement\":\"°\",\"icon\":\"mdi:angle-acute\"}"),
+            (f.timer.clone(), "{\"min\":0,\"max\":480,\"step\":1,\"mode\":\"auto\",\"unit_of_measurement\":\"min\",\"icon\":\"mdi:fan-off\"}"),
+            (f.buzzer.clone(), "{\"icon\":\"mdi:volume-high\"}"), (f.lock.clone(), "{\"icon\":\"mdi:lock\"}"), (f.led.clone(), "{\"icon\":\"mdi:led-outline\"}"),
+        ]
+        for e in own { h.place(e.0, gear.names.lookup(e.0) ?? e.0, "xiaomi_miio", f.device, "unavailable", e.1) }
+    }
+    for m in gear.mirrors { h.place(m.entity, gear.names.lookup(m.entity) ?? m.entity, "switch_as_x", "", "unavailable", "{\"supported_color_modes\":[\"onoff\"],\"color_mode\":null,\"supported_features\":0}") }
+    for g in gear.groups {
+        let icon = if g.icon.is_empty() { "" } else { ",\"icon\":${quote(g.icon)}" }
+        if g.entity.starts_with("cover.") { h.place(g.entity, gear.names.lookup(g.entity) ?? g.entity, "group", "", "unavailable", "{\"entity_id\":${Val.List(g.members.map { x => text(x) }).json(h.zone)},\"supported_features\":0$icon}"); continue }
+        let own = if g.entity.starts_with("light.") { ",\"supported_color_modes\":[\"onoff\"],\"color_mode\":null,\"supported_features\":0" } else { "" }
+        h.place(g.entity, gear.names.lookup(g.entity) ?? g.entity, "group", "", "unavailable", "{\"entity_id\":${Val.List(g.members.map { x => text(x) }).json(h.zone)}$own$icon}")
+    }
+    h.mirrors = gear.mirrors.clone()
+    h.groups = gear.groups.clone()
+    for x in gear.scripted { h.place(x.entity, gear.names.lookup(x.entity) ?? x.entity, "template", "", "unknown", if x.icon.is_empty() { "{}" } else { "{\"icon\":${quote(x.icon)}}" }) }
+    h.scripted = gear.scripted.clone()
+}
+
+/// At the start, groups and scripted switches are worked out from what is known already.
+pub fn Home.settle(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
+    let context = context_id()
+    h.raise_notifiers()
+    h.follow_persons("", context, "")
+    h.count_zones(context, "")
+    // Twice: a group may hold another.
+    for turn in 0..2u64 { for g in h.groups.clone() { if !g.members.is_empty() { h.follow_on(g.members[0], context, "") } } }
+    for m in h.mirrors.clone() { h.follow_on(m.entity, context, "") }
+}
+
+/// A group of covers: open as soon as one is, at the mean of their positions.
+fn Home.follow_covers(mut h: Home, g: Group, context: str, user: str) needs { std.sys.Clock } {
+    let known = false
+    let there = false
+    let state = "closed"
+    let moving = ""
+    let sum: i64 = 0
+    let count: i64 = 0
+    let can: i64 = 0
+    for m in g.members {
+        let .Some(e) = h.entity(m) else { continue }
+        if e.state != "unavailable" { there = true }
+        if e.state != "unavailable" && e.state != "unknown" { known = true }
+        match e.state { "open" => state = "open", "opening" => moving = "opening", "closing" => if moving.is_empty() { moving = "closing" }, _ => () }
+        can = can | (std.num.parse_i64(e.attrs.lookup("supported_features") ?? "0") ?? 0)
+        if e.attrs.lookup("current_position") is .Some(p) { let n = std.num.parse_i64(p) catch { _ => continue }; sum += n; count += 1 }
+    }
+    let more: Map<str, str> = Map.new()
+    more.insert("supported_features", "$can")
+    if there {
+        more.insert("is_closed", if !known { "null" } else { "${state == "closed"}" })
+        if count > 0 { more.insert("current_position", "${if sum / count == 0 && sum > 0 { 1 } else { sum / count }}") }
+    }
+    h.set(g.entity, if !there { "unavailable" } else if !moving.is_empty() { moving } else if !known { "unknown" } else { state }, more, context, user)
+}
+
+/// Adds an entity, or brings the one kept from the last run up to date without touching its state.
+fn Home.place(mut h: Home, id: str, name: str, platform: str, device: str, state: str, attrs: str) needs { std.sys.Clock, std.sys.Random } {
+    let all: Map<str, str> = Map.new()
+    for m in as_members(.Some(read_json(attrs))) { all.insert(m.key.clone(), m.value.json(h.zone)) }
+    h.add(id, name, platform, device, state, move all)
+}
+
+/// Takes in what the devices said.
+pub fn Home.learn(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
+    if !r.trouble.is_empty() { h.complain(r.entity, r.trouble) }
+    if r.entity == "notice" { if r.more[1].1.is_empty() { h.dismiss(r.state) } else { h.notify(r.state, r.more[0].1, r.more[1].1) }; return }
+    if r.state.is_empty() && r.more.is_empty() { return }
+    let more: Map<str, str> = Map.new()
+    for p in r.more { more.insert(p.0.clone(), p.1.clone()) }
+    // Not an entity: something to tell on the bus, `state` being its kind.
+    if r.entity == "event" { h.fire_as(r.state, object(more), if r.context.is_empty() { context_id() } else { r.context }, r.user); return }
+    let state = r.state.clone()
+    if h.entity(r.entity) is .Some(e) {
+        // What an entity told of itself goes when it does; what it is stays.
+        if state == "unavailable" && h.fixed.lookup(r.entity) is .Some(own) { e.attrs.for_each({ k, _ => if !own.contains(k) { more.insert(k.clone(), "") } }) }
+        if state.is_empty() { state = e.state.clone() }
+        // "back": it answers again, and has nothing more to say.
+        if state == "back" { state = if e.state == "unavailable" { "unknown" } else { e.state.clone() } }
+    }
+    h.set(r.entity, state, more, if r.context.is_empty() { context_id() } else { r.context }, r.user)
+}
+
+/// Mirrors and groups follow what they show, in the same breath and for the same cause.
+pub fn Home.follow_on(mut h: Home, id: str, context: str, user: str) needs { std.sys.Clock } {
+    for i in 0..h.mirrors.len() {
+        if h.mirrors[i].source != id { continue }
+        let m = h.mirrors[i].clone()
+        let .Some(e) = h.entity(id) else { continue }
+        let more: Map<str, str> = Map.new()
+        if m.kind == "light" { more.insert("color_mode", if e.state == "on" { "\"onoff\"" } else { "null" }) }
+        h.set(m.entity, e.state, more, context, user)
+    }
+    if id.starts_with("device_tracker.") { h.follow_persons(id, context, user); h.count_zones(context, user) }
+    if id.starts_with("person.") { h.count_zones(context, user) }
+    if id.starts_with("cover.") && h.entity(id) is .Some(e) {
+        if e.state == "closing" { if !h.lowered.contains(id) { h.lowered.push(id.clone()) } } else if e.state != "open" { h.lowered.retain({ x => x != id }) }
+        for g in h.groups.clone() { if g.entity.starts_with("cover.") && g.members.contains(id) { h.follow_covers(g, context, user) } }
+    }
+    for x in h.scripted.clone() {
+        if !x.state.contains("'$id'") { continue }
+        let on = h.value(x.state, [], false) catch { BadTemplate { why } => { h.complain(x.entity, why); continue } }
+        h.set(x.entity, if equals(on, .Bool(true)) { "on" } else { "off" }, Map.new(), context, user)
+    }
+    for i in 0..h.groups.len() {
+        if !h.groups[i].entity.starts_with("light.") || !h.groups[i].members.contains(id) { continue }
+        let g = h.groups[i].clone()
+        let on: u64 = 0
+        let off: u64 = 0
+        let gone: u64 = 0
+        for m in g.members { match h.entity(m) { .Some(e) => match e.state { "on" => on += 1, "unavailable" => gone += 1, "unknown" => (), _ => off += 1 }, .None => () } }
+        let all = g.members.len()
+        let known = on + off
+        let state = if gone == all { "unavailable" } else if g.all && known < all || known == 0 { "unknown" } else if g.all && on == all || !g.all && on > 0 { "on" } else { "off" }
+        let more: Map<str, str> = Map.new()
+        more.insert("color_mode", if state == "on" { "\"onoff\"" } else { "null" })
+        h.set(g.entity, state, more, context, user)
+    }
+}
+
+bundle Hands = { std.sys.Net, std.sys.Clock, std.sys.Random }
+
+/// Asks each plug how it is every 30 seconds, and carries out orders in between.
+pub fn work(gear: Gear, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Hands } {
+    let plugs: Vec<PlugState> = []
+    for i in 0..gear.plugs.len() { plugs.push(PlugState { due: std.sys.Clock.now() + i * 300000000 }) }
+    while true {
+        let now = std.sys.Clock.now()
+        let next = now + 30000000000
+        for p in plugs { next = std.num.min(next, p.due) }
+        let order: Option<Order> = .None
+        let got = orders.recv_timeout(if next > now { next - now } else { 0 })
+        match move got { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => return, .Err(.Timeout) => () }
+        let said: Vec<Report> = []
+        if order is .Some(o) {
+            for i in 0..plugs.len() { if gear.plugs[i].has(o.entity) { gear.plugs[i].obey(mut plugs[i], o, mut said) } }
+        } else {
+            for i in 0..plugs.len() { if plugs[i].due <= std.sys.Clock.now() { gear.plugs[i].poll(mut plugs[i], mut said); break } }
+        }
+        let any = !said.is_empty()
+        for r in move said { let _ = reports.try_send(move r) }
+        if any { bell.wake() }
+    }
+}
+
+pub struct Heard { status: u64 = 0, head: str = "", body: str = "" }
+
+/// One question over plain HTTP on the local network. `head`: more lines of it, each ended by CRLF. Status 0: no answer within `patience` ms.
+pub fn local_ask(host: str, port: u16, method: str, path: str, head: str, body: str, patience: u64) -> Heard needs { Hands } {
+    let ip = std.sys.Ipv4Addr.parse(host) catch { _ => return Heard {} }
+    let limit = std.sys.Clock.now() + patience * 1000000
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => return Heard {} }
+    let got = std.bytes.Bytes.new()
+    let out = Heard {}
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: $host:$port\r\n${head}Connection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        while std.sys.Clock.now() < limit {
+            let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
+            if n == -2 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+            if whole_answer(std.text.from_utf8_lossy(got), n == 0) is .Some(a) { out = a; break }
+            if n <= 0 || got.len() > 2097152 { break }
+        }
+    } catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+
+pub fn local_post(host: str, path: str, body: str, patience: u64) -> Option<str> needs { Hands } {
+    let a = local_ask(host, 80, "POST", path, "Content-Type: application/json\r\n", body, patience)
+    if a.status == 200 { .Some(a.body) } else { .None }
+}
+
+/// The status at the start of `s`; 0 when there is none.
+pub fn three_digits(s: str) -> u64 { let .Some(x) = std.text.get_view(s, 0, 3) else { return 0 }; std.num.parse_u64(x) ?? 0 }
+
+/// An answer, once all of it is there: as long as it says, or up to the end when it does not say.
+fn whole_answer(all: str, ended: bool) -> Option<Heard> {
+    let p = std.text.split_once(all, "\r\n\r\n") catch { _ => return .None }
+    let first = p.before.split(" ")
+    let status = if first.len() < 2 { 0 } else { three_digits(first[1]) }
+    let size = header(p.before, "content-length").trim()
+    if size.is_empty() { if !ended { return .None } } else if p.after.len() < (std.num.parse_u64(size) ?? 0) { return .None }
+    .Some(Heard { status, head: p.before.clone(), body: p.after.clone() })
+}

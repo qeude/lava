@@ -1,0 +1,83 @@
+namespace lava
+
+// The expected bytes come from Python's hashlib and openssl, not from this code.
+
+test "miIO packets are what a Xiaomi device expects" {
+    let token = hex("000102030405060708090a0b0c0d0e0f")
+    let packet = miio_pack(token, 7, 1000, "{\"id\":7,\"method\":\"miIO.info\"}")
+    assert std.enc.hex_str(packet) == "213100400000000000000007000003e8cd81562718f7d1adbd2ea8c5638ab06ab8657c7e35ad4bba388b5df0fd39590922d53600864d00b81195445939f5a5db"
+    assert miio_open(token, packet) == .Some("{\"id\":7,\"method\":\"miIO.info\"}")
+    packet[40] = packet[40] ^ 1
+    assert miio_open(token, packet) is .None
+    assert miio_open(token, []) is .None
+}
+
+test "HomeKit pairing accepts the right code only" {
+    let salt = hex("000102030405060708090a0b0c0d0e0f")
+    let secret = hex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let theirs = hex("834013c314682b58f3597a00833e508c1239fef5ba32ab644ee9d6b2ed188938ffcf1646dd251cb458bd01ba086daa4564e4583067383a39387f174452da24edf34aa55a42379a5966f7aa13f1f171537da624e887ae95e09e108c96fd5950a119ef5b8812bf283ea0a9429e322948d87d6093b407f5382baf569472c857d9bd0032af1fb046a8052d42edc2332c7821e84c7afd1ea3823123574633acad7c4f028c78000c270d067ed2378ec859b700eee9d71338e0ccce5bf02a8bf5fd80735872ccc4a2df085ca009d9cb1650d58c2c20caaa4a542d2f019aced421798f05fe53598cb4457af2382fba455971dbbd8be858dbdc9baac6b6046ce7b773d0324d3df9dc68209a3ed42a276b2d9a8ad52aa790ddf451d347e3bbdfd1fdbdc8e9a19d88bb2e4680e16a44ddb5775b914d7ef4363174519a828647d43f5c68ec605110a74157f68d6bbc8094510b5918ed40836a7206a8c72a9017429e8e09b4cd62fe8c3c9c8fe2961c4be8de687412ce4b6df19ac8a6c64cf2c1b3d49d6b0749")
+    let proof = hex("be939197eaf1d62a3b3ab71dd90fa23a492d60eb3bff3c7f6394cf5376ee587bd2a1ad4b8914ed351a2105d52d4f8c7c157f691d355a9c175fca77f429161041")
+    let s = srp_start("123-45-678", salt, secret)
+    let .Some(ours) = s.meet(theirs, proof) else { assert false; return }
+    assert std.enc.hex_str(ours) == "f223deb5531636b93191af8bcaf11db6fc73428070c87ec3df75c69b4f9245245b08fe1c82122a5700e2c7b12a7396095389af96141fe7ac873c196ebf0b027d"
+    let wrong = srp_start("123-45-679", salt, secret)
+    assert wrong.meet(theirs, proof) is .None
+    assert s.meet([0u8], proof) is .None
+}
+
+test "HomeKit values over 255 bytes travel in pieces" {
+    let long: Vec<u8> = Vec.filled(300, 9u8)
+    let sent = tlv([(6u8, [1u8]), (3u8, long.clone())])
+    assert sent.len() == 3 + 257 + 47
+    let got = read_tlv(sent)
+    assert got.lookup(6) == .Some([1u8]) && got.lookup(3) == .Some(long)
+    // Cut short: what is whole is kept, the rest is left.
+    let short = read_tlv(sent[..100])
+    assert short.lookup(6) == .Some([1u8]) && short.lookup(3) is .None
+}
+
+test "what a Sonos says" {
+    let doc = "<item id=\"a\"><resMD>no</resMD><res x=\"1\">x-sonosapi-stream:s1?a=1&amp;b=2</res><empty/></item>"
+    assert xml_of(doc, "res") == "x-sonosapi-stream:s1?a=1&b=2"
+    assert inside(doc, "empty") == "" && inside(doc, "absent") == "" && inside("<res>cut", "res") == ""
+    assert mark_of(doc, "id") == "a" && mark_of(doc, "nope") == ""
+    assert plain_xml(safe_xml("a<b> & \"c\" &lt;")) == "a<b> & \"c\" &lt;"
+    assert seconds_of("1:02:03") == 3723 && seconds_of("NOT_IMPLEMENTED") == -1
+    assert sonos_source("x-sonos-htastream:RINCON_1:spdif") == "TV" && sonos_source("x-sonosapi-stream:s1") == "radio"
+    assert repeat_of("SHUFFLE") == "all" && repeat_of("SHUFFLE_NOREPEAT") == "off" && shuffled("SHUFFLE_NOREPEAT")
+}
+
+test "frames from the shutters' service, whole or cut" {
+    let frame = hex("8105")
+    for x in std.bytes.of_str("hello") { frame.push(x) }
+    assert heard_frame(frame[..6]) is .None
+    let .Some(got) = heard_frame(frame) else { assert false; return }
+    assert got.0 == 1 && got.2 == 7 && std.text.from_utf8_lossy(got.1) == "hello"
+    // A size that would fill the memory closes the line.
+    let .Some(huge) = heard_frame(hex("827f00000000ffffffff")) else { assert false; return }
+    assert huge.0 == 8
+}
+
+test "a shutter moves, then stops" {
+    let b = Blind { at: 100, aim: 30 }
+    assert b.way() == "closing" && b.report("cover.a").state == "closing"
+    b.at = 30
+    b.aim = -1
+    assert b.report("cover.a").state == "open"
+    b.at = 0
+    assert b.report("cover.a").state == "closed"
+    let unheard = Blind {}
+    assert unheard.report("cover.a").state == "unknown"
+}
+
+test "maps and logos: only addresses that exist" {
+    let .Some(p) = piece_at("map_tiles/vector/3/4/2.mvt", true) else { assert false; return }
+    assert p.url == "https://vector.openstreetmap.org/shortbread_v1/3/4/2.mvt" && p.name == "vector=3=4=2"
+    for bad in ["map_tiles/vector/3/8/2.mvt", "map_tiles/vector/15/1/1.mvt", "map_tiles/vector/3/-1/2.mvt", "map_tiles/vector/3/4/2.png", "map_tiles/fonts/..%2f..%2fx/0-255.pbf", "map_tiles/fonts/a%2Fb/0-255.pbf", "map_tiles/sprites/basics/other.png", "map_tiles/x", "map_tiles", "brands/integration/a.b/icon.png", "brands/integration/met/evil.png", "brands/hardware/a/x%22%0a.png"] {
+        assert piece_at(bad, true) is .None
+    }
+    let .Some(l) = piece_at("brands/integration/met/icon@2x.png", true) else { assert false; return }
+    assert l.url == "https://brands.home-assistant.io/brands/met/icon@2x.png" && l.spare
+    let s = spare_logo(l)
+    assert s.url == "https://brands.home-assistant.io/_/_placeholder/icon@2x.png" && !s.spare
+}

@@ -1,0 +1,451 @@
+/// The Bluetooth devices, a thermometer that calls out and a mug that is asked, through the system's own Bluetooth service (BlueZ, over D-Bus).
+namespace lava
+
+/// `bus`: the socket of the system's D-Bus. `entities`: by what they show. `presets`: the mug's named temperatures.
+@derive(std.Json)
+pub struct Bluetooth { bus: str = "", adapter: str = "hci0", thermometer: str = "", thermometer_entities: Map<str, str> = Map.new(), mug: str = "", mug_entities: Map<str, str> = Map.new(), presets: Map<str, f64> = Map.new(), keep: f64 = 0.0 }
+
+bundle Radio = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Unix }
+
+const BLUEZ: str = "org.bluez"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const CHARACTERISTIC: str = "org.bluez.GattCharacteristic1"
+/// A thermometer that says nothing for this long is away.
+const SILENCE: u64 = 900000000000
+
+// ---- D-Bus: a message is a head and a body, both packed by a signature ----
+
+struct Pack { b: Vec<u8> = [] }
+fn Pack.pad(mut p: Pack, to: u64) { while p.b.len() % to != 0 { p.b.push(0) } }
+fn Pack.put(mut p: Pack, x: [u8]) { for i in 0..x.len() { p.b.push(x[i]) } }
+fn Pack.u32(mut p: Pack, n: u64) { p.pad(4); for i in 0..4u64 { p.b.push(((n >> (8 * i)) & 255).to_u8()) } }
+fn Pack.text(mut p: Pack, s: str) { p.u32(s.len()); p.put(std.bytes.of_str(s)); p.b.push(0) }
+fn Pack.sig(mut p: Pack, s: str) { p.b.push(s.len().to_u8()); p.put(std.bytes.of_str(s)); p.b.push(0) }
+fn Pack.bytes(mut p: Pack, x: [u8]) { p.u32(x.len()); p.put(x) }
+
+struct Unpack { b: Vec<u8>, at: u64 = 0, sig: str = "", s: u64 = 0 }
+fn Unpack.pad(mut u: Unpack, to: u64) { while u.at % to != 0 { u.at += 1 } }
+fn Unpack.whole(mut u: Unpack, size: u64) -> i64 {
+    u.pad(size)
+    let n: u64 = 0
+    for i in 0..size { if u.at + i < u.b.len() { n = n | (u.b[u.at + i].to_u64() << (8 * i)) } }
+    u.at += size
+    if n > 9223372036854775807 { 0 } else { n.to_i64() }
+}
+fn Unpack.chars(mut u: Unpack, n: u64) -> str {
+    let end = std.num.min(u.at + n, u.b.len())
+    let out = if u.at < end { std.text.from_utf8_lossy(u.b[u.at..end]) } else { "" }
+    u.at += n + 1
+    out
+}
+/// Where the type that starts at `s` ends.
+fn type_end(sig: str, s: u64) -> u64 {
+    let b = std.bytes.of_str(sig)
+    if s >= b.len() { return s }
+    if b[s] == 'a' { return type_end(sig, s + 1) }
+    if b[s] != '(' && b[s] != '{' { return s + 1 }
+    let deep: u64 = 0
+    for i in s..b.len() {
+        if b[i] == '(' || b[i] == '{' { deep += 1 }
+        if b[i] == ')' || b[i] == '}' { deep -= 1; if deep == 0 { return i + 1 } }
+    }
+    b.len()
+}
+fn Unpack.one(mut u: Unpack, sig: str) -> Val {
+    if sig.is_empty() || u.at > u.b.len() { return .None }
+    match sig[..1] {
+        "y" => .Int(u.whole(1)),
+        "b" => .Bool(u.whole(4) != 0),
+        "n" => { let n = u.whole(2); .Int(if n > 32767 { n - 65536 } else { n }) },
+        "q" => .Int(u.whole(2)),
+        "i" => { let n = u.whole(4); .Int(if n > 2147483647 { n - 4294967296 } else { n }) },
+        "u" | "h" => .Int(u.whole(4)),
+        "x" | "t" | "d" => .Int(u.whole(8)),
+        "s" | "o" => { let n = u.whole(4).to_u64(); .Text(u.chars(n)) },
+        "g" => { let n = u.whole(1).to_u64(); .Text(u.chars(n)) },
+        "v" => { let n = u.whole(1).to_u64(); let inner = u.chars(n); u.one(inner) },
+        "(" | "{" => {
+            u.pad(8)
+            let out: Vec<Val> = []
+            let at: u64 = 1
+            while at < sig.len() - 1 { let end = type_end(sig, at); out.push(u.one(sig[at..end])); at = end }
+            .List(out)
+        },
+        "a" => {
+            let size = u.whole(4).to_u64()
+            let inner = sig[1..].clone()
+            if inner.starts_with("(") || inner.starts_with("{") || inner == "x" || inner == "t" || inner == "d" { u.pad(8) }
+            let end = std.num.min(u.at + size, u.b.len())
+            if inner.starts_with("{") {
+                let all: Vec<Member> = []
+                while u.at < end { let Val.List(pair) = u.one(inner) else { break }; if pair.len() == 2 { all.push(Member { key: pair[0].show(time.TimeZone.utc()), value: pair[1].clone() }) } }
+                return .Dict(all)
+            }
+            let out: Vec<Val> = []
+            while u.at < end { out.push(u.one(inner)) }
+            .List(out)
+        },
+        _ => .None,
+    }
+}
+
+struct Told { kind: u8 = 0, answers: u64 = 0, path: str = "", member: str = "", body: Vec<Val> = [] }
+struct Bus { count: u64 = 0, got: Vec<u8> = [], news: Vec<Told> = [], dead: bool = false }
+
+/// Says who we are, which is what the socket says, and gets a name on the bus.
+fn Bus.enter(mut b: Bus, fd: std.os.Fd) -> bool needs { Radio } {
+    let zero: [u8; 1] = [0]
+    std.sys.Net.send(fd, zero[..]) catch { _ => return false }
+    std.sys.Net.send(fd, std.bytes.of_str("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")) catch { _ => return false }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => return false }
+    let end = std.sys.Clock.now() + 3000000000
+    while !b.dead && std.sys.Clock.now() < end {
+        b.fill(fd, 200)
+        let said = std.text.from_utf8_lossy(b.got)
+        if said.contains("OK ") && said.ends_with("\r\n") {
+            b.got = []
+            return b.call(fd, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], 3000) is .Some(_)
+        }
+    }
+    false
+}
+
+/// Takes in what has come, waiting up to `patience` milliseconds for something.
+fn Bus.fill(mut b: Bus, fd: std.os.Fd, patience: u64) needs { Radio } {
+    let end = std.sys.Clock.now() + patience * 1000000
+    while !b.dead {
+        let into = std.bytes.Bytes.new()
+        let n: i64 = try { std.sys.Net.recv_upto(fd, mut into, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -1 } else { 0 } }
+        if n > 0 { for i in 0..into.len() { b.got.push(into.byte(i)) }; return }
+        if n == 0 { b.dead = true; return }
+        if std.sys.Clock.now() >= end { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The next whole message, if there is one.
+fn Bus.next(mut b: Bus) -> Option<Told> {
+    if b.got.len() < 16 { return .None }
+    let u = Unpack { b: b.got[..16].to_vec(), at: 4 }
+    let size = u.whole(4).to_u64()
+    let _ = u.whole(4)
+    let fields = u.whole(4).to_u64()
+    let body_at = (16 + fields + 7) / 8 * 8
+    if b.got.len() < body_at + size { return .None }
+    let head = Unpack { b: b.got[..body_at].to_vec(), at: 12 }
+    let told = Told { kind: b.got[1] }
+    let sig = ""
+    if head.one("a(yv)") is .List(all) { for f in all { if f is .List(p) { if p.len() == 2 { match p[0] {
+        .Int(1) => told.path = word_of(p[1]), .Int(3) => told.member = word_of(p[1]), .Int(5) => told.answers = (p[1].number() ?? 0.0).to_u64(), .Int(8) => sig = word_of(p[1]), _ => (),
+    } } } } }
+    let body = Unpack { b: b.got[body_at..body_at + size].to_vec() }
+    let at: u64 = 0
+    while at < sig.len() { let end = type_end(sig, at); told.body.push(body.one(sig[at..end])); at = end }
+    b.got = b.got[body_at + size..].to_vec()
+    .Some(told)
+}
+fn word_of(v: Val) -> str { match v { .Text(s) => s.clone(), _ => "" } }
+
+/// Calls and waits for the answer; none when it refuses. What is told meanwhile is kept.
+fn Bus.call(mut b: Bus, fd: std.os.Fd, to: str, path: str, face: str, member: str, sig: str, body: Vec<u8>, patience: u64) -> Option<Vec<Val>> needs { Radio } {
+    b.count += 1
+    let id = b.count
+    let p = Pack { b: ['l', 1, 0, 1] }
+    p.u32(body.len())
+    p.u32(id)
+    let f = Pack {}
+    // The fields are aligned from the start of the message, 16 bytes before them.
+    for (code, kind, value) in [(1u8, "o", path.clone()), (2u8, "s", face.clone()), (3u8, "s", member.clone()), (6u8, "s", to.clone()), (8u8, "g", sig.clone())] {
+        if value.is_empty() { continue }
+        f.pad(8)
+        f.b.push(code)
+        f.sig(kind)
+        if kind == "g" { f.sig(value) } else { f.text(value) }
+    }
+    p.u32(f.b.len())
+    p.put(f.b)
+    p.pad(8)
+    p.put(body)
+    std.sys.Net.send(fd, p.b) catch { _ => { b.dead = true; return .None } }
+    let end = std.sys.Clock.now() + patience * 1000000
+    while !b.dead && std.sys.Clock.now() < end {
+        while b.next() is .Some(t) {
+            if t.answers == id && t.kind == 2 { return .Some(t.body.clone()) }
+            if t.answers == id && t.kind == 3 { return .None }
+            if t.kind == 4 { b.news.push(t.clone()) }
+        }
+        b.fill(fd, 200)
+    }
+    .None
+}
+fn Bus.all_of(mut b: Bus, fd: std.os.Fd, path: str, face: str) -> Option<Val> needs { Radio } {
+    let p = Pack {}
+    p.text(face)
+    let got = b.call(fd, BLUEZ, path, PROPERTIES, "GetAll", "s", p.b, 5000)?
+    if got.is_empty() { .None } else { .Some(got[0].clone()) }
+}
+fn Bus.watch(mut b: Bus, fd: std.os.Fd, path: str) needs { Radio } {
+    let p = Pack {}
+    p.text("type='signal',sender='org.bluez',interface='$PROPERTIES',member='PropertiesChanged',path_namespace='$path'")
+    let _ = b.call(fd, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", p.b, 5000)
+}
+/// Has the adapter listen to what calls out nearby, for as long as this connection lasts.
+fn Bus.listen(mut b: Bus, fd: std.os.Fd, adapter: str) -> bool needs { Radio } {
+    let inner = Pack {}
+    inner.pad(8)
+    inner.text("Transport")
+    inner.sig("s")
+    inner.text("le")
+    let p = Pack {}
+    p.u32(inner.b.len())
+    p.pad(8)
+    p.put(inner.b)
+    let _ = b.call(fd, BLUEZ, "/org/bluez/$adapter", "org.bluez.Adapter1", "SetDiscoveryFilter", "a{sv}", p.b, 5000)
+    b.call(fd, BLUEZ, "/org/bluez/$adapter", "org.bluez.Adapter1", "StartDiscovery", "", [], 10000) is .Some(_)
+}
+fn Bus.read(mut b: Bus, fd: std.os.Fd, path: str) -> Vec<u8> needs { Radio } {
+    let none: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let got = b.call(fd, BLUEZ, path, CHARACTERISTIC, "ReadValue", "a{sv}", none, 8000) ?? []
+    if got.is_empty() { [] } else { octets(got[0]) }
+}
+fn Bus.write(mut b: Bus, fd: std.os.Fd, path: str, value: [u8]) -> bool needs { Radio } {
+    let p = Pack {}
+    p.bytes(value)
+    p.u32(0)
+    p.pad(8)
+    b.call(fd, BLUEZ, path, CHARACTERISTIC, "WriteValue", "aya{sv}", p.b, 8000) is .Some(_)
+}
+fn octets(v: Val) -> Vec<u8> { match v { .List(all) => all.map { x => (x.number() ?? 0.0).to_u8() }, _ => [] } }
+fn half(b: [u8], at: u64) -> i64 { b[at].to_i64() | (b[at + 1].to_i64() << 8) }
+
+// ---- the thermometer ----
+
+fn thermometer_says(at: Bluetooth, props: Val, mut said: Vec<Report>) -> bool {
+    let b = octets((props.member("ManufacturerData") ?? .None).member("34817") ?? .None)
+    if b.len() != 9 { return false }
+    let t = half(b, 4)
+    for (key, value) in [("temperature", (if t > 32767 { t - 65536 } else { t }).to_f64() / 100.0), ("humidity", half(b, 6).to_f64() / 100.0)] {
+        if at.thermometer_entities.lookup(key) is .Some(e) { said.push(Report { entity: e.clone(), state: Val.Float(value).show(time.TimeZone.utc()) }) }
+    }
+    if at.thermometer_entities.lookup("battery") is .Some(e) { said.push(Report { entity: e.clone(), state: "${b[8]}" }) }
+    true
+}
+
+// ---- the mug ----
+
+struct Cup { ways: Map<str, str> = Map.new(), there: bool = false, seen: u64 = 0, target: i64 = 0, kept: i64 = 0, color: Vec<u8> = [] }
+
+/// Its characteristics, by their number.
+fn Cup.meet(mut c: Cup, mut b: Bus, fd: std.os.Fd, home: str) -> bool needs { Radio } {
+    let got = b.call(fd, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "", [], 8000) ?? []
+    if got.is_empty() { return false }
+    if got[0] is .Dict(all) { for m in all {
+        if !m.key.starts_with(home) { continue }
+        let id = word_of((m.value.member(CHARACTERISTIC) ?? .None).member("UUID") ?? .None)
+        if id.starts_with("fc54") && id.len() > 8 { c.ways.insert(id[4..8].clone(), m.key.clone()) }
+    } }
+    let Some(push) = c.ways.lookup("0012") else { return false }
+    let path = push.clone()
+    let _ = b.call(fd, BLUEZ, path, CHARACTERISTIC, "StartNotify", "", [], 8000)
+    true
+}
+fn Cup.ask(c: Cup, mut b: Bus, fd: std.os.Fd, id: str) -> Vec<u8> needs { Radio } { let Some(p) = c.ways.lookup(id) else { return [] }; b.read(fd, p) }
+
+fn near(v: f64) -> str { Val.Float(std.f64.round(v * 1000.0) / 1000.0).json(time.TimeZone.utc()) }
+fn unbend(v: f64) -> f64 { if v > 0.04045 { std.f64.pow((v + 0.055) / 1.055, 2.4) } else { v / 12.92 } }
+
+/// The hue and the saturation of a colour, all from 0 to 1.
+fn hue_and_strength(x: f64, y: f64, z: f64) -> (f64, f64) {
+    let top = std.num.max(x, std.num.max(y, z))
+    let low = std.num.min(x, std.num.min(y, z))
+    let d = top - low
+    let hue = if d == 0.0 { 0.0 } else if top == x { (y - z) / d / 6.0 } else if top == y { (2.0 + (z - x) / d) / 6.0 } else { (4.0 + (x - y) / d) / 6.0 }
+    if hue < 0.0 { hue += 1.0 }
+    let sat = if top == 0.0 { 0.0 } else { d / top }
+    (hue, sat)
+}
+
+/// The hue and saturation of a colour, and its place in the colour diagram, as Home Assistant rounds them.
+pub fn color_ways(r: u8, g: u8, b: u8) -> (str, str) {
+    let (x, y, z) = (r.to_f64() / 255.0, g.to_f64() / 255.0, b.to_f64() / 255.0)
+    let (hue, sat) = hue_and_strength(x, y, z)
+    let lit = [unbend(x), unbend(y), unbend(z)]
+    let bx = lit[0] * 0.664511 + lit[1] * 0.154324 + lit[2] * 0.162028
+    let by = lit[0] * 0.283881 + lit[1] * 0.668433 + lit[2] * 0.047685
+    let bz = lit[0] * 0.000088 + lit[1] * 0.072310 + lit[2] * 0.986039
+    let sum = bx + by + bz
+    ("[${near(hue * 360.0)},${near(sat * 100.0)}]", if sum == 0.0 { "[0.0,0.0]" } else { "[${near(bx / sum)},${near(by / sum)}]" })
+}
+
+fn Bluetooth.say(at: Bluetooth, mut said: Vec<Report>, key: str, state: str, more: Vec<(str, str)>) { if at.mug_entities.lookup(key) is .Some(e) { said.push(Report { entity: e.clone(), state: state.clone(), more: more.clone() }) } }
+
+fn Bluetooth.sip(at: Bluetooth, mut c: Cup, mut b: Bus, fd: std.os.Fd) -> Vec<Report> needs { Radio } {
+    let said: Vec<Report> = []
+    let battery = c.ask(mut b, fd, "0007")
+    let target = c.ask(mut b, fd, "0003")
+    let color = c.ask(mut b, fd, "0014")
+    let state = c.ask(mut b, fd, "0008")
+    let unit = c.ask(mut b, fd, "0004")
+    let name = c.ask(mut b, fd, "0001")
+    if battery.len() < 2 || target.len() < 2 || color.len() < 4 || state.is_empty() { return said }
+    c.target = half(target, 0)
+    if c.target != 0 { c.kept = c.target }
+    c.color = color.clone()
+    let percent = battery[0].to_i64()
+    at.say(mut said, "battery_percent", "$percent.0", [("battery_charging", "${battery[1] == 1}")])
+    at.say(mut said, "power", if battery[1] == 1 { "on" } else { "off" }, [])
+    at.say(mut said, "low_battery", if percent > 25 { "off" } else if state[0] == 5 || state[0] == 6 || percent < 15 { "on" } else { "off" }, [])
+    let shown = Val.Float((if c.target == 0 { c.kept } else { c.target }).to_f64() / 100.0).show(time.TimeZone.utc())
+    if c.target != 0 || c.kept != 0 {
+        at.say(mut said, "target_temp", shown, [])
+        let preset = "unknown"
+        at.presets.for_each({ k, v => if std.f64.round(v * 10.0) == std.f64.round((if c.target == 0 { c.kept } else { c.target }).to_f64() / 10.0) { preset = k.clone() } })
+        at.say(mut said, "temperature_preset", preset, [])
+    }
+    at.say(mut said, "temperature_control", if c.target != 0 { "on" } else { "off" }, [("icon", if c.target != 0 { "\"mdi:sun-snowflake\"" } else { "\"mdi:sun-snowflake-variant\"" })])
+    if !unit.is_empty() { at.say(mut said, "temperature_unit", if unit[0] == 0 { "°C" } else { "°F" }, [("icon", if unit[0] == 0 { "\"mdi:temperature-celsius\"" } else { "\"mdi:temperature-fahrenheit\"" })]) }
+    if !name.is_empty() { at.say(mut said, "name", std.text.from_utf8_lossy(name), []) }
+    let (hs, xy) = color_ways(color[0], color[1], color[2])
+    at.say(mut said, "led", "on", [("color_mode", "\"rgb\""), ("brightness", "${color[3]}"), ("rgb_color", "[${color[0]},${color[1]},${color[2]}]"), ("hs_color", hs), ("xy_color", xy)])
+    said
+}
+
+/// Carries out an order for the mug; what went wrong, or "".
+fn Bluetooth.serve(at: Bluetooth, mut c: Cup, mut b: Bus, fd: std.os.Fd, o: Order) -> str needs { Radio } {
+    if !c.there { return "the mug is out of reach" }
+    let d = read_json(o.data)
+    let key = ""
+    at.mug_entities.for_each({ k, e => if e == o.entity { key = k.clone() } })
+    let warm: i64 = -1
+    match key {
+        "target_temp" => warm = std.f64.round(((d.member("value") ?? .None).number() ?? 0.0) * 100.0).to_i64(),
+        "temperature_preset" => warm = match at.presets.lookup(word_at(d, "option")) { .Some(v) => std.f64.round(v * 100.0).to_i64(), .None => return "no such preset" },
+        "temperature_control" => {
+            if o.service == "turn_on" { if c.target != 0 { return "" }; if c.kept == 0 { return "no temperature to go back to" }; warm = c.kept } else { warm = 0 }
+        },
+        "temperature_unit" => { let n: [u8; 1] = [if word_at(d, "option") == "°F" { 1 } else { 0 }]; return if c.put(mut b, fd, "0004", n[..]) { "" } else { "the mug did not take it" } },
+        "name" => { let v = word_at(d, "value"); if v.is_empty() || v.len() > 16 { return "a name has 1 to 16 characters" }; return if c.put(mut b, fd, "0001", std.bytes.of_str(v)) { "" } else { "the mug did not take it" } },
+        "led" => {
+            if o.service != "turn_on" { return "" }
+            let now = c.color.clone()
+            if now.len() < 4 { return "the mug's colour is not known yet" }
+            let rgb = octets(d.member("rgb_color") ?? .None)
+            if rgb.len() == 3 { for i in 0..3u64 { now[i] = rgb[i] } }
+            if d.member("hs_color") is .Some(.List(hs)) { if hs.len() == 2 { let (r, g, l) = rgb_of(hs[0].number() ?? 0.0, hs[1].number() ?? 0.0); now[0] = r; now[1] = g; now[2] = l } }
+            if d.member("brightness") is .Some(n) { now[3] = (n.number() ?? 255.0).to_u8() }
+            if d.member("brightness_pct") is .Some(n) { now[3] = std.f64.round((n.number() ?? 100.0) * 2.55).to_u8() }
+            return if c.put(mut b, fd, "0014", now) { "" } else { "the mug did not take it" }
+        },
+        _ => return "the mug has no such thing",
+    }
+    if warm != 0 && (warm < 4880 || warm > 6300) { return "the mug keeps between 48.8 and 63 °C" }
+    let two: [u8; 2] = [(warm & 255).to_u8(), (warm >> 8).to_u8()]
+    if c.put(mut b, fd, "0003", two[..]) { "" } else { "the mug did not take it" }
+}
+fn Cup.put(c: Cup, mut b: Bus, fd: std.os.Fd, id: str, value: [u8]) -> bool needs { Radio } { let Some(p) = c.ways.lookup(id) else { return false }; b.write(fd, p, value) }
+
+fn byte_of(v: f64) -> u8 { std.f64.round_ties_even(v * 255.0).to_u8() }
+pub fn rgb_of(hue: f64, sat: f64) -> (u8, u8, u8) {
+    let h = hue / 60.0
+    let s = sat / 100.0
+    let i = std.f64.floor(h)
+    let f = h - i
+    let (p, q, t) = (byte_of(1.0 - s), byte_of(1.0 - s * f), byte_of(1.0 - s * (1.0 - f)))
+    match i.to_i64() % 6 { 0 => (255u8, t, p), 1 => (q, 255u8, p), 2 => (p, 255u8, t), 3 => (p, q, 255u8), 4 => (t, p, 255u8), _ => (255u8, p, q) }
+}
+
+fn device_path(at: Bluetooth, mac: str) -> str { "/org/bluez/${at.adapter}/dev_${std.text.replace(mac, ":", "_")}" }
+
+fn Bluetooth.has(at: Bluetooth, entity: str) -> bool {
+    let mine = false
+    at.mug_entities.for_each({ _, e => if e == entity { mine = true } })
+    mine
+}
+fn Bluetooth.without_mug(at: Bluetooth, mut said: Vec<Report>) { at.mug_entities.for_each({ _, e => said.push(Report { entity: e.clone(), state: "unavailable" }) }) }
+
+struct Watch { heard: u64, quiet: bool = false, due: u64 = 0 }
+
+/// One turn on an open bus: what was told, then the order, then the mug when its time has come.
+fn Bluetooth.turn(at: Bluetooth, mut c: Cup, mut w: Watch, mut b: Bus, fd: std.os.Fd, order: Option<Order>, mut said: Vec<Report>) needs { Radio } {
+    let now = std.sys.Clock.now()
+    let mug = device_path(at, at.mug)
+    let thermometer = device_path(at, at.thermometer)
+    b.fill(fd, 0)
+    while b.next() is .Some(t) { if t.kind == 4 { b.news.push(t.clone()) } }
+    let news = b.news.clone()
+    b.news = []
+    for t in news {
+        if t.member != "PropertiesChanged" || t.body.len() < 2 { continue }
+        if !at.thermometer.is_empty() && t.path == thermometer { w.heard = now; w.quiet = false; let _ = thermometer_says(at, t.body[1], mut said) }
+        if at.mug.is_empty() || !t.path.starts_with(mug) { continue }
+        if t.path == mug {
+            if t.body[1].member("RSSI") is .Some(_) { c.seen = now }
+            if t.body[1].member("Connected") is .Some(v) { if !v.truth() { c.there = false }; w.due = 0 }
+        }
+        // It says that something changed, not what it is now.
+        if t.body[1].member("Value") is .Some(_) && t.path == (c.ways.lookup("0012") ?? "") { w.due = std.num.min(w.due, now + 5000000000) }
+    }
+    if order is .Some(o) { if at.has(o.entity) {
+        let wrong = at.serve(mut c, mut b, fd, o)
+        if !wrong.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+        w.due = 0
+    } }
+    if at.mug.is_empty() || now < w.due { return }
+    w.due = now + 30000000000
+    let was = c.there
+    let d = b.all_of(fd, mug, "org.bluez.Device1") ?? .None
+    let on = equals(d.member("Connected") ?? .None, .Bool(true))
+    // Calling a mug that isn't near would stop the listening for half a minute.
+    if !on && (d.member("RSSI") is .Some(_) || c.seen > 0 && c.seen + 60000000000 > now) { let _ = b.call(fd, BLUEZ, mug, "org.bluez.Device1", "Connect", "", [], 30000); w.due = std.sys.Clock.now() + 5000000000 }
+    c.there = on && equals(d.member("ServicesResolved") ?? .None, .Bool(true)) && (was || c.meet(mut b, fd, mug))
+    if c.there {
+        let got = at.sip(mut c, mut b, fd)
+        if got.is_empty() { c.there = false }
+        for r in got { said.push(r.clone()) }
+    }
+    if !c.there { at.without_mug(mut said) }
+}
+
+pub fn work_bluetooth(at: Bluetooth, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Radio } {
+    let c = Cup { kept: std.f64.round(at.keep * 100.0).to_i64() }
+    let w = Watch { heard: std.sys.Clock.now() }
+    while true {
+        if at.bus.is_empty() { match move orders.recv_timeout(3600000000000) { .Err(.Closed) => return, _ => continue } }
+        let fd = std.sys.Unix.connect(at.bus) catch { _ => {
+            match move orders.recv_timeout(15000000000) {
+                .Ok(o) => if at.has(o.entity) { let _ = reports.try_send(Report { entity: o.entity.clone(), state: "", trouble: "Bluetooth does not answer" }); bell.wake() },
+                .Err(.Closed) => return, .Err(.Timeout) => (),
+            }
+            continue
+        } }
+        let b = Bus {}
+        let said: Vec<Report> = []
+        if b.enter(fd) {
+            let _ = b.listen(fd, at.adapter)
+            w.due = 0
+            if !at.mug.is_empty() { b.watch(fd, device_path(at, at.mug)) }
+            if !at.thermometer.is_empty() {
+                let path = device_path(at, at.thermometer)
+                b.watch(fd, path)
+                if b.all_of(fd, path, "org.bluez.Device1") is .Some(p) { let _ = thermometer_says(at, p, mut said) }
+            }
+        } else { b.dead = true }
+        while !b.dead {
+            let order: Option<Order> = .None
+            match move orders.recv_timeout(300000000) { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => { std.sys.Net.close_quiet(move fd); return }, .Err(.Timeout) => () }
+            at.turn(mut c, mut w, mut b, fd, order, mut said)
+            if !w.quiet && std.sys.Clock.now() - w.heard > SILENCE { w.quiet = true; at.thermometer_entities.for_each({ _, e => said.push(Report { entity: e.clone(), state: "unavailable" }) }) }
+            if order is .Some(o) { for x in mut said { if x.entity == o.entity { x.context = o.context.clone(); x.user = o.user.clone() } } }
+            if said.is_empty() { continue }
+            for x in said { let _ = reports.try_send(x.clone()) }
+            said = []
+            bell.wake()
+        }
+        std.sys.Net.close_quiet(move fd)
+        c.there = false
+        at.without_mug(mut said)
+        for x in said { let _ = reports.try_send(x.clone()) }
+        bell.wake()
+        std.sys.Clock.sleep(std.time.millis(5000))
+    }
+}

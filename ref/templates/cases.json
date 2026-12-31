@@ -1,0 +1,1380 @@
+{
+ "states": [
+  {
+   "entity_id": "cover.t_un",
+   "state": "open",
+   "attributes": {
+    "current_position": 100,
+    "friendly_name": "Volet un"
+   }
+  },
+  {
+   "entity_id": "cover.t_deux",
+   "state": "closing",
+   "attributes": {
+    "current_position": 40
+   }
+  },
+  {
+   "entity_id": "cover.t_trois",
+   "state": "closed",
+   "attributes": {
+    "current_position": 0
+   }
+  },
+  {
+   "entity_id": "sensor.t_pile",
+   "state": "15.4",
+   "attributes": {
+    "unit_of_measurement": "%",
+    "friendly_name": "Pile é"
+   }
+  },
+  {
+   "entity_id": "sensor.t_mort",
+   "state": "unavailable",
+   "attributes": {}
+  },
+  {
+   "entity_id": "sensor.t_pile2",
+   "state": "88",
+   "attributes": {}
+  },
+  {
+   "entity_id": "binary_sensor.t_jour",
+   "state": "on",
+   "attributes": {}
+  },
+  {
+   "entity_id": "fan.t_vent",
+   "state": "on",
+   "attributes": {
+    "oscillating": false,
+    "preset_modes": [
+     "a",
+     "b"
+    ]
+   }
+  }
+ ],
+ "variables": {},
+ "templates": [
+  [
+   "{{ service_data.label_id | default('') == 'none' }}",
+   {
+    "service_data": {
+     "label_id": "none"
+    }
+   }
+  ],
+  [
+   "{{ service_data.label_id | default('') == 'none' }}",
+   {
+    "service_data": {}
+   }
+  ],
+  [
+   "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {
+     "entity_id": "cover.t_un"
+    }
+   }
+  ],
+  [
+   "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {
+     "entity_id": [
+      "cover.t_un",
+      "cover.t_un",
+      "light.x",
+      "cover.t_deux"
+     ]
+    }
+   }
+  ],
+  [
+   "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {}
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "open_cover"
+      }
+     }
+    },
+    "service_data": {}
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "close_cover"
+      }
+     }
+    },
+    "service_data": {}
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": 100
+    }
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": "0"
+    }
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": 50
+    }
+   }
+  ],
+  [
+   "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "stop_cover"
+      }
+     }
+    },
+    "service_data": {}
+   }
+  ],
+  [
+   "{{ leaves | count > 0 and not from_retry }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ target != 'none' }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ target | int }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ leaves | map('state_attr', 'current_position') | map('int', -1) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ 'fermer' if target | int == 0 else 'ouvrir' }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ 60 if target | int == 0 and is_state('sun.sun', 'nope') else 20 }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | count == 0 }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | reject('is_state_attr', 'current_position', 0) | list | count == 0 }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ [60 * repeat.index, 300] | min }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | reject('in', reached) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | select('is_state_attr', 'current_position', 0) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | select('is_state', ['opening', 'closing']) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{% set ns = namespace(l=[]) %}\n{% for e in pending if e not in reached and e not in moving %}\n  {% set p = state_attr(e, 'current_position') | int(-1) %}\n  {% set s = start_positions[leaves.index(e)] %}\n  {% if p != -1 and s != -1 and p != s %}{% set ns.l = ns.l + [e] %}{% endif %}\n{% endfor %}\n{{ ns.l }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ reached | select('in', retried) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "a fini par {{ 'se fermer' if target == 0 else 's’ouvrir' }} après",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ pending | reject('in', reached + moving) | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{% set ns = namespace(l=[]) %}{% for e in pending %}{% set ns.l = ns.l + [names_map[e]] %}{% endfor %}{{ ns.l | join(', ') }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ {'u1': ['mobile_app_a'], 'u2': ['mobile_app_b']}.get(user or '', ['mobile_app_a', 'mobile_app_b']) }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ (retried + pending) | unique | list }}",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "toujours pas ({{ state_attr('cover.t_deux', 'current_position') }} %), nouvelle",
+   {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   }
+  ],
+  [
+   "{{ wait.trigger is not none and wait.trigger.event is defined and wait.trigger.event.data.run != 'r1' }}",
+   {
+    "wait": {
+     "trigger": null
+    }
+   }
+  ],
+  [
+   "{{ wait.trigger is not none and wait.trigger.event is defined and wait.trigger.event.data.run != 'r1' }}",
+   {
+    "wait": {
+     "trigger": {
+      "event": {
+       "data": {
+        "run": "r2"
+       }
+      }
+     }
+    }
+   }
+  ],
+  [
+   "{{ wait.trigger is not none and wait.trigger.event is defined }}",
+   {
+    "wait": {
+     "trigger": {
+      "platform": "template"
+     }
+    }
+   }
+  ],
+  [
+   "{% set ns = namespace(l=[]) %}\n{% for e, nom in piles.items() if states(e) | float(100) < seuil %}\n  {% set ns.l = ns.l + [nom ~ ' : ' ~ states(e) | float | round ~ ' %'] %}\n{% endfor %}\n{{ ns.l }}",
+   {
+    "seuil": 20,
+    "piles": {
+     "sensor.t_pile": "Thermo",
+     "sensor.t_mort": "IKEA",
+     "sensor.t_pile2": "Velux"
+    }
+   }
+  ],
+  [
+   "{{ faibles | count > 0 }}",
+   {
+    "faibles": [
+     "x"
+    ]
+   }
+  ],
+  [
+   "{{ faibles | join('\n') }}",
+   {
+    "faibles": [
+     "a : 1 %",
+     "b : 2 %"
+    ]
+   }
+  ],
+  "{{ not state_attr('fan.t_vent', 'oscillating') }}",
+  "{% if is_state('binary_sensor.t_jour', 'on') %}\n  {{ 9 == 9 }}\n{% else %}\n  {{ 9 == 11 }}\n{% endif %}\n",
+  "{{ 1 + 2 * 3 }}",
+  "{{ 7 / 2 }}",
+  "{{ 6 / 2 }}",
+  "{{ 7 // 2 }}",
+  "{{ -7 // 2 }}",
+  "{{ -7 % 3 }}",
+  "{{ 2 ** 10 }}",
+  "{{ 2 ** -1 }}",
+  "{{ 1 ~ 2 ~ 'a' }}",
+  "{{ '1' + '2' }}",
+  "{{ 'ab' * 3 }}",
+  "{{ [1] * 3 }}",
+  "{{ 1.0 }}",
+  "{{ 0.1 + 0.2 }}",
+  "{{ 1e20 }}",
+  "{{ 0.00001 }}",
+  "{{ 100000000000000000.0 }}",
+  "{{ 1_000 }}",
+  "{{ -5 | abs }}",
+  "{{ 1 if false }}",
+  "{{ (1 if false) is defined }}",
+  "{{ true }}",
+  "{{ none }}",
+  "{{ True and None }}",
+  "{{ '' or 'x' }}",
+  "{{ not 1 }}",
+  "{{ 1 < 2 < 3 }}",
+  "{{ 3 > 2 > 2 }}",
+  "{{ 'a' < 'b' }}",
+  "{{ 1 == 1.0 }}",
+  "{{ true == 1 }}",
+  "{{ 'a' in 'abc' }}",
+  "{{ 'x' not in ['x'] }}",
+  "{{ 'k' in {'k': 1} }}",
+  "{{ [1, 2.5, 'x', none, true, [], {}] }}",
+  "{{ {'a': 1, 'b': [1, 2]} }}",
+  "{{ (1, 2) }}",
+  "{{ (1,) }}",
+  "{{ 1, 2 }}",
+  "{{ \"it's\" }}",
+  "{{ [\"it's\", 'a\"b', 'l\\n', 'é'] }}",
+  "{{ 'abc'[0] }}",
+  "{{ 'abc'[-1] }}",
+  "{{ 'héllo'[1:3] }}",
+  "{{ [1,2,3,4][1:] }}",
+  "{{ [1,2,3,4][:-1] }}",
+  "{{ [1,2,3,4][::2] }}",
+  "{{ [1,2,3][::-1] }}",
+  "{{ [1][5] }}",
+  "{{ [1][5] is defined }}",
+  "{{ nope }}",
+  "{{ nope.x }}",
+  "{{ nope | default('d') }}",
+  "{{ '' | default('d') }}",
+  "{{ '' | default('d', true) }}",
+  "{{ {'a': {'b': 3}}.a.b }}",
+  "{{ {'a': 1}['a'] }}",
+  "{{ {'a': 1}.zz is none }}",
+  "{{ {'items': 5}['items'] }}",
+  "{% for i in range(3) %}{{ i }}{% endfor %}",
+  "{% for i in range(2, 10, 3) %}{{ i }},{% endfor %}",
+  "{% for i in [] %}x{% else %}vide{% endfor %}",
+  "{% for a in 'xyz' %}{{ loop.index }}{{ loop.index0 }}{{ loop.first }}{{ loop.last }}{{ loop.length }}{{ loop.revindex }} {% endfor %}",
+  "{% for k, v in {'a': 1, 'b': 2}.items() %}{{ k }}={{ v }};{% endfor %}",
+  "{% for a, b in [[1, 2], [3, 4]] %}{{ a + b }} {% endfor %}",
+  "{% for i in range(5) %}{% if i == 1 %}{% continue %}{% endif %}{% if i == 3 %}{% break %}{% endif %}{{ i }}{% endfor %}",
+  "{% set x = 1 %}{% for i in [1, 2] %}{% set x = x + i %}{% endfor %}{{ x }}",
+  "{% set x = 1 %}{% if true %}{% set x = 2 %}{% endif %}{{ x }}",
+  "{% set a, b = 1, 2 %}{{ a }}{{ b }}",
+  "{% set x %}hé {{ 1 + 1 }}{% endset %}{{ x }}",
+  "{% macro m(a, b=2) %}{{ a + b }}{% endmacro %}{{ m(1) }} {{ m(1, b=5) }}",
+  "a {#- c -#} b",
+  "{% raw %}{{ x }}{% endraw %}",
+  "x  \n  {%- if true %} y {%- endif %}  z",
+  "  {{ 1 }}  ",
+  "{{ '{{' }}",
+  "{% if 0 %}a{% elif [] %}b{% elif 'x' %}c{% else %}d{% endif %}",
+  "{{ 'oui' if 2 > 1 else 'non' }}",
+  "{{ 3 is odd }}",
+  "{{ 4 is divisibleby 2 }}",
+  "{{ 4 is divisibleby(3) }}",
+  "{{ 'a' is string }}",
+  "{{ 1 is number }}",
+  "{{ true is number }}",
+  "{{ [] is iterable }}",
+  "{{ {} is mapping }}",
+  "{{ 'a' is sequence }}",
+  "{{ none is none }}",
+  "{{ 5 is gt 3 }}",
+  "{{ 5 is not lt(3) }}",
+  "{{ 1 is in [1, 2] }}",
+  "{{ 'abc' is match('a.') }}",
+  "{{ 'xabc' is search('ab') }}",
+  "{{ 'abc' | upper }}",
+  "{{ 'ABC é' | lower }}",
+  "{{ 'hello world' | title }}",
+  "{{ 'hELLO wORLD' | capitalize }}",
+  "{{ '  x ' | trim }}|",
+  "{{ 'a-b-c' | replace('-', '+') }}",
+  "{{ 'a-b'.split('-') }}",
+  "{{ 'a  b c'.split() }}",
+  "{{ 'abc'.startswith('a') }}",
+  "{{ 'a.b'.split('.')[1] }}",
+  "{{ ' x '.strip() }}|",
+  "{{ '-'.join(['a', 'b']) }}",
+  "{{ 'abc' | length }}",
+  "{{ 'é' | length }}",
+  "{{ 'abc' | list }}",
+  "{{ 'cba' | sort | join }}",
+  "{{ 'abc' | reverse }}",
+  "{{ [1, 2] | reverse | list }}",
+  "{{ '12' | int }}",
+  "{{ '12.7' | int }}",
+  "{{ 'x' | int(5) }}",
+  "{{ 'x' | int }}",
+  "{{ none | int(3) }}",
+  "{{ '3.50' | float }}",
+  "{{ 'x' | float('y') }}",
+  "{{ 'x' | float }}",
+  "{{ 2.5 | round }}",
+  "{{ 3.5 | round }}",
+  "{{ 2.345 | round(2) }}",
+  "{{ 2.341 | round(1, 'ceil') }}",
+  "{{ 2.39 | round(1, 'floor') }}",
+  "{{ 2.7 | round(0) }}",
+  "{{ 5 | round(1) }}",
+  "{{ 21.349999 | round(1) }}",
+  "{{ '7' | float + 1 }}",
+  "{{ int('4') + float('1.5') }}",
+  "{{ 'on' | bool }}",
+  "{{ 'zz' | bool(false) }}",
+  "{{ bool('zz') }}",
+  "{{ [3, 1, 2] | sort }}",
+  "{{ [3, 1, 2] | sort(reverse=true) }}",
+  "{{ ['b', 'A', 'c'] | sort }}",
+  "{{ [1, 2, 3] | sum }}",
+  "{{ [1.5, 2] | sum }}",
+  "{{ [1, 5, 3] | max }}",
+  "{{ max(1, 5) }}",
+  "{{ min([4, 2]) }}",
+  "{{ [1, 2] | first }}",
+  "{{ [1, 2] | last }}",
+  "{{ [] | first }}",
+  "{{ [1, 1, 2] | unique | list }}",
+  "{{ ['a', 'A'] | unique | list }}",
+  "{{ [{'n': 1, 'v': true}, {'n': 2, 'v': false}] | selectattr('v') | map(attribute='n') | list }}",
+  "{{ [{'n': 1}, {'n': 2}] | selectattr('n', 'gt', 1) | list }}",
+  "{{ [{'n': 1}, {'n': 2}] | rejectattr('n', 'eq', 1) | list }}",
+  "{{ [{'n': 2}, {'n': 1}] | sort(attribute='n') }}",
+  "{{ [{'n': 2}, {'n': 1}] | sum(attribute='n') }}",
+  "{{ [0, 1, '', 'a'] | select | list }}",
+  "{{ ['a', 'b'] | map('upper') | list }}",
+  "{{ [1, 2] | map('string') | list }}",
+  "{{ {'b': 1, 'a': 2} | dictsort }}",
+  "{{ {'a': 1} | items | list }}",
+  "{{ {'a': 1}.keys() | list }}",
+  "{{ {'a': 1} | list }}",
+  "{{ [1, 2] | join('-') }}",
+  "{{ [[1, 2], [3]] | flatten }}",
+  "{{ [1, 2] | contains(2) }}",
+  "{{ dict(a=1, b='x') }}",
+  "{{ [1, 2, 3] | random is number }}",
+  "{{ {'a': [1, 'é', true, none, 1.5]} | to_json }}",
+  "{{ '{\"a\": [1, 2]}' | from_json }}",
+  "{{ ('{\"a\": 5}' | from_json).a }}",
+  "{{ 'Été à Paris' | slugify }}",
+  "{{ iif(1 > 0, 'y', 'n') }}",
+  "{{ true | iif('y', 'n') }}",
+  "{{ 3 | multiply(2) }}",
+  "{{ 3 | add(2) }}",
+  "{{ 'a1b22' | regex_replace('[0-9]+', '#') }}",
+  "{{ 'abc' | regex_match('b') }}",
+  "{{ 'abc' | regex_search('b') }}",
+  "{{ 'a1b22' | regex_findall('[0-9]+') }}",
+  "{{ states('sensor.t_pile') }}",
+  "{{ states('sensor.t_pile') | float }}",
+  "{{ states('sensor.nexiste') }}",
+  "{{ states('sensor.t_mort') }}",
+  "{{ states.sensor.t_pile.state }}",
+  "{{ states.sensor.t_pile.name }}",
+  "{{ states.sensor.t_pile2.name }}",
+  "{{ states.sensor.t_pile.attributes.unit_of_measurement }}",
+  "{{ states.sensor.t_pile.entity_id }}",
+  "{{ states.sensor.t_pile.domain }}",
+  "{{ states.sensor.t_pile.object_id }}",
+  "{{ states.sensor.nexiste }}",
+  "{{ states.sensor.nexiste.state }}",
+  "{{ states['cover.t_un'].state }}",
+  "{{ states('sensor.t_pile', with_unit=True) }}",
+  "{{ states('sensor.t_pile', rounded=True) }}",
+  "{{ states.cover | selectattr('state', 'eq', 'open') | map(attribute='entity_id') | select('search', 't_') | list }}",
+  "{{ states.cover | map(attribute='entity_id') | select('match', 'cover.t_') | list }}",
+  "{{ expand('cover.t_un', 'cover.t_deux') | map(attribute='name') | list }}",
+  "{{ state_attr('cover.t_un', 'nope') }}",
+  "{{ state_attr('cover.nope', 'x') is none }}",
+  "{{ state_attr('fan.t_vent', 'preset_modes')[1] }}",
+  "{{ is_state('cover.t_un', 'open') }}",
+  "{{ is_state('cover.t_un', ['open', 'x']) }}",
+  "{{ is_state_attr('cover.t_un', 'current_position', 100) }}",
+  "{{ has_value('sensor.t_mort') }}",
+  "{{ has_value('sensor.t_pile') }}",
+  "{{ 'sensor.t_pile' | states }}",
+  "{{ 'cover.t_un' | state_attr('current_position') }}",
+  "{{ 'cover.t_un' is is_state('open') }}",
+  "{{ 'sensor.t_mort' is has_value }}",
+  "{{ as_timestamp('2026-12-31T12:00:00+01:00') }}",
+  "{{ as_timestamp('nope', 5) }}",
+  "{{ as_timestamp('2026-07-01 12:00:00') }}",
+  "{{ 1767178800 | timestamp_custom('%Y-%m-%d %H:%M:%S') }}",
+  "{{ 1782900000 | timestamp_custom('%d/%m/%y %H h %M %A %a %B %b %j %I %p') }}",
+  "{{ 1767178800 | timestamp_custom('%H:%M', false) }}",
+  "{{ 1767178800 | timestamp_local }}",
+  "{{ 1767178800 | timestamp_utc }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00') }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00').hour }}",
+  "{{ as_local(as_datetime('2026-12-31T12:00:00+00:00')) }}",
+  "{{ as_local(as_datetime('2026-12-31T12:00:00+00:00')).strftime('%H:%M') }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00').isoformat() }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00').weekday() }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00').timestamp() }}",
+  "{{ timedelta(hours=1, minutes=30) }}",
+  "{{ timedelta(days=2, seconds=5) }}",
+  "{{ timedelta(hours=1).total_seconds() }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00') + timedelta(hours=36) }}",
+  "{{ (as_datetime('2026-12-31T12:00:00+00:00') - as_datetime('2026-12-30T11:00:00+00:00')) }}",
+  "{{ (as_datetime('2026-12-31T12:00:00+00:00') - as_datetime('2026-12-30T11:00:00+00:00')).days }}",
+  "{{ as_datetime('2026-12-31T12:00:00+00:00') > as_datetime('2026-12-30T11:00:00+00:00') }}",
+  "{{ now().year >= 2026 }}",
+  "{{ now() - timedelta(days=1) < now() }}",
+  "{{ as_timestamp(now()) > 1700000000 }}",
+  "{{ now().date() == now().date() }}",
+  "{{ today_at('10:30').strftime('%H:%M') }}",
+  "{{ (now() - states.sensor.t_pile.last_changed).total_seconds() < 600 }}",
+  "{{ 1 / 0 }}",
+  "{{ 'a' + 1 }}",
+  "{{ 1 + }}",
+  "{% if %}",
+  "{% for %}",
+  "{{ foo( }}",
+  "{{ 'x' | nofilter }}",
+  "{{ nofunc() }}",
+  "{% endif %}",
+  "{% if true %}",
+  "{{ 'a' }",
+  "plain text",
+  "",
+  "08",
+  "007",
+  "+5",
+  "1.50",
+  "1e5",
+  "[1, 2",
+  "null",
+  "{{ '0x10' }}",
+  "{{ '  5' }}",
+  "{{ '1,2' }}",
+  "{{ \"{'a': 1}\" }}",
+  "{{ '(1)' }}",
+  "{{ '\"q\"' }}",
+  "{{ '-3.0' }}",
+  "{{ '5.' }}",
+  "{{ '+5' }}",
+  "{{ '08' }}",
+  "{{ '1.50' }}",
+  "{{ 'true' }}",
+  "{{ 'True' }}",
+  "{{ 'None' }}",
+  "{{ 'none' }}",
+  "{{ '[none]' }}",
+  "{{ '[None, True]' }}",
+  "{{ '.5' }}",
+  "{{ '-' }}",
+  "{{ '.' }}",
+  "{{ '- 5' }}",
+  "{{ '[1, x]' }}",
+  "{{ '{1: 2}' }}",
+  "{{ '()' }}",
+  "{{ '1_000' }}",
+  "{{ '--5' }}",
+  "{{ '-0' }}",
+  "{{ '00' }}",
+  "{{ '0.0' }}",
+  "{{ \"'a' 'b'\" }}",
+  "{{ '[1,]' }}",
+  "{{ '{}' }}",
+  "{{ {'a': 1}.zz }}",
+  "{{ loop }}",
+  "{{ 'a' is defined and nope is defined }}",
+  "{{ [1,2,3] | select('gt', 1) | first }}",
+  "{{ '%.1f' | upper }}",
+  "{{ (now() - timedelta(hours=2)) | relative_time }}",
+  "{{ [3,1] | average }}",
+  "{{ [1,2,9] | median }}",
+  "{% set l = [1] %}{{ l.append(2) }}",
+  "{{ 5 | string ~ 'x' }}",
+  "{{ 10 | multiply('x', 7) }}",
+  "{{ -5 % 3 ~ 'a' }}",
+  "{{ 2 ** 3 ** 2 }}",
+  "{{ -2 ** 2 }}",
+  "{{ 'a,b' | replace(',', '') }}",
+  "{{ 'x' * 0 }}|",
+  "{{ 1.5 // 1 }}",
+  "{{ 7.5 % 2 }}",
+  "{{ True + 1 }}",
+  "{{ none == false }}",
+  "{{ 'É' | lower }}",
+  "{{ \"l'été\" | slugify }}",
+  "{{ 'Ça va ? Oui' | slugify }}",
+  "{{ \"l’été\" | slugify }}",
+  "{{ 3 | multiply(2) | string }}|",
+  "{{ '3' | add(2) }}|",
+  "{{ 'Mi  Fan 2' | slugify }}",
+  "{{ as_datetime('2026-07-01 12:00:00') }}",
+  "{{ as_datetime('2026-07-01') }}",
+  "{{ as_local(as_datetime('2026-07-01 12:00:00')) }}"
+ ]
+}

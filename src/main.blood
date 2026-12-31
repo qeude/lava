@@ -1,0 +1,704 @@
+/// Lava: a small server the official Home Assistant app and interface take for Home Assistant.
+///
+///   lava serve DIR WEB RELEASE [PORT]     DIR holds home.json and state.json, WEB the official interface,
+///                                          RELEASE the data that goes with it (tools/release.sh makes both)
+///   lava user DIR NAME USERNAME           adds a user, or changes their password, read from standard input
+///
+/// One thread serves every connection from one epoll queue. A second one sends the notifications, which wait for a relay.
+/// It listens on 127.0.0.1: `tailscale serve` puts HTTPS in front of it.
+namespace lava
+
+const LISTENER: u64 = 9223372036854775808
+const STOP: u64 = 9223372036854775809
+const BELL: u64 = 9223372036854775810
+const APPLE: u64 = 9223372036854775811
+const LOOPBACK: u32 = 2130706433
+const MAX_CONNS: u64 = 256
+const MAX_EACH: u64 = 64         // of one address
+const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
+
+@derive(std.Json)
+struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false }
+
+struct Conn {
+    from: u32,                     // the address it came from
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    message: Vec<u8> = [],         // the parts of a WebSocket message received so far
+    session: Option<Session> = .None,
+    parley: Option<Parley> = .None,  // with Apple Home
+    seen: u64,
+    pinged: bool = false,
+    close: bool = false,           // once the outbox is empty
+    awaits: Option<Piece> = .None,  // a picture being fetched; nothing else is answered before it
+}
+
+struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [] }
+
+bundle Sys = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc }
+
+// ---- pages and files ----
+
+fn kind_of(path: str) -> str {
+    for (end, kind) in [(".js", "text/javascript"), (".json", "application/json"), (".css", "text/css"), (".html", "text/html; charset=utf-8"), (".svg", "image/svg+xml"), (".png", "image/png"), (".jpg", "image/jpeg"), (".ico", "image/x-icon"), (".woff2", "font/woff2"), (".woff", "font/woff"), (".wasm", "application/wasm"), (".txt", "text/plain"), (".xml", "application/xml")] {
+        if path.ends_with(end) { return kind.clone() }
+    }
+    "application/octet-stream"
+}
+
+fn send_file(root: str, request: Request, path: str, keep: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let clean: str = ""
+    std.enc.push_percent_decode_lossy(mut clean, path)
+    if clean.contains("..") || clean.contains("\\") || std.bytes.find_byte(std.bytes.of_str(clean), 0, clean.len(), 0) < clean.len() { return missing(mut out) }
+    let file = "$root$clean"
+    let cache = if keep { "Cache-Control: public, max-age=2678400\r\n" } else { "Cache-Control: no-cache\r\n" }
+    if header(request.head, "accept-encoding").contains("br") {
+        let packed = std.sys.Fs.read_regular_bounded("$file.br", MAX_PENDING) catch { _ => std.bytes.Bytes.new() }
+        if packed.len() > 0 { return answer(mut out, "200 OK", kind_of(clean), "${cache}Content-Encoding: br\r\nVary: Accept-Encoding\r\n", packed) }
+    }
+    let body = std.sys.Fs.read_regular_bounded(file, MAX_PENDING) catch { _ => return missing(mut out) }
+    answer(mut out, "200 OK", kind_of(clean), cache, body)
+}
+
+/// A picture whose name does not say its kind.
+fn send_picture(file: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_regular_bounded(file, MAX_PENDING) catch { _ => return missing(mut out) }
+    if body.len() < 12 { return missing(mut out) }
+    let kind = match body.byte(0) { 0x89 => "image/png", 0x47 => "image/gif", 0x52 => "image/webp", _ => "image/jpeg" }
+    answer(mut out, "200 OK", kind, "Cache-Control: max-age=3600\r\n", body)
+}
+
+/// Answers with a picture of the cache; when it isn't there, or is old, it is fetched first. `tried`: it just was.
+fn hand(mut server: Server, piece: Piece, mut c: Conn, tried: bool) needs { Sys } {
+    let file = "${server.home.dir}/cache/${piece.name}"
+    let age: i64 = try { (wall() - std.sys.Fs.stat(file)?.modified.ns) / 1000000000 } catch { _ => -1 }
+    if !tried && (age < 0 || age > piece.life) { server.asked.push(piece.clone()); c.awaits = .Some(piece.clone()); return }
+    if age < 0 { return answer(mut c.outbox, "502 Bad Gateway", "text/plain", "", []) }
+    let body = std.sys.Fs.read_regular_bounded(file, MAX_PENDING) catch { _ => return missing(mut c.outbox) }
+    if piece.logo && body.len() == 0 { return if piece.spare { hand(mut server, spare_logo(piece), mut c, false) } else { missing(mut c.outbox) } }
+    let extra = if piece.hold > 0 { "Cache-Control: private, max-age=${piece.hold}\r\n" } else { "" }
+    if piece.name == "tilejson" { return answer(mut c.outbox, "200 OK", piece.kind, extra, std.bytes.of_str(own_map(std.text.from_utf8_lossy(body), server.home.zone))) }
+    if body.len() > 2 && body.byte(0) == 0x1f && body.byte(1) == 0x8b { extra = "${extra}Content-Encoding: gzip\r\n" }
+    answer(mut c.outbox, "200 OK", piece.kind, extra, body)
+}
+
+/// A picture came, or did not: whoever waits for it gets its answer.
+fn hand_out(mut server: Server, mut poll: std.sys.Poller, name: str) needs { Sys } {
+    for fd in server.conns.keys() {
+        let .Some(c) = server.conns.remove(fd) else { continue }
+        let going = true
+        if c.awaits.clone() is .Some(p) { if p.name == name {
+            c.awaits = .None
+            hand(mut server, p, mut c, true)
+            digest(mut server, mut c, fd)
+            going = flush(mut poll, fd, mut c)
+        } }
+        server.conns.insert(fd, move c)
+        if !going { drop(mut server, mut poll, fd) }
+    }
+}
+
+fn missing(mut out: std.bytes.Bytes) { answer(mut out, "404 Not Found", "text/plain; charset=utf-8", "", std.bytes.of_str("404: Not Found")) }
+
+fn bearer(server: Server, request: Request) -> Option<User> needs { std.sys.Clock } {
+    let given = header(request.head, "authorization")
+    if !given.starts_with("Bearer ") { return .None }
+    server.home.user_of(given[7..].clone().trim())
+}
+
+/// Who asks: the address of the connection, or the one the proxy of this machine gives for it.
+fn asker(c: Conn, request: Request) -> str {
+    let told = header(request.head, "x-forwarded-for").split(",")
+    let last = told[told.len() - 1].trim()
+    if c.from == LOOPBACK && !last.is_empty() && last.len() <= 64 { last } else { "${c.from}" }
+}
+
+fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys } {
+    let path = request.path.clone()
+    let get = request.method == "GET" || request.method == "HEAD"
+    let post = request.method == "POST"
+    if path == "/api/websocket" {
+        let key = header(request.head, "sec-websocket-key")
+        if !get || key.is_empty() { return json(mut c.outbox, "400 Bad Request", "{}") }
+        c.outbox.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+        push_frame(mut c.outbox, 1, std.bytes.of_str("{\"type\":\"auth_required\",\"ha_version\":\"${server.home.version}\"}"))
+        c.session = .Some(Session { fd })
+        return
+    }
+    // What the speakers say when something changes; the address holds a secret.
+    if path.starts_with("/api/lava/sonos/") && request.method == "NOTIFY" {
+        if server.secret.is_empty() || !path[16..].starts_with("${server.secret}/") { return missing(mut c.outbox) }
+        server.home.commands.push(Command { entity: "sonos", service: path[16..].clone(), data: .None, context: "", user: "" })
+        return answer(mut c.outbox, "200 OK", "text/plain", "", [])
+    }
+    if path.starts_with("/api/media_player_proxy/") && get {
+        // The address given in the state is the key.
+        if server.home.entity(path[24..]) is .Some(e) { if read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?${request.query}" { return send_picture("${server.home.dir}/covers/${e.id}", mut c.outbox) } }
+        return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
+    }
+    // The pictures of the persons, which anyone who knows their address may see: /api/image/serve/<id>/<size>.
+    if path.starts_with("/api/image/serve/") && get {
+        let rest = path[17..].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 || parts[0].len() != 32 || !std.enc.is_lower_hex(parts[0]) { return missing(mut c.outbox) }
+        // One size is kept; the interface asks for that one.
+        return send_picture("${server.home.dir}/image/${parts[0]}/${if parts[1] == "original" { "original" } else { "512x512" }}", mut c.outbox)
+    }
+    if (path.starts_with("/api/map_tiles/") || path.starts_with("/api/brands/")) && get {
+        let given = pair(request.query, "token") ?? header(request.head, "x-map-tiles-token")
+        if !server.home.keys.contains(given) && bearer(server, request) is .None {
+            return if header(request.head, "authorization").is_empty() { answer(mut c.outbox, "403 Forbidden", "text/plain; charset=utf-8", "", std.bytes.of_str("403: Forbidden")) } else { answer(mut c.outbox, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")) }
+        }
+        let .Some(piece) = piece_at(path[5..], !"&${request.query}&".contains("&placeholder=no&")) else { return missing(mut c.outbox) }
+        return hand(mut server, piece, mut c, false)
+    }
+    if path.starts_with("/api/webhook/") {
+        if !post { return answer(mut c.outbox, "200 OK", "application/octet-stream", "", []) }
+        return server.home.webhook(path[13..].clone(), request.body, mut c.outbox)
+    }
+    if path.starts_with("/auth/") {
+        if path == "/auth/providers" { return json(mut c.outbox, "200 OK", "{\"providers\":[{\"name\":\"Home Assistant Local\",\"id\":null,\"type\":\"homeassistant\"}],\"preselect_remember_me\":true}") }
+        if path == "/auth/authorize" && get { return send_file(server.web, request, "/authorize.html", false, mut c.outbox) }
+        if path == "/auth/login_flow" && post { return server.home.begin_login(request.body, mut c.outbox) }
+        if path.starts_with("/auth/login_flow/") && post { return server.home.continue_login(path[17..].clone(), request.body, asker(c, request), mut c.outbox) }
+        if path == "/auth/token" && post { return server.home.token(request, mut c.outbox) }
+        if path == "/auth/revoke" && post {
+            server.home.revoke(form(request, "token") ?? "")
+            return answer(mut c.outbox, "200 OK", "application/octet-stream", "", [])
+        }
+        return missing(mut c.outbox)
+    }
+    if path == "/.well-known/oauth-authorization-server" {
+        let forwarded = header(request.head, "x-forwarded-proto")
+        let base = "${if forwarded == "https" { "https" } else { "http" }}://${header(request.head, "host")}"
+        return json(mut c.outbox, "200 OK", "{\"authorization_endpoint\":${quote("$base/auth/authorize")},\"token_endpoint\":${quote("$base/auth/token")},\"revocation_endpoint\":${quote("$base/auth/revoke")},\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"revocation_endpoint_auth_methods_supported\":[\"none\"],\"client_id_metadata_document_supported\":false,\"code_challenge_methods_supported\":[\"S256\"],\"response_types_supported\":[\"code\"],\"issuer\":${quote(base)}}")
+    }
+    if path == "/api/onboarding" { return json(mut c.outbox, "404 Not Found", "{}") }
+    if path.starts_with("/api/") {
+        let .Some(user) = bearer(server, request) else { return answer(mut c.outbox, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")) }
+        if path == "/api/" { return json(mut c.outbox, "200 OK", "{\"message\":\"API running.\"}") }
+        if path == "/api/config" { return json(mut c.outbox, "200 OK", server.home.config()) }
+        if path == "/api/states" {
+            let all = server.home.saved.entities.map { e => full_state(e) }
+            return json(mut c.outbox, "200 OK", "[${std.text.join(all, ",")}]")
+        }
+        if path.starts_with("/api/states/") && (request.method == "GET" || request.method == "HEAD") {
+            return match server.home.entity(path[12..].clone()) {
+                .Some(e) => json(mut c.outbox, "200 OK", full_state(e)),
+                .None => json(mut c.outbox, "404 Not Found", "{\"message\":\"Entity not found.\"}"),
+            }
+        }
+        if path == "/api/template" && post {
+            let v = std.json.Value.parse_bytes(request.body) catch { _ => return json(mut c.outbox, "400 Bad Request", "{\"message\":\"Invalid JSON specified\"}") }
+            let vars = match v.get_view("variables") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
+            let made = server.home.render(text_at(v, "template"), vars, false) catch { BadTemplate { why } => return json(mut c.outbox, "400 Bad Request", "{\"message\":${quote("Error rendering template: $why")}}") }
+            return answer(mut c.outbox, "200 OK", "text/plain; charset=utf-8", "", std.bytes.of_str(made))
+        }
+        if server.home.rest(request, user, mut c.outbox) { return }
+        if path == "/api/mobile_app/registrations" && post { return server.home.register(request.body, user.id, mut c.outbox) }
+        return missing(mut c.outbox)
+    }
+    if !get { return answer(mut c.outbox, "405 Method Not Allowed", "text/plain", "", []) }
+    if path == "/manifest.json" || path == "/lava.js" || path == "/service_worker.js" || path == "/sw-modern.js" || path == "/sw-legacy.js" || path == "/robots.txt" { return send_file(server.web, request, path, false, mut c.outbox) }
+    if path.starts_with("/frontend_latest/") || path.starts_with("/frontend_es5/") || path.starts_with("/static/") { return send_file(server.web, request, path, true, mut c.outbox) }
+    // The cards of the house: DIR/www.
+    if path.starts_with("/local/") { return send_file("${server.home.dir}/www", request, path[6..].clone(), true, mut c.outbox) }
+    // A page of the interface draws itself; anything with an extension is a file we don't have.
+    if path.contains(".") { return missing(mut c.outbox) }
+    send_file(server.web, request, "/index.html", false, mut c.outbox)
+}
+
+// ---- connections ----
+
+fn raw_close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let t = std.sys.Token { raw: token }
+    try { std.sys.Poll.modify(mut poll, fd, t, interest)?; true } catch {
+        _ => try { std.sys.Poll.register(mut poll, fd, t, interest)?; true } catch { _ => false },
+    }
+}
+
+/// Handles every whole request or frame received.
+fn digest(mut server: Server, mut c: Conn, fd: i32) needs { Sys } {
+    while !c.close && c.awaits is .None {
+        if c.session is .None {
+            match parse_request(c.inbox) {
+                .More => return,
+                .Bad => { answer(mut c.outbox, "400 Bad Request", "text/plain", "Connection: close\r\n", []); c.close = true },
+                .Got { request, used } => {
+                    c.inbox.consume(used)
+                    if std.text.eq_ignore_ascii_case(header(request.head, "connection"), "close") { c.close = true }
+                    route(mut server, request, mut c, fd)
+                    if c.session is .Some(_) { c.close = false }
+                },
+            }
+            continue
+        }
+        match parse_frame(c.inbox) {
+            .More => return,
+            .Bad => c.close = true,
+            .Got { fin, opcode, payload, used } => {
+                c.inbox.consume(used)
+                match opcode {
+                    0 | 1 | 2 => {
+                        // Nobody needs much to say who they are.
+                        if c.session is .Some(s) { if s.user is .None && payload.len() + c.message.len() > 16384 { c.close = true; continue } }
+                        c.message.append_move(move payload)
+                        if c.message.len() > MAX_BODY { c.close = true; continue }
+                        if !fin { continue }
+                        let whole: Vec<u8> = std.mem.take(mut c.message)
+                        let text = std.text.from_utf8_lossy(whole)
+                        if c.session is .Some(_) {
+                            let .Some(s) = std.mem.replace(mut c.session, .None) else { return }
+                            s.on_text(mut server.home, text)
+                            put_back(mut c, move s)
+                        }
+                    },
+                    8 => { push_frame(mut c.outbox, 8, payload); c.close = true },
+                    9 => push_frame(mut c.outbox, 10, payload),
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Queues what a session said, and gives it back to its connection.
+fn put_back(mut c: Conn, move s: Session) {
+    for m in s.out { push_frame(mut c.outbox, 1, std.bytes.of_str(m)) }
+    s.out.clear()
+    if s.close { c.close = true }
+    c.session = .Some(move s)
+}
+
+/// Sends what the socket takes. False when the connection is over.
+fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at: u64 = 0
+    let open = true
+    while at < c.outbox.len() {
+        let f = std.os.from_raw(fd)
+        let sent: i64 = try { std.sys.Net.send_from(f, c.outbox, at)?.to_i64() } catch { e => if e.kind is .WouldBlock { 0 } else { -1 } }
+        let _ = std.os.into_raw(move f)
+        if sent < 0 { open = false; break }
+        if sent == 0 { break }
+        at += sent.to_u64()
+    }
+    c.outbox.consume(at)
+    if !open || c.outbox.len() > MAX_PENDING * 2 { return false }
+    if c.outbox.len() == 0 {
+        if c.close && c.awaits is .None { return false }
+        // A page sent leaves nothing behind: most connections wait for minutes.
+        c.outbox = std.bytes.Bytes.new()
+        if c.inbox.len() == 0 { c.inbox = std.bytes.Bytes.new() }
+    }
+    watch(mut poll, fd, fd.to_u64() + 1, if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) })
+}
+
+fn drop(mut server: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = server.conns.remove(fd)
+    let gone: Vec<str> = []
+    server.home.listening.for_each({ k, l => if l.fd == fd { gone.push(k.clone()) } })
+    for k in gone { let _ = server.home.listening.remove(k) }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    raw_close(fd)
+}
+
+fn on_ready(mut server: Server, mut poll: std.sys.Poller, fd: i32, readable: bool) needs { Sys } {
+    let .Some(c) = server.conns.remove(fd) else { return }
+    let open = true
+    if readable {
+        let f = std.os.from_raw(fd)
+        let got: i64 = try { std.sys.Net.recv_upto(f, mut c.inbox, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
+        let _ = std.os.into_raw(move f)
+        if got == 0 || got == -1 { open = false }
+        if got > 0 {
+            c.seen = seconds()
+            c.pinged = false
+            if std.mem.replace(mut c.parley, .None) is .Some(p) {
+                if !server.apple.digest(mut server.home, mut p, mut c.inbox, mut c.outbox, mut server.echoes) { c.close = true; if c.outbox.len() == 0 { open = false } }
+                c.parley = .Some(move p)
+            } else { digest(mut server, mut c, fd) }
+        }
+    }
+    let going = open && flush(mut poll, fd, mut c)
+    server.conns.insert(fd, move c)
+    if !going { drop(mut server, mut poll, fd) }
+}
+
+fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: bool) needs { Sys } {
+    while true {
+        let l = std.os.from_raw(listener)
+        let next: i32 = try { std.os.into_raw(std.sys.Net.accept_nonblocking(l)?) } catch { _ => -1 }
+        let _ = std.os.into_raw(move l)
+        if next < 0 { return }
+        let near = std.os.from_raw(next)
+        let from: u32 = std.os.peer_addr(near) catch { _ => 0 }
+        let _ = std.os.into_raw(move near)
+        // One address can't take every place; this machine's proxy speaks for many.
+        let same_place: u64 = 0
+        server.conns.for_each({ _, c => if c.from == from { same_place += 1 } })
+        if server.conns.len() >= MAX_CONNS || same_place >= (if from == LOOPBACK { MAX_CONNS - MAX_EACH } else { MAX_EACH }) || !watch(mut poll, next, next.to_u64() + 1, std.sys.Interest.of(.Readable)) { raw_close(next); continue }
+        server.conns.insert(next, Conn { from, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), seen: seconds(), parley: if apple { .Some(Parley { fd: next, plain: std.bytes.Bytes.new() }) } else { .None } })
+    }
+}
+
+/// Tells Apple Home what changed; who wrote a value does not hear of it.
+fn tell_apple(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
+    if server.apple.unsaved { server.apple.unsaved = false; let file = "${server.home.dir}/bridge.json"; std.sys.Fs.write_durable(file, std.bytes.of_str(std.json.encode(server.apple.bridge)), .Stable) catch { _ => std.sys.Stdio.eprintln("lava: can't write $file") } }
+    let changed = std.mem.take(mut server.apple.changed)
+    let echoes = std.mem.take(mut server.echoes)
+    if changed.is_empty() && echoes.is_empty() { return }
+    for fd in server.conns.keys() {
+        let .Some(c) = server.conns.remove(fd) else { continue }
+        let going = true
+        if std.mem.replace(mut c.parley, .None) is .Some(p) {
+            let paths = changed.clone()
+            for e in echoes { if e.fd != fd && !paths.contains(e.path) { paths.push(e.path.clone()) } }
+            server.apple.tell(server.home, mut p, paths, mut c.outbox)
+            c.parley = .Some(move p)
+            if c.outbox.len() > 0 { going = flush(mut poll, fd, mut c) }
+        }
+        server.conns.insert(fd, move c)
+        if !going { drop(mut server, mut poll, fd) }
+    }
+}
+
+/// Closes the sessions whose sign-in was taken back.
+fn cut_off(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
+    let gone = std.mem.take(mut server.home.revoked)
+    if gone.is_empty() { return }
+    for fd in server.conns.keys() {
+        let .Some(c) = server.conns.get_view(fd) else { continue }
+        if c.session is .Some(s) { if s.user is .Some(_) && gone.contains(s.refresh) { drop(mut server, mut poll, fd) } }
+    }
+}
+
+/// Tells the sessions what changed, and hands the notifications to the thread that sends them.
+fn publish(mut server: Server, mut poll: std.sys.Poller, posts: std.sync.Channel<Post>) needs { Sys } {
+    for p in move std.mem.take(mut server.home.posts) { if server.home.mute { std.sys.Stdio.eprintln("lava: mute, not sent to ${p.phone}"); continue }; let _ = posts.try_send(move p) }
+    let news = std.mem.take(mut server.home.news)
+    for n in news { if n is .State { entity, .. } { if server.home.entity(entity) is .Some(e) { server.apple.follow(e) } } }
+    tell_apple(mut server, mut poll)
+    if news.is_empty() { return }
+    let moved = false
+    for n in news { if n is .State { .. } { moved = true } }
+    for fd in server.conns.keys() {
+        let .Some(c) = server.conns.remove(fd) else { continue }
+        let .Some(s) = std.mem.replace(mut c.session, .None) else { server.conns.insert(fd, move c); continue }
+        for n in news { s.tell(server.home, n) }
+        if moved { s.refresh(server.home, false) }
+        let some = !s.out.is_empty()
+        put_back(mut c, move s)
+        let going = !some || flush(mut poll, fd, mut c)
+        server.conns.insert(fd, move c)
+        if !going { drop(mut server, mut poll, fd) }
+    }
+}
+
+/// Every few seconds: pings quiet sessions, and closes what no longer answers.
+fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
+    let now = seconds()
+    for fd in server.conns.keys() {
+        let .Some(c) = server.conns.remove(fd) else { continue }
+        let quiet = now - c.seen
+        let going = true
+        if now / 60 != server.minute && c.session is .Some(_) {
+            // Templates that read the clock.
+            let .Some(s) = std.mem.replace(mut c.session, .None) else { continue }
+            s.refresh(server.home, true)
+            put_back(mut c, move s)
+            if c.outbox.len() > 0 { going = flush(mut poll, fd, mut c) }
+        }
+        if c.session is .Some(s) {
+            if quiet > 90 || s.user is .None && quiet > 10 { going = false }
+            else if quiet > 55 && !c.pinged { push_frame(mut c.outbox, 9, []); c.pinged = true; going = flush(mut poll, fd, mut c) }
+        } else if c.parley is .Some(p) { if quiet > (if p.sealed { 324000 } else { 75 }) { going = false } }
+        else if quiet > 75 { going = false }
+        server.conns.insert(fd, move c)
+        if !going { drop(mut server, mut poll, fd) }
+    }
+    server.minute = now / 60
+}
+
+fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let tidied = seconds()
+    while true {
+        let wait: u64 = if server.home.timers.is_empty() && server.home.dirty == 0 { 5 } else { 1 }
+        ready.clear()
+        let nap = (wait * 1000000000).to_i64()
+        let due = server.home.next_due()
+        if due == 0 || server.home.sky_due < due { due = server.home.sky_due }
+        if due > 0 { nap = std.num.clamp(due - wall(), 0, nap) }
+        if !server.home.happenings.is_empty() { nap = 0 }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(nap.to_u64()))?
+        for i in 0..ready.len() {
+            let e = ready[i]
+            if e.token.raw == STOP { if std.sys.Signals.try_recv(stop)? is .Some(_) { return } }
+            else if e.token.raw == BELL { while reports.try_recv() is .Ok(r) { server.home.learn(r) }; while words.try_recv() is .Ok(w) { server.home.welcome(w) }; while answers.try_recv() is .Ok(a) { server.home.answered(a) }; while drawn.try_recv() is .Ok(name) { hand_out(mut server, mut poll, name) } }
+            else if e.token.raw == LISTENER { accept_all(mut server, mut poll, listener, false) }
+            else if e.token.raw == APPLE { accept_all(mut server, mut poll, apple, true) }
+            else if e.hangup || e.error { drop(mut server, mut poll, (e.token.raw - 1).to_i32()) }
+            else { on_ready(mut server, mut poll, (e.token.raw - 1).to_i32(), e.readable) }
+        }
+        server.home.look_up(wall())
+        server.home.browse(wall())
+        for p in move std.mem.take(mut server.asked) {
+            let name = p.name.clone()
+            if !(pieces.try_send(move p) is .Ok(_)) { hand_out(mut server, mut poll, name) }
+        }
+        for e in move std.mem.take(mut server.home.errands) { let _ = errands.try_send(move e) }
+        server.home.run_due()
+        server.home.think()
+        // Each kind of device has its thread, so that a slow one holds up nobody; each takes what is for it.
+        for c in std.mem.take(mut server.home.commands) {
+            if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${c.service} ${c.entity}"); continue }
+            let o = Order { entity: c.entity.clone(), service: c.service.clone(), data: c.data.json(server.home.zone), context: c.context.clone(), user: c.user.clone() }
+            // The Matter thread knows its entities by their unique ids, since they may come and go.
+            let unique = server.home.matter_id(o.entity)
+            if !unique.is_empty() { o.entity = unique; let _ = orders[10].try_send(o); continue }
+            for q in orders { let _ = q.try_send(o.clone()) }
+        }
+        for c in std.mem.take(mut server.home.complaints) { std.sys.Stdio.eprintln("lava: $c") }
+        // Apple Home must know whether the bridge has an owner.
+        if server.apple.unsaved && server.home.announce { let _ = signs.try_send([server.home.sign(server.port), server.apple.bridge.sign()]) }
+        cut_off(mut server, mut poll)
+        publish(mut server, mut poll, posts)
+        if server.home.dirty != 0 && server.home.dirty <= seconds() { server.home.save() }
+        if seconds() - tidied >= 5 { tidied = seconds(); server.home.keep_book(); tidy(mut server, mut poll) }
+    }
+}
+
+/// curl does the HTTPS: Blood's own TLS is unaudited. The message goes through its standard input, which other users can't read.
+fn send_posts(posts: std.sync.Channel<Post>) needs { std.sys.Process, std.sys.Stdio } {
+    while true {
+        let p = posts.recv() catch { std.sync.ChannelClosed {} => return }
+        let line = try {
+            let argv: Vec<str> = ["curl", "-sS", "-m", "15", "--proto", "=https", "-H", "Content-Type: application/json", "--data-binary", "@-", "-w", "\n%{http_code}", "--", p.url.clone()]
+            let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+            child.write_all(std.bytes.of_str(p.body)) ?? ()
+            child.close_stdin()
+            let done = std.sys.IoChild.close(move child)?
+            done.stdout.trim()
+        } catch { _ => "curl did not run" }
+        let lines = line.lines()
+        std.sys.Stdio.eprintln("lava: notification to ${p.phone}: ${if lines.is_empty() { "no answer" } else { lines[lines.len() - 1].clone() }}")
+    }
+}
+
+// ---- start ----
+
+fn load(dir: str, release: str) -> Home needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, time.TzError } {
+    let settings = std.json.decode<Settings>(std.sys.Fs.read_text("$dir/home.json")?)?
+    let saved = if std.sys.Fs.exists("$dir/state.json")? { std.json.decode<Saved>(std.sys.Fs.read_text("$dir/state.json")?)? }
+        else { Saved { instance: random_hex(16), users: [], refresh: [], phones: [], entities: [], data: Map.new() } }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..saved.entities.len() { index.insert(saved.entities[i].id.clone(), i) }
+    Home {
+        listen: settings.listen.clone(), announce: settings.announce, trial: settings.trial, mute: settings.mute, dir: dir.clone(), release: release.clone(), version: settings.version, place: settings.place, zone: time.load_system(settings.time_zone)?, time_zone: settings.time_zone.clone(), saved, index,
+        access: Map.new(), flows: Map.new(), codes: Map.new(), notices: [], listening: Map.new(),
+        news: [], timers: [], posts: [], dirty: 0,
+    }
+}
+
+/// The automations and scripts of `dir`. One that can't run here is left out, and the interface says which and why.
+fn hire(mut h: Home, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let all = Loaded { recipes: [], refused: [] }
+    for (file, auto) in [("automations.yaml", true), ("scripts.yaml", false)] {
+        if !(std.sys.Fs.exists("$dir/$file") ?? false) { continue }
+        let src = std.sys.Fs.read_text("$dir/$file") catch { _ => { all.refused.push("$file can't be read"); continue } }
+        try { if auto { all.automations(src, "$dir/blueprints/automation")? } else { all.scripts(src)? } } catch { BadRecipe { why } => all.refused.push("$file: $why") }
+    }
+    for r in all.refused { std.sys.Stdio.eprintln("lava: $r") }
+    if !all.refused.is_empty() { h.notify("lava_automations", "Automatisations non chargées", std.text.join(all.refused, "\n")) }
+    let off = h.saved.off.clone()
+    all.recipes.retain({ r => !off.contains(r.entity) })
+    if all.refused.is_empty() {
+        // One that was taken out of the files leaves the house.
+        let here = all.recipes.map { r => r.entity.clone() }
+        for e in h.saved.entities.clone() { if (e.platform == "automation" || e.platform == "script") && !here.contains(e.id) { h.drop(e.id) } }
+    }
+    h.adopt(move all.recipes)
+}
+
+/// The house as it is before any phone or device joins.
+fn furnish(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
+    let zone: Map<str, str> = Map.new()
+    zone.insert("latitude", "${h.place.latitude}")
+    zone.insert("longitude", "${h.place.longitude}")
+    zone.insert("radius", "${h.place.radius}")
+    zone.insert("passive", "false")
+    zone.insert("persons", "[]")
+    zone.insert("device_trackers", "[]")
+    zone.insert("editable", "true")
+    zone.insert("icon", "\"mdi:home\"")
+    let name = h.place.name.clone()
+    h.add("zone.home", name, "", "", "0", move zone)
+    if h.trial {
+        let lamp: Map<str, str> = Map.new()
+        lamp.insert("min_color_temp_kelvin", "2200")
+        lamp.insert("max_color_temp_kelvin", "6500")
+        lamp.insert("supported_color_modes", "[\"color_temp\"]")
+        lamp.insert("color_mode", "null")
+        lamp.insert("brightness", "null")
+        lamp.insert("color_temp_kelvin", "null")
+        lamp.insert("supported_features", "0")
+        h.add("light.lampe_d_essai", "Lampe d'essai", "lava", "essai", "off", move lamp)
+        let bell: Map<str, str> = Map.new()
+        bell.insert("icon", "\"mdi:bell-ring\"")
+        h.add("button.notification_de_test", "Notification de test (dans 10 s)", "lava", "essai", "unknown", move bell)
+    }
+    for u in h.saved.users.clone() {
+        if u.unseen { h.drop("person.${slug(u.name)}"); continue }
+        let person: Map<str, str> = Map.new()
+        person.insert("editable", "true")
+        person.insert("id", quote(slug(u.name)))
+        person.insert("in_zones", "[]")
+        person.insert("user_id", quote(u.id))
+        if !u.picture.is_empty() { person.insert("entity_picture", quote(u.picture)) }
+        h.add("person.${slug(u.name)}", u.name, "person", "", "unknown", move person)
+    }
+    // Without it the interface opens a "home" panel this server does not have.
+    if h.saved.data.lookup("system/core") is .None { h.saved.data.insert("system/core", "{\"default_panel\":\"lovelace\"}") }
+    h.news.clear()
+}
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if (args.len() == 4 || args.len() == 5) && args[0] == "user" {
+            return try {
+                let h = load(args[1], "")?
+                let password = std.sys.Stdio.read_all_bytes(4096)?.to_str()?.trim()
+                if password.len() < 10 { std.sys.Stdio.eprintln("lava: a password needs 10 characters"); return 1 }
+                let u = new_user(args[2], std.text.ascii_lower_str(args[3]), password)
+                u.admin = args.len() == 4
+                let known = false
+                for i in 0..h.saved.users.len() {
+                    if h.saved.users[i].username == u.username { u.id = h.saved.users[i].id.clone(); h.saved.users[i] = u.clone(); known = true }
+                }
+                if !known { h.saved.users.push(move u) }
+                h.save()
+                0
+            } catch { _ => { std.sys.Stdio.eprintln("lava: can't read ${args[1]}"); 1 } }
+        }
+        if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava serve DIR WEB RELEASE [PORT] | lava user DIR NAME USERNAME [guest]"); return 2 }
+        try {
+            let home = load(args[1], args[3])?
+            furnish(mut home)
+            let gear = Gear { names: Map.new() }
+            if std.sys.Fs.exists("${args[1]}/devices.json")? { gear = std.json.decode<Gear>(std.sys.Fs.read_text("${args[1]}/devices.json")?)? }
+            home.equip(gear)
+            if home.mute { gear.matter = Matter {} }
+            home.await_matter(gear.matter)
+            home.raise_sky()
+            home.subscribe_web(gear)
+            home.settle()
+            home.open_book()
+            hire(mut home, args[1])
+            home.fire("homeassistant_start", "{}", "")
+            home.news.clear()
+            let port = if args.len() > 4 { (std.num.parse_u64(args[4]) ?? 8124).to_u16() } else { 8124 }
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(home.listen) ?? std.sys.Ipv4Addr.from_bits(LOOPBACK), port), std.sys.ListenOptions {})?
+            std.sys.Net.set_nonblocking(listener, true) ?? ()
+            let raw = std.os.into_raw(move listener)
+            let poll = std.sys.Poll.open()?
+            let stop = std.sys.Signals.open([.Term, .Int])?
+            defer { try { std.sys.Signals.close(move stop)? } catch { _ => () } }
+            if std.sys.Signals.poll_fd(stop) is .Some(f) { let _ = watch(mut poll, f.raw_fd(), STOP, std.sys.Interest.of(.Readable)) }
+            let _ = watch(mut poll, raw, LISTENER, std.sys.Interest.of(.Readable))
+            let apple = Apple { bridge: Bridge {} }
+            let apple_raw: i32 = -1
+            if std.sys.Fs.exists("${args[1]}/bridge.json")? {
+                apple = apple_open(std.json.decode<Bridge>(std.sys.Fs.read_text("${args[1]}/bridge.json")?)?, std.sys.Fs.read_text("${args[1]}/accessories.json")?)
+                for e in home.saved.entities { apple.follow(e) }
+                apple.changed = []
+                let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(home.listen) ?? std.sys.Ipv4Addr.from_bits(LOOPBACK), apple.bridge.port.to_u16()), std.sys.ListenOptions {})?
+                std.sys.Net.set_nonblocking(l, true) ?? ()
+                apple_raw = std.os.into_raw(move l)
+                let _ = watch(mut poll, apple_raw, APPLE, std.sys.Interest.of(.Readable))
+            }
+            let posts: std.sync.Channel<Post> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move posts)
+            let orders: Vec<std.sync.Channel<Order>> = []
+            for _ in 0..11u64 { orders.push(std.sync.Channel.new(64)) }
+            defer { for q in move orders { std.sync.Channel.release(move q) } }
+            let reports: std.sync.Channel<Report> = std.sync.Channel.new(512)
+            defer std.sync.Channel.release(move reports)
+            let words: std.sync.Channel<Word> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move words)
+            let errands: std.sync.Channel<Errand> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move errands)
+            let signs: std.sync.Channel<Vec<Sign>> = std.sync.Channel.new(4)
+            defer std.sync.Channel.release(move signs)
+            let answers: std.sync.Channel<Fetched> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move answers)
+            let pieces: std.sync.Channel<Piece> = std.sync.Channel.new(256)
+            defer std.sync.Channel.release(move pieces)
+            let drawn: std.sync.Channel<str> = std.sync.Channel.new(256)
+            defer std.sync.Channel.release(move drawn)
+            let bell = poll.waker(std.sys.Token { raw: BELL })?
+            defer std.sys.Waker.release(move bell)
+            let passes: std.sync.Channel<str> = std.sync.Channel.new(4)
+            defer std.sync.Channel.release(move passes)
+            let zone = home.zone.clone()
+            let zone_name = home.time_zone.clone()
+            let dir = home.dir.clone()
+            let listen = home.listen.clone()
+            let mute = home.mute
+            let secret = random_hex(24)
+            let server = Server { home, secret: secret.clone(), web: args[2].clone(), conns: Map.new(), port: port.to_u64(), apple }
+            if server.home.announce {
+                let all: Vec<Sign> = [server.home.sign(port.to_u64())]
+                if apple_raw >= 0 { all.push(server.apple.bridge.sign()) }
+                let _ = signs.try_send(all)
+            }
+            scope {
+                let herald = fork { work_signs("/run/dbus/system_bus_socket", signs) }
+                let sender = fork { send_posts(posts) }
+                let runner = fork { run_errands(errands, answers, bell) }
+                let painter = fork { draw(dir, pieces, drawn, bell) }
+                let hands = fork { work(gear, orders[0], reports, bell) }
+                let fan_hands = fork { work_fan(gear.fans, orders[1], reports, bell) }
+                let box_hands = fork { work_freebox(gear.freebox, "${args[3]}/freebox.pem", zone, orders[2], reports, bell) }
+                let sonos_hands = fork { work_sonos(gear.sonos, secret, if listen == "127.0.0.1" { "" } else { "http://%:$port/api/lava/sonos/" }, dir, orders[3], reports, bell) }
+                let vacuum_hands = fork { work_vacuum(gear.vacuum, zone, orders[4], reports, bell) }
+                let radio_hands = fork { work_bluetooth(gear.bluetooth, orders[5], reports, bell) }
+                let cover_hands = fork { work_covers(gear.covers, dir, zone, zone_name, orders[6], passes, reports, bell) }
+                let vault_hands = fork { work_vault(gear.vault, dir, args[3], zone, mute, orders[7], reports, bell) }
+                let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
+                let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
+                let matter_hands = fork { work_matter(gear.matter, orders[10], words, bell) }
+                let cover_ears = fork { hear_covers(passes, orders[6]) }
+                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
+                // Asked to stop: what is not kept yet is kept first.
+                server.home.fire("homeassistant_stop", "{}", "")
+                server.home.close_book()
+                if server.home.dirty != 0 { server.home.save() }
+                std.sync.Channel.close(posts)
+                std.tasks.Task.join_ok(move sender)
+                std.sync.Channel.close(errands)
+                std.sync.Channel.close(signs)
+                std.sync.Channel.close(pieces)
+                std.tasks.Task.join_ok(move painter)
+                std.tasks.Task.join_ok(move herald)
+                std.tasks.Task.join_ok(move runner)
+                for q in orders { std.sync.Channel.close(q) }
+                std.tasks.Task.join_ok(move sonos_hands)
+                std.tasks.Task.join_ok(move vacuum_hands)
+                std.tasks.Task.join_ok(move radio_hands)
+                std.tasks.Task.join_ok(move cover_hands)
+                std.tasks.Task.join_ok(move cover_ears)
+                std.tasks.Task.join_ok(move vault_hands)
+                std.tasks.Task.join_ok(move zigbee_hands)
+                std.tasks.Task.join_ok(move fan_hands)
+                std.tasks.Task.join_ok(move box_hands)
+                std.tasks.Task.join_ok(move hands)
+                std.tasks.Task.join_ok(move air_hands)
+                std.tasks.Task.join_ok(move matter_hands)
+            }
+            1
+        } catch { _ => { std.sys.Stdio.eprintln("lava: can't start: home.json, state.json or the port"); 1 } }
+    }
+}

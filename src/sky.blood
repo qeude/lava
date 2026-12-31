@@ -1,0 +1,196 @@
+/// The sun, as the astral library computes it (NOAA's formulas), and the days people work in France.
+namespace lava
+
+const DEG: f64 = 180.0 / 3.141592653589793
+/// How far the disc reaches below its centre when it rises.
+const DISC: f64 = 32.0 / 120.0
+const MINUTE: i64 = 60000000000
+
+pub struct Spot { latitude: f64, longitude: f64, elevation: f64 }
+
+/// What comes next in the sky, in ns since 1970.
+pub struct Sky { dawn: i64, rising: i64, noon: i64, setting: i64, dusk: i64, midnight: i64, change: i64, phase: str }
+
+fn sin_of(degrees: f64) -> f64 { std.f64.sin(degrees / DEG) }
+fn cos_of(degrees: f64) -> f64 { std.f64.cos(degrees / DEG) }
+
+/// Centuries since 2000 for a day counted from 1970, and `more` days.
+fn century(day: i64, more: f64) -> f64 { (day.to_f64() + 2440587.5 + more - 2451545.0) / 36525.0 }
+
+struct Orbit { declination: f64, clock: f64 }
+
+/// The sun's declination in degrees, and how far a sundial is from a clock, in minutes.
+fn orbit(t: f64) -> Orbit {
+    let l = std.f64.rem_euclid(280.46646 + t * (36000.76983 + 0.0003032 * t), 360.0)
+    let m = 357.52911 + t * (35999.05029 - 0.0001537 * t)
+    let e = 0.016708634 - t * (0.000042037 + 0.0000001267 * t)
+    let r = m / DEG
+    let center = std.f64.sin(r) * (1.914602 - t * (0.004817 + 0.000014 * t)) + std.f64.sin(r + r) * (0.019993 - 0.000101 * t) + std.f64.sin(r + r + r) * 0.000289
+    let omega = 125.04 - 1934.136 * t
+    let seen = l + center - 0.00569 - 0.00478 * sin_of(omega)
+    let tilt = 23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0 + 0.00256 * cos_of(omega)
+    let half = std.f64.tan(tilt / DEG / 2.0)
+    let y = half * half
+    let clock = y * std.f64.sin(2.0 * (l / DEG)) - 2.0 * e * sin_of(m) + 4.0 * e * y * sin_of(m) * std.f64.cos(2.0 * (l / DEG)) - 0.5 * y * y * std.f64.sin(4.0 * (l / DEG)) - 1.25 * e * e * std.f64.sin(2.0 * (m / DEG))
+    Orbit { declination: std.f64.asin(sin_of(tilt) * sin_of(seen)) * DEG, clock: clock * DEG * 4.0 }
+}
+
+/// How much the air lifts the sun, in degrees.
+fn lift(zenith: f64) -> f64 {
+    let up = 90.0 - zenith
+    if up >= 85.0 { return 0.0 }
+    let te = std.f64.tan(up / DEG)
+    let seconds = if up > 5.0 { 58.1 / te - 0.07 / (te * te * te) + 0.000086 / (te * te * te * te * te) }
+        else if up > -0.575 { 1735.0 + up * (-518.2 + up * (103.4 + up * (-12.79 + up * 0.711))) }
+        else { -20.774 / te }
+    seconds / 3600.0
+}
+
+/// When the sun crosses `zenith` on `day`; none when it does not.
+fn crossing(at: Spot, day: i64, zenith: f64, rising: bool) -> Option<i64> {
+    let lower = if at.elevation > 0.0 { std.f64.acos(6356900.0 / (6356900.0 + at.elevation)) * DEG } else { 0.0 }
+    let air = lift(zenith + lower)
+    let minutes: f64 = 0.0
+    for turn in 0..2u64 {
+        let o = orbit(century(day, minutes / 1440.0))
+        let z = zenith + lower + (if turn == 0 { -air } else { air })
+        let h = (cos_of(z) - sin_of(at.latitude) * sin_of(o.declination)) / (cos_of(at.latitude) * cos_of(o.declination))
+        if h > 1.0 || h < -1.0 { return .None }
+        let angle = std.f64.acos(h) * DEG
+        minutes = 720.0 + 4.0 * (-at.longitude - (if rising { angle } else { -angle })) - o.clock
+    }
+    let days = std.f64.trunc(minutes / 1440.0)
+    let left = (minutes - days * 1440.0) * 60.0
+    let whole = std.f64.trunc(left)
+    .Some((day * 86400 + days.to_i64() * 86400 + whole.to_i64()) * 1000000000 + std.f64.trunc((left - whole) * 1000000.0).to_i64() * 1000)
+}
+
+/// The moment the sun is highest, or lowest, to the second.
+fn middle(at: Spot, day: i64, high: bool) -> i64 {
+    let o = orbit(century(day, if high { 0.0 } else { 0.5 - at.longitude / 360.0 }))
+    let hours = ((if high { 720.0 } else { 0.0 }) - 4.0 * at.longitude - o.clock) / 60.0
+    let h = std.f64.trunc(hours)
+    let m = std.f64.trunc((hours - h) * 60.0)
+    let s = std.f64.trunc(((hours - h) * 60.0 - m) * 60.0)
+    (day * 86400 + h.to_i64() * 3600 + m.to_i64() * 60 + s.to_i64()) * 1000000000
+}
+
+/// Elevation and azimuth of the sun, in degrees.
+pub fn sun_at(at: Spot, now: i64) -> (f64, f64) {
+    let s = floor_div(now, 1000000000)
+    let day = floor_div(s, 86400)
+    let clock = (s - day * 86400).to_f64()
+    let o = orbit(century(day, clock / 86400.0))
+    let turn = clock / 60.0 + o.clock + 4.0 * at.longitude
+    while turn > 1440.0 { turn -= 1440.0 }
+    let angle = turn / 4.0 - 180.0
+    if angle < -180.0 { angle += 360.0 }
+    let c = std.num.clamp(sin_of(at.latitude) * sin_of(o.declination) + cos_of(at.latitude) * cos_of(o.declination) * cos_of(angle), -1.0, 1.0)
+    let zenith = std.f64.acos(c) * DEG
+    let base = cos_of(at.latitude) * sin_of(zenith)
+    let azimuth: f64 = if at.latitude > 0.0 { 180.0 } else { 0.0 }
+    if std.f64.abs(base) > 0.001 {
+        azimuth = 180.0 - std.f64.acos(std.num.clamp((sin_of(at.latitude) * cos_of(zenith) - sin_of(o.declination)) / base, -1.0, 1.0)) * DEG
+        if angle > 0.0 { azimuth = -azimuth }
+    }
+    if azimuth < 0.0 { azimuth += 360.0 }
+    (90.0 - (zenith - lift(zenith)), azimuth)
+}
+
+/// The next time after `now` that the sun passes `depth` degrees under the horizon. `today` is the local day.
+fn next_crossing(at: Spot, now: i64, today: i64, depth: f64, rising: bool) -> i64 {
+    for i in 0..368i64 { if crossing(at, today - 1 + i, 90.0 + depth, rising) is .Some(t) { if t > now { return t } } }
+    now + 400 * 86400 * 1000000000
+}
+fn next_middle(at: Spot, now: i64, today: i64, high: bool) -> i64 {
+    for i in 0..4i64 { let t = middle(at, today - 1 + i, high); if t > now { return t } }
+    now + 86400 * 1000000000
+}
+
+pub fn sky_at(at: Spot, now: i64, today: i64) -> Sky {
+    let k = Sky { dawn: next_crossing(at, now, today, 6.0, true), rising: next_crossing(at, now, today, DISC, true), noon: next_middle(at, now, today, true), setting: next_crossing(at, now, today, DISC, false), dusk: next_crossing(at, now, today, 6.0, false), midnight: next_middle(at, now, today, false), change: now + 400 * 86400 * 1000000000, phase: "" }
+    let steps: Vec<(i64, str)> = [
+        (next_crossing(at, now, today, 18.0, true), "night"), (next_crossing(at, now, today, 12.0, true), "astronomical_twilight"), (k.dawn, "nautical_twilight"), (k.rising, "twilight"),
+        (next_crossing(at, now, today, -10.0, true), "small_day"), (k.noon, ""), (next_crossing(at, now, today, -10.0, false), "day"), (k.setting, "small_day"),
+        (k.dusk, "twilight"), (next_crossing(at, now, today, 12.0, false), "nautical_twilight"), (next_crossing(at, now, today, 18.0, false), "astronomical_twilight"), (k.midnight, ""),
+    ]
+    for s in steps { if s.0 < k.change { k.change = s.0; k.phase = s.1.clone() } }
+    if k.phase.is_empty() {
+        let up = sun_at(at, k.change).0
+        k.phase = if up >= 10.0 { "day" } else if up >= 0.0 { "small_day" } else if up >= -6.0 { "twilight" } else if up >= -12.0 { "nautical_twilight" } else if up >= -18.0 { "astronomical_twilight" } else { "night" }
+    }
+    k
+}
+
+/// How long the position holds in each part of the day.
+fn pace(phase: str) -> i64 { MINUTE * (match phase { "night" => 20, "astronomical_twilight" => 8, "nautical_twilight" | "day" => 4, _ => 2 }) }
+
+/// Whether `day`, counted from 1970, is a public holiday in mainland France.
+pub fn holiday(day: i64) -> bool {
+    let d = std.time.civil_from_days(day)
+    let y = d.year.to_i64()
+    // Easter, by the Meeus/Jones/Butcher method.
+    let a = y % 19
+    let b = y / 100
+    let c = y % 100
+    let h = (19 * a + b - b / 4 - (b - (b + 8) / 25 + 1) / 3 + 15) % 30
+    let l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7
+    let m = (a + 11 * h + 22 * l) / 451
+    let sum = h + l - 7 * m + 114
+    let first = day_number(y, 1, 1)
+    let easter = day_number(y, sum / 31, sum % 31 + 1)
+    for n in [first, day_number(y, 5, 1), day_number(y, 5, 8), day_number(y, 7, 14), day_number(y, 8, 15), day_number(y, 11, 1), day_number(y, 11, 11), day_number(y, 12, 25), easter + 1, easter + 39, easter + 50] { if n == day { return true } }
+    false
+}
+
+/// Days from 1970 to a date.
+fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// Monday to Friday, except holidays.
+pub fn worked(day: i64) -> bool { (day + 3) % 7 < 5 && !holiday(day) }
+
+const SUN_SENSORS: [str; 6] = ["dawn", "dusk", "midnight", "noon", "rising", "setting"]
+
+/// The entities of the sun and of the working day.
+pub fn Home.raise_sky(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
+    h.place("sun.sun", "Sun", "sun", "", "unknown", "{}")
+    for s in SUN_SENSORS { h.place("sensor.sun_next_$s", "Sun Next $s", "sun", "", "unknown", "{\"device_class\":\"timestamp\"}") }
+    h.place("binary_sensor.workday", "Workday", "workday", "", "unknown", "{\"workdays\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"excludes\":[\"sat\",\"sun\",\"holiday\"],\"days_offset\":0}")
+    h.look_up(wall())
+}
+
+/// Like Python's isoformat: no fraction when there is none.
+fn iso_plain(ns: i64) -> str { let s = iso(ns); if ns % 1000000000 == 0 { "${s[..19].clone()}+00:00" } else { s } }
+
+/// Moves the sun when it is time to, as rarely as Home Assistant does: every 2 to 20 minutes, and at each event of the day.
+pub fn Home.look_up(mut h: Home, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    if now < h.sky_due { return }
+    let at = Spot { latitude: h.place.latitude, longitude: h.place.longitude, elevation: h.place.elevation.to_f64() }
+    let offset = offset_at(h.zone, now, LOCAL)
+    let today = floor_div(floor_div(now, 1000000000) + offset, 86400)
+    let k = sky_at(at, now, today)
+    let more: Map<str, str> = Map.new()
+    let times: Vec<i64> = [k.dawn, k.dusk, k.midnight, k.noon, k.rising, k.setting]
+    let context = context_id()
+    for i in 0..6u64 {
+        more.insert("next_${SUN_SENSORS[i]}", quote(iso_plain(times[i])))
+        h.set("sensor.sun_next_${SUN_SENSORS[i]}", "${iso(times[i])[..19].clone()}+00:00", Map.new(), context, "")
+    }
+    let p = sun_at(at, now)
+    let up = std.f64.round_ties_even(p.0 * 100.0) / 100.0
+    more.insert("elevation", Val.Float(up).json(h.zone))
+    more.insert("azimuth", Val.Float(std.f64.round_ties_even(p.1 * 100.0) / 100.0).json(h.zone))
+    more.insert("rising", "${k.noon < k.midnight}")
+    h.set("sun.sun", if up > -0.833 { "above_horizon" } else { "below_horizon" }, more, context, "")
+    h.set("binary_sensor.workday", if worked(today) { "on" } else { "off" }, Map.new(), context_id(), "")
+    let step = pace(k.phase)
+    let next = if now + step * 5 / 4 > k.change { k.change } else { now + step }
+    let midnight = local_to_unix(h.zone, (today + 1) * 86400) * 1000000000
+    h.sky_due = std.num.min(next, midnight)
+}

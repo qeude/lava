@@ -1,0 +1,407 @@
+/// The WebSocket commands of the official interface and app.
+namespace lava
+
+pub enum Listens {
+    Entities { only: Vec<str> },
+    Events { kind: str },
+    Notices,
+    Forecast { entity: str, hourly: bool },
+    Data { key: str },
+    Push { webhook: str },
+    /// The history or the logbook, as it is written. `until`: when to stop, 0 for never.
+    History { w: Wanted },
+    Logbook { ids: Vec<str>, until: i64 },
+    /// A template and what it gave last, as JSON.
+    Template { source: str, vars: Vec<Member>, strict: bool, last: str },
+}
+
+pub struct Sub { id: u64, to: Listens }
+
+/// The signed-in side of a connection.
+pub struct Session { user: Option<User> = .None, refresh: str = "", fd: i32, subs: Vec<Sub> = [], tickets: Vec<(str, u64)> = [], out: Vec<str> = [], close: bool = false }
+
+fn Session.result(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":true,\"result\":$body}") }
+fn Session.error(mut s: Session, id: u64, code: str, message: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":false,\"error\":{\"code\":${quote(code)},\"message\":${quote(message)}}}") }
+fn Session.event(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,\"type\":\"event\",\"event\":$body}") }
+
+/// Whether this subscriber asked for `entity`.
+fn wants(only: Vec<str>, entity: str) -> bool { only.is_empty() || only.contains(entity) }
+
+/// Sends one piece of news to the subscriptions it concerns.
+pub fn Session.tell(mut s: Session, h: Home, n: News) needs { std.sys.Clock } {
+    if n is .Reply { ticket, code, body } {
+        let .Some(i) = s.tickets.find_index({ t => t.0 == ticket }) else { return }
+        let id = s.tickets[i].1
+        s.tickets.retain({ t => t.0 != ticket })
+        if code.is_empty() { s.result(id, body) } else { s.error(id, code, body) }
+        return
+    }
+    let said: Vec<(u64, str)> = []
+    for sub in s.subs {
+        match (sub.to, n) {
+            (.Entities { only }, .State { delta, entity, .. }) => if wants(only, entity) { said.push((sub.id, delta.clone())) },
+            (.Events { kind }, .State { event, .. }) => if kind.is_empty() || kind == "state_changed" { said.push((sub.id, event.clone())) },
+            (.Events { kind }, .Bus { kind: what, event }) => if kind.is_empty() || kind == what { said.push((sub.id, event.clone())) },
+            (.History { w }, .State { entity, line, .. }) => if w.ids.contains(entity) && (w.to == 0 || line.at < w.to) { if live_state(h, w, line) is .Some(x) { said.push((sub.id, x)) } },
+            (.Logbook { ids, until }, .State { line, .. }) => if until == 0 || line.at < until { if h.live_entry(line, ids) is .Some(x) { said.push((sub.id, x)) } },
+            (.Logbook { ids, until }, .Bus { line, .. }) => if until == 0 || line.at < until { if h.live_entry(line, ids) is .Some(x) { said.push((sub.id, x)) } },
+            (.Notices, .Notices { kind, body }) => said.push((sub.id, "{\"type\":\"$kind\",\"notifications\":$body}")),
+            (.Forecast { entity, hourly }, .Forecast { entity: which }) => if entity == which { said.push((sub.id, "{\"type\":\"${if hourly { "hourly" } else { "daily" }}\",\"forecast\":${h.forecast(hourly, wall())}}")) },
+            (.Data { key }, .Data { key: what, value }) => if key == what { said.push((sub.id, "{\"value\":$value}")) },
+            (.Push { webhook }, .Push { webhook: to, body }) => if webhook == to { said.push((sub.id, body.clone())) },
+            _ => (),
+        }
+    }
+    for x in said { s.event(x.0, x.1) }
+}
+
+/// Renders again the templates a client watches. `clock`: only those that read the time.
+pub fn Session.refresh(mut s: Session, h: Home, clock: bool) needs { std.sys.Clock } {
+    for i in 0..s.subs.len() {
+        let id = s.subs[i].id
+        let .Template { source, vars, strict, last } = s.subs[i].to.clone() else { continue }
+        if clock && !source.contains("now(") && !source.contains("today_at(") { continue }
+        let fresh = h.shown(source, vars, strict)
+        if fresh == last { continue }
+        s.event(id, fresh)
+        s.subs[i].to = .Template { source, vars, strict, last: fresh }
+    }
+}
+
+/// What render_template tells its client. `listeners` names the entities written in the template.
+fn Home.shown(h: Home, source: str, vars: Vec<Member>, strict: bool) -> str needs { std.sys.Clock } {
+    let v = h.value(source, vars, strict) catch { BadTemplate { why } => return "{\"error\":${quote(why)},\"level\":\"ERROR\"}" }
+    let ids: Vec<str> = []
+    for e in h.saved.entities { if source.contains("'${e.id}'") || source.contains("\"${e.id}\"") || source.contains("states.${e.id}") { ids.push(quote(e.id)) } }
+    "{\"result\":${v.json(h.zone)},\"listeners\":{\"all\":false,\"entities\":[${std.text.join(ids, ",")}],\"domains\":[],\"time\":${source.contains("now(")}}}"
+}
+
+pub fn Session.on_text(mut s: Session, mut h: Home, text: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let v = std.json.Value.parse(text) catch { _ => { s.close = true; return } }
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(one) { s.on_message(mut h, one) } }
+    } else { s.on_message(mut h, v) }
+}
+
+fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let kind = text_at(v, "type")
+    let .Some(user) = s.user.clone() else {
+        let found: Option<User> = .None
+        if kind == "auth" { if h.holder(text_at(v, "access_token")) is .Some(x) { found = .Some(x.0.clone()); s.refresh = x.1.clone() } }
+        if found is .Some(_) {
+            s.user = move found
+            s.out.push("{\"type\":\"auth_ok\",\"ha_version\":\"${h.version}\"}")
+        } else {
+            s.out.push("{\"type\":\"auth_invalid\",\"message\":\"Invalid access token or password\"}")
+            s.close = true
+        }
+        return
+    }
+    let id = match v.get_view("id") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    if kind.starts_with("matter/") {
+        if !user.admin && kind != "matter/node_diagnostics" && kind != "matter/ping_node" { return s.error(id, "unauthorized", "Unauthorized") }
+        let ticket = random_hex(8)
+        if h.ask_matter(kind[7..].clone(), from_json(v), ticket) is .Some(why) { s.error(id, why.0, why.1) } else { s.tickets.push((ticket, id)) }
+        return
+    }
+    match kind {
+        "ping" => s.out.push("{\"id\":$id,\"type\":\"pong\"}"),
+        "supported_features" => s.result(id, "null"),
+        "auth/current_user" => s.result(id, "{\"id\":\"${user.id}\",\"name\":${quote(user.name)},\"is_owner\":${user.admin},\"is_admin\":${user.admin},\"credentials\":[{\"auth_provider_type\":\"homeassistant\",\"auth_provider_id\":null}],\"mfa_modules\":[]}"),
+        "get_config" => s.result(id, h.config()),
+        "get_states" => {
+            let all = h.saved.entities.map { e => full_state(e) }
+            s.result(id, "[${std.text.join(all, ",")}]")
+        },
+        "subscribe_entities" => {
+            let only: Vec<str> = []
+            if v.get_view("entity_ids") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { only.push(y.as_str() ?? "") } } }
+            let all: Vec<str> = []
+            for e in h.saved.entities { if wants(only, e.id) { all.push("${quote(e.id)}:${short_state(e)}") } }
+            s.result(id, "null")
+            s.event(id, "{\"a\":{${std.text.join(all, ",")}}}")
+            s.subs.push(Sub { id, to: .Entities { only } })
+        },
+        "subscribe_events" => { s.subs.push(Sub { id, to: .Events { kind: text_at(v, "event_type") } }); s.result(id, "null") },
+        "unsubscribe_events" => {
+            let which = match v.get_view("subscription") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+            for sub in s.subs { if sub.id == which { if sub.to is .Push { webhook } { let _ = h.listening.remove(webhook.clone()) } } }
+            s.subs.retain({ x => x.id != which })
+            s.result(id, "null")
+        },
+        "persistent_notification/subscribe" => {
+            s.result(id, "null")
+            let all = h.notices.map { n => "${quote(n.id)}:${notice_json(n)}" }
+            s.event(id, "{\"type\":\"current\",\"notifications\":{${std.text.join(all, ",")}}}")
+            s.subs.push(Sub { id, to: .Notices })
+        },
+        "config/device_registry/list" => s.result(id, h.devices()),
+        "config/device_registry/update" => {
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            match h.amend_device(v) { .Ok(entry) => s.result(id, entry), .Err(why) => s.error(id, if why == "Device not found" { "not_found" } else { "invalid_info" }, why) }
+        },
+        "config/entity_registry/list_for_display" => {
+            let known = h.file("registry/display.json", "[]").trim()
+            let all = h.saved.entities.filter { e => e.platform != "" && !known.contains("\"ei\":${quote(e.id)},") }.map { e => "{\"ei\":${quote(e.id)},\"pl\":\"${e.platform}\",\"lb\":[],\"en\":${quote(e.name)}${if e.device.is_empty() { "" } else { ",\"di\":\"${e.device}\"" }}}" }
+            s.result(id, "{\"entity_categories\":{\"0\":\"config\",\"1\":\"diagnostic\"},\"entities\":${joined_lists(known, all)}}")
+        },
+        "config/entity_registry/list" => {
+            let known = h.file("registry/entities.json", "[]").trim()
+            let all = h.saved.entities.filter { e => e.platform != "" && !known.contains("\"entity_id\":${quote(e.id)},") }.map { e => registry_entry(e) }
+            s.result(id, joined_lists(known, all))
+        },
+        "config/entity_registry/get" => {
+            let found = h.registered(text_at(v, "entity_id"))
+            if found == "null" { s.error(id, "not_found", "Entity not found") } else { s.result(id, found) }
+        },
+        "config/entity_registry/update" => {
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            match h.amend(text_at(v, "entity_id"), v) { .Ok(entry) => s.result(id, "{\"entity_entry\":$entry}"), .Err(why) => s.error(id, if why == "Entity not found" { "not_found" } else { "invalid_info" }, why) }
+        },
+        "config/entity_registry/settings/get" => s.result(id, "{\"entity_id_parts\":null}"),
+        "config/entity_registry/get_automatic_entity_ids" => {
+            let all: Map<str, str> = Map.new()
+            if v.get_view("entity_ids") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { let name = y.as_str() ?? ""; all.insert(name.clone(), quote(name)) } } }
+            s.result(id, object(all))
+        },
+        "search/related" => s.result(id, h.related(text_at(v, "item_type"), text_at(v, "item_id"))),
+        "manifest/get" => {
+            let d = slug(text_at(v, "integration"))
+            s.result(id, "{\"domain\":\"$d\",\"name\":\"$d\",\"codeowners\":[],\"config_flow\":false,\"dependencies\":[],\"documentation\":\"\",\"requirements\":[],\"is_built_in\":true,\"overwrites_built_in\":false}")
+        },
+        "trace/contexts" => s.result(id, "{}"),
+        "config/auth/list" => {
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            let all = h.saved.users.map { u => "{\"id\":\"${u.id}\",\"username\":${quote(u.username)},\"name\":${quote(u.name)},\"is_owner\":${u.admin},\"is_active\":true,\"local_only\":false,\"system_generated\":false,\"group_ids\":[\"${if u.admin { "system-admin" } else { "system-users" }}\"],\"credentials\":[{\"type\":\"homeassistant\"}]}" }
+            s.result(id, "[${std.text.join(all, ",")}]")
+        },
+        "config_entries/get_single" => {
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            for e in as_list(.Some(read_json(h.file("registry/integrations.json", "[]")))) { if word_at(e, "entry_id") == text_at(v, "entry_id") { return s.result(id, "{\"config_entry\":${e.json(h.zone)}}") } }
+            s.error(id, "not_found", "Config entry not found")
+        },
+        "sensor/device_class_convertible_units" => {
+            let all = read_json(h.file("units.json", "{}"))
+            s.result(id, "{\"units\":${(all.member(text_at(v, "device_class")) ?? .List([])).json(h.zone)}}")
+        },
+        "config/entity_registry/get_entries" => {
+            let all: Map<str, str> = Map.new()
+            if v.get_view("entity_ids") is .Some(x) {
+                for i in 0..x.len() {
+                    let .Some(y) = x.at_view(i) else { continue }
+                    let name = y.as_str() ?? ""
+                    all.insert(name.clone(), h.registered(name))
+                }
+            }
+            s.result(id, object(all))
+        },
+        "person/list" => {
+            let all = h.saved.users.map { u => "{\"id\":\"${slug(u.name)}\",\"name\":${quote(u.name)},\"user_id\":\"${u.id}\",\"device_trackers\":[${std.text.join(h.saved.phones.filter { p => p.user == u.id }.map { p => quote(p.tracker()) }, ",")}]${if u.picture.is_empty() { "" } else { ",\"picture\":${quote(u.picture)}" }}}" }
+            s.result(id, "{\"storage\":[${std.text.join(all, ",")}],\"config\":[]}")
+        },
+        "get_services" => s.result(id, h.services()),
+        "call_service" => {
+            let domain = text_at(v, "domain")
+            let service = text_at(v, "service")
+            if !user.admin && for_admins(domain) { return s.error(id, "unauthorized", "Unauthorized") }
+            let context = context_id()
+            let data = match v.get_view("service_data") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
+            if v.get_view("target") is .Some(x) { for m in as_members(.Some(from_json(x))) { put(mut data, m.key, listed_names(m.value)) } }
+            // An error of the page.
+            if domain == "system_log" && service == "write" { for m in data { if m.key == "message" { h.complaints.push("the interface: ${m.value.show(h.zone)}") } } ; return s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":null}") }
+            if h.request(domain, service, .Dict(data.clone()), context, user.id) { s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":${h.response(domain, service, .Dict(data)) ?? "null"}}") }
+            else { s.error(id, "not_found", "Service $domain.$service not found.") }
+        },
+        "fire_event" => {
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            h.fire(text_at(v, "event_type"), match v.get_view("event_data") { .Some(d) => d.encode(), .None => "{}" }, user.id); s.result(id, "{\"context\":${context_json(context_id(), user.id)}}") },
+        "frontend/get_user_data" => s.result(id, "{\"value\":${h.kept("${user.id}/", v)}}"),
+        "frontend/get_system_data" => s.result(id, "{\"value\":${h.kept("system/", v)}}"),
+        "frontend/subscribe_user_data" | "frontend/subscribe_system_data" => {
+            let prefix = if kind == "frontend/subscribe_user_data" { "${user.id}/" } else { "system/" }
+            s.event(id, "{\"value\":${h.kept(prefix, v)}}")
+            s.result(id, "null")
+            s.subs.push(Sub { id, to: .Data { key: "$prefix${text_at(v, "key")}" } })
+        },
+        "frontend/set_user_data" | "frontend/set_system_data" => {
+            if kind == "frontend/set_system_data" && !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            let key = "${if kind == "frontend/set_user_data" { "${user.id}/" } else { "system/" }}${text_at(v, "key")}"
+            let held: u64 = 0
+            let owner = key[..(key.find("/") ?? 0)].clone()
+            h.saved.data.for_each({ k, x => if k != key && k.starts_with("$owner/") { held += k.len() + x.len() } })
+            if held + key.len() + raw_at(v, "value").len() > 2097152 { return s.error(id, "invalid_format", "Too much data") }
+            h.saved.data.insert(key.clone(), raw_at(v, "value"))
+            h.touch()
+            h.news.push(.Data { key, value: raw_at(v, "value") })
+            s.result(id, "null")
+        },
+        "frontend/get_translations" => {
+            let language = if text_at(v, "language") == "fr" { "fr" } else { "en" }
+            s.result(id, "{\"resources\":${h.file("translations/$language/${slug(text_at(v, "category"))}.json", "{}")}}")
+        },
+        "frontend/get_icons" => s.result(id, "{\"resources\":${h.file("icons/${slug(text_at(v, "category"))}.json", "{}")}}"),
+        "lovelace/config" => match text_at(v, "url_path") {
+            "" | "lovelace" => s.result(id, h.file("results/lovelace.config.lovelace.json", h.dashboard())),
+            path => {
+                if path.contains("/") { return s.error(id, "config_not_found", "Unknown config specified: $path") }
+                let board = h.file("results/lovelace.config.$path.json", "")
+                if board.is_empty() { s.error(id, "config_not_found", "Unknown config specified: $path") } else { s.result(id, board) }
+            },
+        },
+        "lovelace/config/save" => {
+            let path = text_at(v, "url_path")
+            if path.is_empty() { path = "lovelace" }
+            if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }
+            if path != "lovelace" && (path.contains("/") || h.file("results/lovelace.config.$path.json", "").is_empty()) { return s.error(id, "config_not_found", "Unknown config specified: $path") }
+            std.sys.Fs.make_dir_all("${h.dir}/results") ?? ()
+            std.sys.Fs.write_durable("${h.dir}/results/lovelace.config.$path.json", std.bytes.of_str(raw_at(v, "config")), .Stable) catch { _ => return s.error(id, "error", "Can't write the dashboard") }
+            h.fire("lovelace_updated", "{\"url_path\":${quote(path)},\"mode\":\"storage\"}", user.id)
+            s.result(id, "null")
+        },
+        "weather/subscribe_forecast" => {
+            let entity = text_at(v, "entity_id")
+            let kind = text_at(v, "forecast_type")
+            if entity.is_empty() || entity != h.weather { return s.error(id, "invalid_entity_id", "Weather entity not found: $entity") }
+            if kind != "daily" && kind != "hourly" { return s.error(id, "forecast_not_supported", "The weather entity does not support forecast type: $kind") }
+            s.result(id, "null")
+            s.event(id, "{\"type\":${quote(kind)},\"forecast\":${h.forecast(kind == "hourly", wall())}}")
+            s.subs.push(Sub { id, to: .Forecast { entity, hourly: kind == "hourly" } })
+        },
+        "brands/access_token" | "map_tiles/access_token" => { let key = h.picture_key(); s.result(id, "{\"token\":\"$key\"}") },
+        "labs/subscribe" => {
+            s.result(id, "null")
+            s.event(id, "{\"preview_feature\":${raw_at(v, "preview_feature")},\"domain\":${raw_at(v, "domain")},\"enabled\":false,\"is_built_in\":true,\"feedback_url\":\"\",\"learn_more_url\":\"\",\"report_issue_url\":\"\"}")
+        },
+        // The favourites of a speaker: its music library, when it has one, is played from its own app.
+        "media_player/browse_media" => {
+            let .Some(e) = h.entity(text_at(v, "entity_id")) else { return s.error(id, "entity_not_found", "Entity not found") }
+            let all: Vec<str> = []
+            for x in as_list(.Some(read_json(e.attrs.lookup("source_list") ?? "[]"))) {
+                let name = quote(x.show(h.zone))
+                if name == "\"TV\"" || name == "\"Line-in\"" { continue }
+                all.push("{\"title\":$name,\"media_class\":\"music\",\"media_content_type\":\"favorite_item_id\",\"media_content_id\":$name,\"children_media_class\":null,\"can_play\":true,\"can_expand\":false,\"can_search\":false,\"thumbnail\":null}")
+            }
+            s.result(id, "{\"title\":\"Favorites\",\"media_class\":\"directory\",\"media_content_type\":\"favorites\",\"media_content_id\":\"\",\"children_media_class\":\"music\",\"can_play\":false,\"can_expand\":true,\"can_search\":false,\"thumbnail\":null,\"not_shown\":0,\"children\":[${std.text.join(all, ",")}]}")
+        },
+        "energy/get_prefs" => s.error(id, "not_found", "No prefs"),
+        "config_entries/flow/subscribe" | "config_entries/subscribe" => { s.event(id, "[]"); s.result(id, "null") },
+        "mobile_app/push_notification_channel" => {
+            let webhook = text_at(v, "webhook_id")
+            let owned = false
+            for p in h.saved.phones { if p.webhook == webhook && p.user == user.id { owned = true } }
+            if !owned { return s.error(id, "not_found", "Webhook ID not found") }
+            let confirm = match v.get_view("support_confirm") { .Some(b) => b.as_bool() ?? false, .None => false }
+            h.listening.insert(webhook.clone(), Listening { fd: s.fd, id, confirm })
+            s.subs.push(Sub { id, to: .Push { webhook } })
+            s.result(id, "null")
+        },
+        "mobile_app/push_notification_confirm" => {
+            let which = text_at(v, "confirm_id")
+            let hook = text_at(v, "webhook_id")
+            let before = h.timers.len()
+            h.timers.retain({ t => match t.job { .Fallback { confirm, webhook, .. } => confirm != which || webhook != hook, _ => true } })
+            if h.timers.len() < before { s.result(id, "null") } else { s.error(id, "not_found", "Push notification channel not found") }
+        },
+        "render_template" => {
+            let source = text_at(v, "template")
+            let _ = parse_template(source) catch { BadTemplate { why } => return s.error(id, "template_error", why) }
+            let vars = match v.get_view("variables") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
+            let strict = [v.get_view("strict"), v.get_view("report_errors")].any({ x => x is .Some(b) && (b.as_bool() ?? false) })
+            s.result(id, "null")
+            let last = h.shown(source, vars, strict)
+            s.event(id, last)
+            s.subs.push(Sub { id, to: .Template { source, vars, strict, last } })
+        },
+        "history/history_during_period" | "recorder/statistics_during_period" | "recorder/statistic_during_period" | "recorder/list_statistic_ids" | "recorder/get_statistics_metadata" | "logbook/get_events" => match h.recall(kind, v) {
+            .Good(body) => s.result(id, body),
+            .Bad { code, why } => s.error(id, code, why),
+        },
+        "history/stream" | "logbook/event_stream" => s.follow(mut h, id, kind == "history/stream", v),
+        "recorder/info" => s.result(id, "{\"backlog\":${h.lines.len()},\"db_in_default_location\":true,\"max_backlog\":65000,\"migration_in_progress\":false,\"migration_is_live\":false,\"recording\":${h.recording},\"thread_running\":${h.recording}}"),
+        _ => {
+            // Answers that never change here: release/results/<command>.json.
+            let fixed = h.file("results/${kind.replace("/", ".")}.json", "")
+            if fixed.is_empty() || kind.contains("..") { s.error(id, "unknown_command", "Unknown command.") } else { s.result(id, fixed) }
+        },
+    }
+}
+
+fn Home.kept(h: Home, prefix: str, v: std.json.Value) -> str { h.saved.data.lookup("$prefix${text_at(v, "key")}") ?? "null" }
+
+/// A file of the house (its dashboards, its themes), or else of the release folder: the parts of Home Assistant that are data.
+pub fn Home.file(h: Home, name: str, otherwise: str) -> str needs { std.sys.Fs } {
+    if name.contains("..") { return otherwise.clone() }
+    std.sys.Fs.read_text("${h.dir}/$name") catch { _ => std.sys.Fs.read_text("${h.release}/$name") catch { _ => otherwise.clone() } }
+}
+
+/// Two lists in JSON made one; the first is already written.
+fn joined_lists(known: str, more: Vec<str>) -> str {
+    let inside = known[1..known.len() - 1].trim()
+    "[$inside${if inside.is_empty() || more.is_empty() { "" } else { "," }}${std.text.join(more, ",")}]"
+}
+
+/// What Home Assistant's registry said of an entity, or what we can say of one that came since; "null" when there is none.
+/// DIR/registry/ is read when it is asked: nobody needs it often enough to keep it in memory.
+fn Home.registered(h: Home, entity: str) -> str needs { std.sys.Fs } {
+    if looks_like_entity(entity) && !entity.contains("/") {
+        let known = h.file("registry/${entity}.json", "")
+        if !known.is_empty() { return known }
+    }
+    match h.entity(entity) { .Some(e) => registry_entry(e), .None => "null" }
+}
+
+fn registry_entry(e: Entity) -> str {
+    "{\"area_id\":null,\"categories\":{},\"config_entry_id\":null,\"config_subentry_id\":null,\"created_at\":${stamp(e.changed)},\"device_id\":${if e.device.is_empty() { "null" } else { quote(e.device) }},\"disabled_by\":null,\"entity_category\":null,\"entity_id\":${quote(e.id)},\"has_entity_name\":false,\"hidden_by\":null,\"icon\":null,\"id\":${quote(e.id)},\"labels\":[],\"modified_at\":${stamp(e.changed)},\"name\":null,\"options\":{},\"original_name\":${quote(e.name)},\"platform\":${quote(e.platform)},\"translation_key\":null,\"unique_id\":${quote(e.id)},\"aliases\":[],\"capabilities\":null,\"device_class\":null,\"original_device_class\":null,\"original_icon\":null}"
+}
+
+fn device_json(id: str, domain: str, identifier: str, name: str, maker: str, model: str, version: str) -> str {
+    let maybe = "{\"area_id\":null,\"configuration_url\":null,\"config_entries\":[],\"config_entries_subentries\":{},\"config_entry_id\":null,\"config_subentry_id\":null,\"connections\":[],\"created_at\":0,\"disabled_by\":null,\"entry_type\":null,\"hw_version\":null"
+    "$maybe,\"id\":${quote(id)},\"identifiers\":[[${quote(domain)},${quote(identifier)}]],\"labels\":[],\"manufacturer\":${quote(maker)},\"model\":${quote(model)},\"model_id\":null,\"modified_at\":0,\"name_by_user\":null,\"name\":${quote(name)},\"parent_device_id\":null,\"primary_config_entry\":null,\"serial_number\":null,\"sw_version\":${quote(version)},\"via_device_id\":null}"
+}
+
+fn Home.devices(h: Home) -> str needs { std.sys.Fs } {
+    let known = h.file("registry/devices.json", "[]").trim()
+    let all: Vec<str> = []
+    if h.trial { all.push(device_json("essai", "lava", "essai", "Essai", "Lava", "Appareils fictifs", "1")) }
+    for p in h.saved.phones { if !known.contains("\"id\":${quote(p.id)},") { all.push(device_json(p.id, "mobile_app", p.device, p.name, p.manufacturer, p.model, p.os_version)) } }
+    joined_lists(known, all)
+}
+
+pub fn Home.config(h: Home) -> str needs { std.sys.Fs } {
+    let base = h.file("config.json", "{}")
+    let p = h.place
+    let own = "\"latitude\":${p.latitude},\"longitude\":${p.longitude},\"elevation\":${p.elevation},\"radius\":${p.radius},\"location_name\":${quote(p.name)},\"time_zone\":${quote(h.time_zone)},\"version\":\"${h.version}\",\"state\":\"RUNNING\""
+    // The interface draws the icons of the kinds of entities it is told of. Conversation stays out: it would offer an assistant there isn't.
+    let kinds: Vec<str> = []
+    for e in h.saved.entities { let q = quote(domain_of(e.id)); if q != "\"conversation\"" && !kinds.contains(q) && !base.contains("$q,") && !base.contains("$q]") { kinds.push(q) } }
+    if !kinds.is_empty() { base = base.replace("\"components\":[", "\"components\":[${std.text.join(kinds, ",")},") }
+    if h.matter && !base.contains("\"matter\"") { base = base.replace("\"components\":[", "\"components\":[\"matter\",") }
+    "${base.trim()[..base.trim().len() - 1].clone()},$own}"
+}
+
+/// The services of release/services.json, and one to notify each phone.
+fn Home.services(h: Home) -> str needs { std.sys.Fs } {
+    let base = h.file("services.json", "{}").trim()
+    let field = "{\"description\":\"\",\"fields\":{\"message\":{\"required\":true,\"selector\":{\"text\":{}}},\"title\":{\"selector\":{\"text\":{}}},\"data\":{\"selector\":{\"object\":{}}}}}"
+    let all: Vec<str> = ["\"notify\":$field", "\"send_message\":{\"fields\":{\"message\":{\"required\":true,\"selector\":{\"text\":{}}},\"title\":{\"selector\":{\"text\":{}}}},\"target\":{\"entity\":[{\"domain\":[\"notify\"]}]}}"]
+    let scripts: Vec<str> = []
+    for r in h.recipes { if r.entity.starts_with("script.") { scripts.push("${quote(r.entity[7..].clone())}:{\"name\":${quote(if h.entity(r.entity) is .Some(e) { e.name } else { r.entity })},\"description\":\"\",\"fields\":{}}") } }
+    if !scripts.is_empty() {
+        let k = base.find("\"script\":{") ?? 0
+        if k > 0 { base = "${base[..k + 10].clone()}${std.text.join(scripts, ",")},${base[k + 10..].clone()}" }
+    }
+    for p in h.saved.phones { all.push("\"${p.called()}\":$field") }
+    "${base[..base.len() - 1].clone()},\"notify\":{${std.text.join(all, ",")}}}"
+}
+
+/// The trial dashboard: the made-up lamp, the test notification, and each phone.
+fn Home.dashboard(h: Home) -> str {
+    let first = "{\"type\":\"grid\",\"cards\":[{\"type\":\"heading\",\"heading\":\"Essai\"},{\"type\":\"tile\",\"entity\":\"light.lampe_d_essai\",\"features\":[{\"type\":\"light-brightness\"},{\"type\":\"light-color-temp\"}]},{\"type\":\"tile\",\"entity\":\"button.notification_de_test\",\"tap_action\":{\"action\":\"perform-action\",\"perform_action\":\"button.press\",\"target\":{\"entity_id\":\"button.notification_de_test\"}}}]}"
+    let all: Vec<str> = [first]
+    for p in h.saved.phones {
+        let cards: Vec<str> = ["{\"type\":\"heading\",\"heading\":${quote(p.name)}}", "{\"type\":\"tile\",\"entity\":\"${p.tracker()}\"}"]
+        for x in p.sensors { cards.push("{\"type\":\"tile\",\"entity\":${quote(x.entity)}}") }
+        all.push("{\"type\":\"grid\",\"cards\":[${std.text.join(cards, ",")}]}")
+    }
+    "{\"title\":\"Lava\",\"views\":[{\"title\":\"Lava\",\"path\":\"lava\",\"type\":\"sections\",\"sections\":[${std.text.join(all, ",")}]}]}"
+}

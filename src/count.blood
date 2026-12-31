@@ -1,0 +1,200 @@
+/// Five-minute and hourly statistics of the sensors, counted as Home Assistant counts them.
+namespace lava
+
+const FIVE: i64 = 300
+
+const DEVICE_UNITS: str = "apparent_power=apparent_power|absolute_humidity=concentration|area=area|atmospheric_pressure=pressure|blood_glucose_concentration=blood_glucose_concentration|carbon_monoxide=carbon_monoxide|conductivity=conductivity|current=electric_current|data_rate=data_rate|data_size=information|distance=distance|duration=duration|energy=energy|energy_distance=energy_distance|energy_storage=energy|frequency=frequency|gas=volume|nitrogen_dioxide=nitrogen_dioxide|nitrogen_monoxide=nitrogen_monoxide|ozone=ozone|power=power|power_factor=unitless|precipitation=distance|precipitation_intensity=speed|pressure=pressure|radon=radiation_concentration|reactive_energy=reactive_energy|reactive_power=reactive_power|sulphur_dioxide=sulphur_dioxide|speed=speed|temperature=temperature|temperature_delta=temperature_delta|volatile_organic_compounds=concentration|volatile_organic_compounds_parts=unitless|voltage=voltage|volume=volume|volume_storage=volume|volume_flow_rate=volume_flow_rate|water=volume|weight=mass|wind_speed=speed"
+
+/// The class of units of a sensor: from what it measures when the unit fits, else from the unit alone.
+fn sensor_class(device: Option<str>, unit: Option<str>) -> Option<str> {
+    if device is .Some(d) { for p in DEVICE_UNITS.split("|") { if p.starts_with("$d=") { return class_of(.Some(p[d.len() + 1..].clone()), unit) } } }
+    class_of(.None, unit)
+}
+
+/// A value a sensor had from `at` on, and the attributes that came with it.
+struct Seen { value: f64, at: f64, unit: Option<str>, reset: Option<str> }
+
+fn finite(s: str) -> Option<f64> { match parse_float(s.trim()) { .Some(x) => if x.is_nan() || x > 1.0e300 || x < -1.0e300 { .None } else { .Some(x) }, .None => .None } }
+
+fn seen_state(state: Option<str>, attrs: Val, at: f64) -> Option<Seen> {
+    let .Some(x) = finite(state ?? "") else { return .None }
+    let unit = attrs.member("unit_of_measurement") ?? .None
+    let reset = attrs.member("last_reset") ?? .None
+    .Some(Seen { value: x, at, unit: if unit is .Text(u) { .Some(u.clone()) } else { .None }, reset: if reset is .Text(r) { .Some(r.clone()) } else { .None } })
+}
+
+/// Counts every period that ended since the last time; at most an hour of them at once.
+fn Home.count_statistics(mut h: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = floor_div(wall(), 1000000000)
+    // Ten seconds late, as Home Assistant: the last states are written by then.
+    let ready = floor_div(now - 10, FIVE) * FIVE
+    if h.counted >= ready { return }
+    if h.counted == 0 {
+        let last: Vec<i64> = [0]
+        let _ = h.in_book({ mut db => try {
+            let r = db.query("select max(start) from statistics_runs")?
+            if words(r.rows[0].vals[0]) is .Some(s) { if parse_time(time.TimeZone.utc(), s) is .Some(.Time { ns, .. }) { last[0] = floor_div(ns, 1000000000) + FIVE } }
+            ""
+        } catch { e => "$e" } })
+        h.counted = std.num.max(last[0], floor_div(now - KEEP_DAYS * 86400, 3600) * 3600)
+    }
+    let sensors = h.saved.entities.filter { e => kept_as(e) is .Some(_) }.map { e => e.clone() }
+    let zone = h.zone.clone()
+    for _n in 0..12u64 {
+        if h.counted >= ready { return }
+        let start = h.counted
+        let good = h.in_book({ mut db => try { count_period(mut db, zone, sensors, start, now)?; "" } catch { e => "$e" } })
+        if !good { return }
+        h.counted = start + FIVE
+        if h.counted >= ready {
+            h.fire("recorder_5min_statistics_generated", "{}", "")
+            if start % 3600 == 3300 { h.fire("recorder_hourly_statistics_generated", "{}", "") }
+        }
+    }
+}
+
+pub fn count_period(mut db: bsqlite.Database, zone: time.TimeZone, sensors: Vec<Entity>, start: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let run = stamp_text(start * 1000000000)
+    if db.query_params("select 1 from statistics_runs where start = ?1", [mark(run)])?.len() > 0 { return }
+    let all = metas(mut db)?
+    for e in sensors { count_sensor(mut db, zone, all, e, start.to_f64(), now.to_f64())? }
+    if start % 3600 == 3300 { count_hour(mut db, (start - 3300).to_f64(), now.to_f64())? }
+    let _ = db.exec_params("insert into statistics_runs (start) values (?1)", [mark(run)])?
+}
+
+fn count_sensor(mut db: bsqlite.Database, zone: time.TimeZone, all: Vec<Meta>, e: Entity, start: f64, now: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let end = start + 300.0
+    let .Some(kind) = kept_as(e) else { return }
+    let states: Vec<Seen> = []
+    let found = false
+    if meta_id(mut db, e.id)? is .Some(id) {
+        let columns = "select s.state, s.last_updated_ts, a.shared_attrs from states s left join state_attributes a on a.attributes_id = s.attributes_id where s.metadata_id = ?1"
+        let edge = start - 0.000001
+        if state_before(mut db, id, edge)? is .Some(old) { found = true; if seen_state(words(old[0]), read_json(words(old[2]) ?? "{}"), edge) is .Some(s) { states.push(s.clone()) } }
+        let changes = if kind.1 { "" } else { " and (s.last_changed_ts = s.last_updated_ts or s.last_changed_ts is null)" }
+        for x in db.query_params("$columns and s.last_updated_ts > ?2 and s.last_updated_ts < ?3$changes order by s.last_updated_ts", [.Int(id), .Real(edge), .Real(end)])?.rows { found = true; if seen_state(words(x.vals[0]), read_json(words(x.vals[2]) ?? "{}"), num(x.vals[1]) ?? start) is .Some(s) { states.push(s.clone()) } }
+    }
+    // Nothing written about it any more: it has not moved for days.
+    if !found && instant(e.changed) < end { if seen_state(.Some(e.state.clone()), read_json(object(e.attrs)), instant(e.updated)) is .Some(s) { states.push(s.clone()) } }
+    if states.is_empty() { return }
+    let old: Option<Meta> = .None
+    for m in all { if m.name == e.id { old = .Some(m.clone()) } }
+    let device = attribute(e, "device_class")
+    let first = states[0].unit.clone()
+    let class = sensor_class(device, first)
+    let unit = first.clone()
+    if old is .Some(m) {
+        unit = m.unit.clone()
+        // Another class only when it knows the unit of what is already counted.
+        let fits = match class { .Some(c) => ratio(c, unit ?? "") is .Some(_), .None => false }
+        if !fits { class = m.class.clone() }
+    }
+    let good: Vec<Seen> = []
+    match class {
+        .Some(c) => for s in states {
+            if s.unit == unit { good.push(s.clone()); continue }
+            if converter(c, s.unit, unit) is .Some(k) { if k.of(s.value) is .Some(x) { let t = s.clone(); t.value = x; good.push(move t) } }
+        },
+        .None => { for s in states { if plain_unit(s.unit) != plain_unit(first) { return } }; if plain_unit(first) != plain_unit(unit) { return }; unit = first.clone(); good = states.clone() },
+    }
+    if good.is_empty() { return }
+    if old is .Some(m) { if kind.0 != 0 && m.kind != 0 && m.kind != kind.0 { return } }
+    let mean: bsqlite.OwnedVal = .Null
+    let weight: bsqlite.OwnedVal = .Null
+    let low: bsqlite.OwnedVal = .Null
+    let high: bsqlite.OwnedVal = .Null
+    let state: bsqlite.OwnedVal = .Null
+    let sum: bsqlite.OwnedVal = .Null
+    let reset: bsqlite.OwnedVal = .Null
+    if kind.0 != 0 {
+        // Each value weighs as long as it lasted.
+        let from = std.f64.max(good[0].at, start)
+        let total = 0.0
+        let circle: Vec<(f64, f64)> = []
+        let min = good[0].value
+        let max = good[0].value
+        for i in 0..good.len() {
+            let a = std.f64.max(good[i].at, start)
+            let b = if i + 1 < good.len() { std.f64.max(good[i + 1].at, start) } else { end }
+            total += good[i].value * (b - a)
+            circle.push((good[i].value, b - a))
+            min = std.f64.min(min, good[i].value)
+            max = std.f64.max(max, good[i].value)
+        }
+        if kind.0 == 2 { let c = round_mean(circle); mean = .Real(c.0); weight = .Real(c.1) }
+        else { mean = .Real(total / (end - from)); low = .Real(min); high = .Real(max) }
+    } else {
+        let before = if old is .Some(m) { db.query_params("select last_reset_ts, state, sum from statistics_short_term where metadata_id = ?1 order by start_ts desc limit 1", [.Int(m.id)])? } else { db.query("select 1 where 0")? }
+        let zero: Option<f64> = .None
+        let last: Option<f64> = .None
+        let total = 0.0
+        let began: Option<i64> = .None
+        if before.len() > 0 {
+            let v = before.rows[0].vals.clone()
+            if num(v[0]) is .Some(t) { began = .Some((t * 1000000.0).to_i64()) }
+            zero = num(v[1])
+            last = zero
+            total = num(v[2]) ?? 0.0
+        }
+        let grows = attribute(e, "state_class") == .Some("total_increasing")
+        let now_began = began
+        for s in good {
+            let again = false
+            if !grows {
+                now_began = match s.reset { .Some(t) => match parse_time(zone, t) { .Some(.Time { ns, .. }) => .Some(ns / 1000), _ => .None }, .None => .None }
+                if now_began != began && now_began is .Some(_) { again = true } else if zero is .None && now_began is .None { again = true }
+            } else if zero is .None { again = true }
+            else if last is .Some(l) { if s.value < 0.0 { continue }; again = s.value < 0.9 * l }
+            if again {
+                if zero is .Some(z) && last is .Some(l) { total += l - z }
+                last = .Some(s.value)
+                began = now_began
+                zero = if zero is .Some(_) { .Some(0.0) } else { last }
+            } else { last = .Some(s.value) }
+        }
+        let .Some(l) = last else { return }
+        let .Some(z) = zero else { return }
+        if now_began is .Some(t) { reset = .Real(t.to_f64() / 1000000.0) }
+        state = .Real(l)
+        sum = .Real(total + l - z)
+    }
+    let id: i64 = 0
+    match old {
+        .Some(m) => {
+            id = m.id
+            if m.unit != unit || m.class != class || m.kind != kind.0 || m.sums != kind.1 { let _ = db.exec_params("update statistics_meta set unit_of_measurement = ?2, unit_class = ?3, mean_type = ?4, has_sum = ?5 where id = ?1", [.Int(id), maybe(unit), maybe(class), .Int(kind.0), .Int(if kind.1 { 1 } else { 0 })])? }
+        },
+        .None => {
+            let _ = db.exec_params("insert into statistics_meta (statistic_id, source, unit_of_measurement, has_sum, mean_type, unit_class) values (?1, 'recorder', ?2, ?3, ?4, ?5)", [mark(e.id), maybe(unit), .Int(if kind.1 { 1 } else { 0 }), .Int(kind.0), maybe(class)])?
+            id = db.last_insert_rowid()
+        },
+    }
+    let _ = db.exec_params("insert into statistics_short_term (created_ts, metadata_id, start_ts, mean, mean_weight, min, max, last_reset_ts, state, sum) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", [.Real(now), .Int(id), .Real(start), mean, weight, low, high, reset, state, sum])?
+}
+
+fn maybe(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(x) => mark(x), .None => .Null } }
+
+/// Two ways to write one unit are one unit.
+fn plain_unit(u: Option<str>) -> str {
+    let s = u ?? ""
+    match s { "RPM" => "rpm", "ft3" => "ft³", "m3" => "m³", "ft³/m" => "ft³/min", "dBa" => "dBA", "mVAr" => "mvar", "VAr" => "var", "kVAr" => "kvar", "VArh" => "varh", "kVArh" => "kvarh", "BTU/(h×ft²)" => "BTU/(h⋅ft²)", _ => s.replace("\u{b5}", "\u{3bc}") }
+}
+
+/// An hour, from its twelve periods.
+fn count_hour(mut db: bsqlite.Database, start: f64, now: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let range: Vec<bsqlite.OwnedVal> = [.Real(start), .Real(start + 3600.0)]
+    let sums = db.query_params("select s.metadata_id, m.mean_type, min(s.min), max(s.max), avg(s.mean) from statistics_short_term s join statistics_meta m on m.id = s.metadata_id where s.start_ts >= ?1 and s.start_ts < ?2 group by s.metadata_id, m.mean_type order by s.metadata_id", range)?
+    for x in sums.rows {
+        let id = long(x.vals[0])
+        let mean = x.vals[4].clone()
+        let weight: bsqlite.OwnedVal = .Null
+        let last = db.query_params("select last_reset_ts, state, sum from statistics_short_term where metadata_id = ?1 and start_ts >= ?2 and start_ts < ?3 order by start_ts desc limit 1", [.Int(id), .Real(start), .Real(start + 3600.0)])?
+        if long(x.vals[1]) == 2 {
+            let c: Vec<(f64, f64)> = []
+            for y in db.query_params("select mean, mean_weight from statistics_short_term where metadata_id = ?1 and start_ts >= ?2 and start_ts < ?3 and mean is not null", [.Int(id), .Real(start), .Real(start + 3600.0)])?.rows { c.push((num(y.vals[0]) ?? 0.0, num(y.vals[1]) ?? 0.0)) }
+            if !c.is_empty() { let m = round_mean(c); mean = .Real(m.0); weight = .Real(m.1) }
+        }
+        let l = last.rows[0].vals.clone()
+        let _ = db.exec_params("insert into statistics (created_ts, metadata_id, start_ts, mean, mean_weight, min, max, last_reset_ts, state, sum) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", [.Real(now), .Int(id), .Real(start), mean, weight, x.vals[2].clone(), x.vals[3].clone(), l[0].clone(), l[1].clone(), l[2].clone()])?
+    }
+}

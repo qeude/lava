@@ -1,0 +1,90 @@
+/// history/history_during_period and history/stream: what each entity was during a period.
+namespace lava
+
+const PAGE: u64 = 1000
+
+pub struct Wanted { from: i64, to: i64, ids: Vec<str>, start_state: bool, significant: bool, minimal: bool, bare: bool }
+
+/// Every state of these counts, even when only an attribute changed.
+pub fn is_significant(domain: str) -> bool { match domain { "climate" | "device_tracker" | "humidifier" | "thermostat" | "water_heater" => true, _ => false } }
+/// These keep their attributes even in short answers.
+pub fn needs_attributes(domain: str) -> bool { match domain { "climate" | "humidifier" | "input_datetime" | "thermostat" | "water_heater" => true, _ => false } }
+
+pub fn wanted(v: std.json.Value, from: i64, to: i64) -> Wanted {
+    Wanted { from, to, ids: names_at(v, "entity_ids"), start_state: flag_at(v, "include_start_time_state", true), significant: flag_at(v, "significant_changes_only", true), minimal: flag_at(v, "minimal_response", false), bare: flag_at(v, "no_attributes", false) }
+}
+
+pub fn unknown_names(h: Home, ids: Vec<str>) -> bool { for id in ids { if h.entity(id) is .None && !looks_like_entity(id) { return true } }; false }
+
+fn Home.tell_history(h: Home, mut db: bsqlite.Database, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .At(from) = moment_at(h, v, "start_time") else { return .Bad { code: "invalid_start_time", why: "Invalid start_time" } }
+    let to: i64 = match moment_at(h, v, "end_time") { .Absent => 0, .Wrong => return .Bad { code: "invalid_end_time", why: "Invalid end_time" }, .At(t) => t }
+    if from > wall() { return .Good("{}") }
+    let w = wanted(v, from, to)
+    if unknown_names(h, w.ids) { return .Bad { code: "invalid_entity_ids", why: "Invalid entity_ids" } }
+    let r = states_during(mut db, w)?
+    .Good("{${r.0}}")
+}
+
+/// `"light.x":[...],...` and when the last of these states was written, 0 when there is none.
+pub fn states_during(mut db: bsqlite.Database, w: Wanted) -> (str, f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: str = ""
+    let last: f64 = 0.0
+    let first = db.query("select min(last_updated_ts) from states")?
+    let started: Option<f64> = num(first.rows[0].vals[0])
+    let .Some(oldest) = started else { return (out, last) }
+    let from = instant(w.from)
+    if w.to != 0 && oldest >= instant(w.to) { return (out, last) }
+    for id in w.ids {
+        let .Some(meta) = meta_id(mut db, id)? else { continue }
+        let domain = domain_of(id)
+        let short = w.minimal && !needs_attributes(domain)
+        let some = false
+        let before: Option<str> = .None
+        if w.start_state && oldest < from {
+            if state_before(mut db, meta, from)? is .Some(old) {
+                open_list(mut out, id)
+                before = words(old[0])
+                push_state(mut out, before, if w.bare { .None } else { words(old[2]) }, from, 0.0, short, w.bare)
+                last = std.f64.max(last, from)
+                some = true
+            }
+        }
+        // A page at a time: a chatty sensor writes tens of thousands of states.
+        let at = from
+        let row: i64 = 0
+        while true {
+            let sql = "select s.state, s.last_updated_ts, s.last_changed_ts, s.state_id, ${if w.bare { "null" } else { "a.shared_attrs" }} from states s ${if w.bare { "" } else { "left join state_attributes a on a.attributes_id = s.attributes_id " }}where s.metadata_id = ?1 and s.last_updated_ts >= ?2 and (s.last_updated_ts > ?2 or s.state_id > ?3)${if w.to != 0 { " and s.last_updated_ts < ?4" } else { "" }}${if w.significant && !is_significant(domain) { " and (s.last_changed_ts = s.last_updated_ts or s.last_changed_ts is null)" } else { "" }} order by s.last_updated_ts, s.state_id limit $PAGE"
+            let params: Vec<bsqlite.OwnedVal> = [.Int(meta), .Real(at), .Int(if row == 0 { std.i64.MAX } else { row })]
+            if w.to != 0 { params.push(.Real(instant(w.to))) }
+            let r = db.query_params(sql, params)?
+            for x in r.rows {
+                let state = words(x.vals[0])
+                at = num(x.vals[1]) ?? at
+                row = long(x.vals[3])
+                if !some { open_list(mut out, id); push_state(mut out, state, words(x.vals[4]), at, if w.significant { 0.0 } else { num(x.vals[2]) ?? 0.0 }, short, w.bare); some = true }
+                else if short {
+                    if state == before { continue }
+                    out.push(",{\"s\":${json_text(state)},\"lu\":${figure(.Some(at))}}")
+                } else { out.push(","); push_state(mut out, state, words(x.vals[4]), at, if w.significant { 0.0 } else { num(x.vals[2]) ?? 0.0 }, short, w.bare) }
+                before = state
+                last = std.f64.max(last, at)
+            }
+            if r.len() < PAGE { break }
+        }
+        if some { out.push("]") }
+    }
+    (out, last)
+}
+
+pub fn json_text(s: Option<str>) -> str { match s { .Some(x) => quote(x), .None => "null" } }
+
+fn open_list(mut out: str, id: str) { if !out.is_empty() { out.push(",") }; out.push(quote(id)); out.push(":[") }
+
+fn push_state(mut out: str, state: Option<str>, attrs: Option<str>, at: f64, changed: f64, short: bool, bare: bool) {
+    out.push("{\"s\":"); out.push(json_text(state))
+    if !(short && bare) { out.push(",\"a\":"); out.push(match attrs { .Some(a) => if a.is_empty() { "{}" } else { a.clone() }, .None => "{}" }) }
+    out.push(",\"lu\":"); out.push(figure(.Some(at)))
+    if changed != 0.0 && changed != at { out.push(",\"lc\":"); out.push(figure(.Some(changed))) }
+    out.push("}")
+}

@@ -1,0 +1,745 @@
+/// Runs templates against the house: Home Assistant's functions, filters and tests that people use.
+/// What isn't here is refused by name; nothing is guessed.
+namespace lava
+
+/// One rendering. `strict`: a name nobody set is an error, as when the interface asks for errors.
+struct Run {
+    now: i64, strict: bool,
+    vars: Vec<Member>, base: u64 = 0,
+    spaces: Vec<Vec<Member>> = [],
+    macros: Map<str, Node> = Map.new(),
+    steps: u64 = 0, deep: u64 = 0,
+    level: u64 = 0,   // expressions inside one another; each takes several KB of stack
+}
+
+@derive(Copy, Eq)
+enum Then { Next, Break, Continue }
+
+const MAX_STEPS: u64 = 500000
+const MAX_TEXT: u64 = 262144
+const MAX_LEVEL: u64 = 250
+/// Times stay between 1748 and 2191, so that nanoseconds never overflow.
+pub const MAX_SECONDS: i64 = 7000000000
+
+fn wrong(why: str) -> BadTemplate { BadTemplate { why: why.clone() } }
+
+/// The text a template gives. `vars` are the names it may use besides the house's.
+pub fn Home.render(h: Home, src: str, vars: Vec<Member>, strict: bool) -> str needs { std.sys.Clock } fails { BadTemplate } { h.render_at(src, vars, strict, wall())? }
+
+/// The value a template gives, as clients ask for it: text without any tag is given back as it is.
+pub fn Home.value(h: Home, src: str, vars: Vec<Member>, strict: bool) -> Val needs { std.sys.Clock } fails { BadTemplate } {
+    if !is_template(src) { return .Text(src.trim()) }
+    typed(h.render(src, vars, strict)?)
+}
+
+pub fn is_template(s: str) -> bool { s.contains("{{") || s.contains("{%") || s.contains("{#") }
+
+pub fn Home.render_at(h: Home, src: str, vars: Vec<Member>, strict: bool, now: i64) -> str fails { BadTemplate } {
+    let tree = parse_template(src.trim())?
+    h.render_tree(tree, vars, strict, now)?
+}
+
+pub fn Home.render_tree(h: Home, tree: Node, vars: Vec<Member>, strict: bool, now: i64) -> str fails { BadTemplate } {
+    let r = Run { now, strict, vars: vars.clone() }
+    let out: str = ""
+    let _ = r.exec(h, tree, mut out)?
+    out.trim()
+}
+
+/// What a rendered text stands for: "12" is a number, "[1, 2]" a list, "08" stays text.
+pub fn typed(s: str) -> Val {
+    if looks_numeric(s) { if s.contains(".") { return .Float(parse_float(s) ?? 0.0) }; if parse_int(s) is .Some(i) { return .Int(i) } }
+    let .Some(n) = parse_literal(s) else { return .Text(s.clone()) }
+    let .Some(v) = literal_value(n) else { return .Text(s.clone()) }
+    match v {
+        .Text(_) => .Text(s.clone()),
+        .Int(_) | .Float(_) => .Text(s.clone()),
+        _ => v,
+    }
+}
+
+/// ^[+-]?(?!0\d)\d*(?:\.\d*)?$, with a digit somewhere
+fn looks_numeric(s: str) -> bool {
+    let t = if s.starts_with("-") || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if t.len() > 1 && t.byte(0) == '0' && std.text.is_ascii_digit(t.byte(1)) { return false }
+    let dots: u64 = 0
+    for i in 0..t.len() { if t.byte(i) == '.' { dots += 1 } else if !std.text.is_ascii_digit(t.byte(i)) { return false } }
+    t.len() > dots && dots < 2
+}
+
+fn literal_value(n: Node) -> Option<Val> {
+    match n.op {
+        .Lit => .Some(n.value.clone()),
+        .Neg => match literal_value(n.kids[0]) { .Some(.Int(i)) => .Some(.Int(0 - i)), .Some(.Float(f)) => .Some(.Float(0.0 - f)), _ => .None },
+        .List | .Tuple => {
+            let out: Vec<Val> = []
+            for k in n.kids { let .Some(v) = literal_value(k) else { return .None }; out.push(move v) }
+            .Some(if n.op == .List { .List(out) } else { .Tuple(out) })
+        },
+        .Dict => {
+            let out: Vec<Member> = []
+            for i in 0..n.kids.len() / 2 {
+                let .Some(k) = literal_value(n.kids[i * 2]) else { return .None }
+                let .Some(v) = literal_value(n.kids[i * 2 + 1]) else { return .None }
+                put(mut out, key_of(k) catch { BadTemplate { .. } => return .None }, move v)
+            }
+            .Some(.Dict(out))
+        },
+        // None, True and False only in Python's spelling; the parser also takes Jinja's.
+        _ => .None,
+    }
+}
+
+fn key_of(k: Val) -> str fails { BadTemplate } {
+    match k { .Text(s) => s.clone(), .Int(i) => "$i", .Bool(b) => if b { "True" } else { "False" }, _ => fail wrong("TypeError: only text and whole numbers can name a member on this server") }
+}
+
+// ---- statements ----
+
+fn Run.step(mut r: Run) fails { BadTemplate } { r.steps += 1; if r.steps > MAX_STEPS { fail wrong("Template rendered too long") } }
+
+/// Gives a name its value, in this scope.
+fn Run.assign(mut r: Run, name: str, move v: Val) {
+    let i = r.vars.len()
+    while i > r.base { i -= 1; if r.vars[i].key == name { r.vars[i].value = move v; return } }
+    r.vars.push(Member { key: name.clone(), value: move v })
+}
+
+fn Run.unpack(mut r: Run, names: Vec<str>, move v: Val) fails { BadTemplate } {
+    if names.len() == 1 { r.assign(names[0], move v); return }
+    let xs = r.listed(v)?
+    if xs.len() != names.len() { fail wrong("ValueError: ${if xs.len() > names.len() { "too many" } else { "not enough" }} values to unpack (expected ${names.len()}${if xs.len() < names.len() { ", got ${xs.len()}" } else { "" }})") }
+    for i in 0..names.len() { r.assign(names[i], xs[i].clone()) }
+}
+
+fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTemplate } {
+    r.step()?
+    if out.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
+    match n.op {
+        .Body => { for k in n.kids { let f = r.exec(h, k, mut out)?; if f != .Next { return f } } },
+        .Data => out.push(n.text),
+        .Print => {
+            let v = r.eval(h, n.kids[0])?
+            if v is .Undef(name) { if r.strict && !name.is_empty() { fail undefined(name) } }
+            out.push(r.str_of(h, v))
+        },
+        .If => {
+            let i: u64 = 0
+            while i + 1 < n.kids.len() {
+                if r.eval(h, n.kids[i])?.truth() { return r.exec(h, n.kids[i + 1], mut out)? }
+                i += 2
+            }
+            if i < n.kids.len() { return r.exec(h, n.kids[i], mut out)? }
+        },
+        .For => {
+            let list = r.eval(h, n.kids[0])?
+            let xs = r.listed_in(h, list)?
+            let was = r.base
+            let mark = r.vars.len()
+            r.base = mark
+            if n.kids[1].op != .Absent {
+                let kept: Vec<Val> = []
+                for x in move xs {
+                    r.unpack(n.names, x.clone())?
+                    if r.eval(h, n.kids[1])?.truth() { kept.push(move x) }
+                    r.vars.truncate(mark)
+                }
+                xs = move kept
+            }
+            let total = xs.len()
+            for i in 0..total {
+                let about: Vec<Member> = []
+                for (k, v) in [("index", i + 1), ("index0", i), ("revindex", total - i), ("revindex0", total - i - 1), ("length", total)] { about.push(Member { key: k.clone(), value: .Int(v.to_i64()) }) }
+                about.push(Member { key: "first", value: .Bool(i == 0) })
+                about.push(Member { key: "last", value: .Bool(i + 1 == total) })
+                about.push(Member { key: "previtem", value: if i > 0 { xs[i - 1].clone() } else { .Undef("") } })
+                about.push(Member { key: "nextitem", value: if i + 1 < total { xs[i + 1].clone() } else { .Undef("") } })
+                r.vars.push(Member { key: "loop", value: .Dict(about) })
+                r.unpack(n.names, xs[i].clone())?
+                let f = r.exec(h, n.kids[2], mut out)?
+                r.vars.truncate(mark)
+                if f == .Break { break }
+            }
+            r.base = was
+            if total == 0 && n.kids[3].op != .Absent { return r.exec(h, n.kids[3], mut out)? }
+        },
+        .Set => { let v = r.eval(h, n.kids[0])?; r.unpack(n.names, move v)? },
+        .SetBlock => {
+            let s: str = ""
+            let f = r.exec(h, n.kids[0], mut s)?
+            r.assign(n.names[0], .Text(s))
+            return f
+        },
+        .SetAttr => {
+            let v = r.eval(h, n.kids[0])?
+            let .Space(at) = r.lookup(n.names[0]) else { fail wrong("TemplateRuntimeError: cannot assign attribute on non-namespace object") }
+            put(mut r.spaces[at], n.text, move v)
+        },
+        .Macro => { r.macros.insert(n.text.clone(), n.clone()) },
+        .Break => return .Break,
+        .Continue => return .Continue,
+        _ => fail wrong("TemplateSyntaxError: not a statement"),
+    }
+    .Next
+}
+
+fn undefined(name: str) -> BadTemplate { if name.starts_with("'") { wrong(name) } else { wrong("'$name' is undefined") } }
+
+/// str() of a value that may be an entity.
+fn Run.str_of(r: Run, h: Home, v: Val) -> str { v.show(h.zone) }
+
+// ---- expressions ----
+
+fn Run.lookup(r: Run, name: str) -> Val {
+    let i = r.vars.len()
+    while i > 0 { i -= 1; if r.vars[i].key == name { return r.vars[i].value.clone() } }
+    if name == "states" { return .States }
+    .Undef(name.clone())
+}
+
+fn Run.eval(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
+    r.step()?
+    r.level += 1
+    if r.level > MAX_LEVEL { fail wrong("RecursionError: expression too long") }
+    let v = r.work_out(h, n)?
+    r.level -= 1
+    v
+}
+
+fn Run.work_out(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
+    match n.op {
+        .Lit => n.value.clone(),
+        .Name => r.lookup(n.text),
+        .List | .Tuple => {
+            let out: Vec<Val> = []
+            for k in n.kids { out.push(r.eval(h, k)?) }
+            if n.op == .List { .List(out) } else { .Tuple(out) }
+        },
+        .Dict => {
+            let out: Vec<Member> = []
+            for i in 0..n.kids.len() / 2 { let k = r.eval(h, n.kids[i * 2])?; let v = r.eval(h, n.kids[i * 2 + 1])?; put(mut out, key_of(k)?, move v) }
+            .Dict(out)
+        },
+        .Attr => { let v = r.eval(h, n.kids[0])?; r.attr(h, v, n.text)? },
+        .Item => {
+            let v = r.eval(h, n.kids[0])?
+            let k = r.eval(h, n.kids[1])?
+            r.item(h, v, k)?
+        },
+        .Slice => {
+            let v = r.eval(h, n.kids[0])?
+            let parts: Vec<Option<i64>> = []
+            for i in 1..4 {
+                if n.kids[i].op == .Absent { parts.push(.None); continue }
+                match r.eval(h, n.kids[i])? { .Int(x) => parts.push(.Some(x)), .None => parts.push(.None), _ => fail wrong("TypeError: slice indices must be integers or None or have an __index__ method") }
+            }
+            r.slice(v, parts)?
+        },
+        .Not => .Bool(!r.eval(h, n.kids[0])?.truth()),
+        .And => { let a = r.eval(h, n.kids[0])?; if a.truth() { r.eval(h, n.kids[1])? } else { a } },
+        .Or => { let a = r.eval(h, n.kids[0])?; if a.truth() { a } else { r.eval(h, n.kids[1])? } },
+        .Cond => {
+            if r.eval(h, n.kids[1])?.truth() { r.eval(h, n.kids[0])? }
+            else if n.kids[2].op == .Absent { .Undef("") }
+            else { r.eval(h, n.kids[2])? }
+        },
+        .Neg => match r.eval(h, n.kids[0])? {
+            .Int(i) => { if i == std.i64.MIN { fail wrong("OverflowError") }; .Int(0 - i) },
+            .Float(f) => .Float(0.0 - f),
+            .Bool(b) => .Int(if b { -1 } else { 0 }),
+            .Span(s) => .Span(0 - s),
+            v => fail wrong("TypeError: bad operand type for unary -: '${type_name(v)}'"),
+        },
+        .Bin => { let a = r.eval(h, n.kids[0])?; let b = r.eval(h, n.kids[1])?; r.compute(h, n.text, a, b)? },
+        .Compare => {
+            let a = r.eval(h, n.kids[0])?
+            for i in 0..n.names.len() {
+                let b = r.eval(h, n.kids[i + 1])?
+                if !r.compare(n.names[i], a, b)? { return .Bool(false) }
+                a = move b
+            }
+            .Bool(true)
+        },
+        .Filter | .Test => {
+            let args: Vec<Val> = []
+            for k in n.kids { args.push(r.eval(h, k)?) }
+            let named = split_named(mut args, n.names)
+            if n.op == .Test { .Bool(r.test(h, n.text, args, named)?) } else { r.filter(h, n.text, args, named)? }
+        },
+        .Call => r.call(h, n)?,
+        _ => fail wrong("TemplateSyntaxError: not an expression"),
+    }
+}
+
+/// Takes the last `names.len()` values off `args` and gives them their names.
+fn split_named(mut args: Vec<Val>, names: Vec<str>) -> Vec<Member> {
+    let out: Vec<Member> = []
+    let from = args.len() - names.len()
+    for i in 0..names.len() { out.push(Member { key: names[i].clone(), value: args[from + i].clone() }) }
+    args.truncate(from)
+    out
+}
+
+fn type_name(v: Val) -> str {
+    match v {
+        .Undef(_) => "Undefined", .None => "NoneType", .Bool(_) => "bool", .Int(_) => "int", .Float(_) => "float", .Text(_) => "str",
+        .List(_) => "list", .Tuple(_) => "tuple", .Dict(_) => "dict", .Time { .. } => "datetime.datetime", .Day(_) => "datetime.date", .Span(_) => "datetime.timedelta",
+        _ => "object",
+    }
+}
+
+fn whole(x: f64) -> Val fails { BadTemplate } { if x.is_nan() || x > 9.0e18 || x < -9.0e18 { fail wrong("OverflowError: number too large for this server") }; .Int(x.to_i64()) }
+
+/// A text a template makes, unless it is too long.
+fn bounded(s: str) -> Val fails { BadTemplate } { if s.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }; .Text(s.clone()) }
+fn few(n: u64) fails { BadTemplate } { if n > 100000 { fail wrong("Range too big") } }
+/// `s` with `new` for each `old`, unless that makes it too long.
+fn swapped(s: str, old: str, new: str) -> Val fails { BadTemplate } {
+    if s.len() > MAX_TEXT || new.len() > MAX_TEXT || (std.text.count(s, old) + 1) * new.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
+    bounded(s.replace(old, new))?
+}
+
+fn Run.compute(r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTemplate } {
+    if op == "~" { return bounded("${r.str_of(h, a)}${r.str_of(h, b)}")? }
+    if a is .Undef(name) { fail undefined(name) }
+    if b is .Undef(name) { fail undefined(name) }
+    match (op, a, b) {
+        ("+", .Text(x), .Text(y)) => return bounded("$x$y")?,
+        ("+", .List(x), .List(y)) => { few(x.len() + y.len())?; let out = x.clone(); for v in y { out.push(v.clone()) }; return .List(out) },
+        ("+", .Tuple(x), .Tuple(y)) => { few(x.len() + y.len())?; let out = x.clone(); for v in y { out.push(v.clone()) }; return .Tuple(out) },
+        ("*", .Text(x), .Int(k)) | ("*", .Int(k), .Text(x)) => {
+            if k <= 0 { return .Text("") }
+            if x.len() * std.num.min(k.to_u64(), MAX_TEXT + 1) > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
+            return .Text(if x.is_empty() { "" } else { x.repeat(k.to_u64()) })
+        },
+        ("*", .List(x), .Int(k)) => {
+            if k > 0 && x.len() * std.num.min(k.to_u64(), 100001) > 100000 { fail wrong("Range too big") }
+            let out: Vec<Val> = []
+            for _i in 0..(if k > 0 && !x.is_empty() { k.to_u64() } else { 0 }) { for v in x { out.push(v.clone()) } }
+            return .List(out)
+        },
+        ("%", .Text(_), _) => fail wrong("TypeError: % on text is not available on this server"),
+        ("+", .Time { ns, offset }, .Span(s)) | ("+", .Span(s), .Time { ns, offset }) => return .Time { ns: moment(ns.to_f64() + s.to_f64(), ns, s)?, offset },
+        ("-", .Time { ns, offset }, .Span(s)) => return .Time { ns: moment(ns.to_f64() - s.to_f64(), ns, 0 - s)?, offset },
+        ("-", .Time { ns: x, .. }, .Time { ns: y, .. }) => return .Span(moment(x.to_f64() - y.to_f64(), x, 0 - y)?),
+        ("-", .Day(x), .Day(y)) => return .Span((x - y) * 86400000000000),
+        ("+", .Day(x), .Span(s)) => return .Day(day_near(x + floor_div(s, 86400000000000))?),
+        ("-", .Day(x), .Span(s)) => return .Day(day_near(x + floor_div(0 - s, 86400000000000))?),
+        ("+", .Span(x), .Span(y)) => return .Span(moment(x.to_f64() + y.to_f64(), x, y)?),
+        ("-", .Span(x), .Span(y)) => return .Span(moment(x.to_f64() - y.to_f64(), x, 0 - y)?),
+        ("/", .Span(x), .Span(y)) => { if y == 0 { fail wrong("ZeroDivisionError: division by zero") }; return .Float(x.to_f64() / y.to_f64()) },
+        ("*", .Span(x), .Int(y)) | ("*", .Int(y), .Span(x)) => return .Span(moment(x.to_f64() * y.to_f64(), 0, 0)?),
+        _ => (),
+    }
+    let (.Some(x), .Some(y)) = (a.number(), b.number()) else {
+        if op == "+" && a is .Text(_) { fail wrong("TypeError: can only concatenate str (not \"${type_name(b)}\") to str") }
+        fail wrong("TypeError: unsupported operand type(s) for ${if op == "**" { "** or pow()" } else { op.clone() }}: '${type_name(a)}' and '${type_name(b)}'")
+    }
+    let ints = a.is_whole() && b.is_whole()
+    let i = if a is .Int(k) { k } else { x.to_i64() }
+    let j = if b is .Int(k) { k } else { y.to_i64() }
+    if (op == "/" || op == "//" || op == "%") && y == 0.0 { fail wrong(if op == "/" || ints { "ZeroDivisionError: division by zero" } else { "ZeroDivisionError: float floor division by zero" }) }
+    let small = std.f64.abs(x) < 4.0e18 && std.f64.abs(y) < 4.0e18
+    match op {
+        "+" => if ints { if small { .Int(i + j) } else { whole(x + y)? } } else { .Float(x + y) },
+        "-" => if ints { if small { .Int(i - j) } else { whole(x - y)? } } else { .Float(x - y) },
+        "*" => if ints { if std.f64.abs(x * y) < 9.0e18 { .Int(i * j) } else { whole(x * y)? } } else { .Float(x * y) },
+        "/" => .Float(x / y),
+        "//" => if ints && small { .Int(floor_div(i, j)) } else { .Float(std.f64.floor(x / y)) },
+        "%" => if ints && small { .Int(i - floor_div(i, j) * j) } else { .Float(x - std.f64.floor(x / y) * y) },
+        "**" => {
+            if x == 0.0 && y < 0.0 { fail wrong("ZeroDivisionError: 0.0 cannot be raised to a negative power") }
+            let z = std.f64.pow(x, y)
+            if ints && j >= 0 {
+                if std.f64.abs(z) >= 9.0e18 { fail wrong("OverflowError: number too large for this server") }
+                let out: i64 = 1
+                // 0, 1 and -1 stay small whatever the power.
+                let times: i64 = if i > 1 || i < -1 { j } else if j == 0 { 0 } else { 2 - j % 2 }
+                for _k in 0..times.to_u64() { out *= i }
+                .Int(out)
+            } else { .Float(z) }
+        },
+        _ => fail wrong("TemplateSyntaxError: unknown operator $op"),
+    }
+}
+
+fn day_near(d: i64) -> i64 fails { BadTemplate } { if d > 80000 || d < -80000 { fail wrong("OverflowError: date value out of range") }; d }
+
+/// a + b, once `about` says it fits.
+fn moment(about: f64, a: i64, b: i64) -> i64 fails { BadTemplate } {
+    if std.f64.abs(about) > 7.0e18 { fail wrong("OverflowError: date value out of range") }
+    if a == 0 && b == 0 { about.to_i64() } else { a + b }
+}
+
+fn Run.compare(r: Run, op: str, a: Val, b: Val) -> bool fails { BadTemplate } {
+    match op {
+        "==" => equals(a, b),
+        "!=" => !equals(a, b),
+        "in" => r.has(b, a)?,
+        "notin" => !r.has(b, a)?,
+        _ => {
+            if a is .Undef(name) { fail undefined(name) }
+            if b is .Undef(name) { fail undefined(name) }
+            let .Some(o) = order(a, b) else { fail wrong("TypeError: '$op' not supported between instances of '${type_name(a)}' and '${type_name(b)}'") }
+            match op { "<" => o == .Less, ">" => o == .Greater, "<=" => o != .Greater, _ => o != .Less }
+        },
+    }
+}
+
+fn Run.has(r: Run, whole: Val, x: Val) -> bool fails { BadTemplate } {
+    match (whole, x) {
+        (.Text(s), .Text(t)) => s.contains(t),
+        (.Text(_), _) => fail wrong("TypeError: 'in <string>' requires string as left operand, not ${type_name(x)}"),
+        (.List(xs), _) | (.Tuple(xs), _) => { for v in xs { if equals(v, x) { return true } }; false },
+        (.Dict(ms), .Text(t)) => { for m in ms { if m.key == t { return true } }; false },
+        (.Dict(ms), .Int(t)) => { for m in ms { if m.key == "$t" { return true } }; false },
+        (.Dict(_), _) => false,
+        (.Undef(name), _) => { if r.strict && !name.is_empty() { fail undefined(name) }; false },
+        _ => fail wrong("TypeError: argument of type '${type_name(whole)}' is not iterable"),
+    }
+}
+
+/// The characters of a text, each as a text.
+fn letters(s: str) -> Vec<Val> { let out: Vec<Val> = []; for c in s.chars() { out.push(.Text(std.text.from_scalar(c))) }; out }
+
+/// What a `for` walks.
+fn Run.listed(r: Run, v: Val) -> Vec<Val> fails { BadTemplate } {
+    match v {
+        .List(xs) | .Tuple(xs) => xs.clone(),
+        .Text(s) => letters(s),
+        .Dict(ms) => ms.map { m => text(m.key) },
+        .Undef(name) => { if r.strict && !name.is_empty() { fail undefined(name) }; [] },
+        _ => fail wrong("TypeError: '${type_name(v)}' object is not iterable"),
+    }
+}
+
+fn Run.listed_in(r: Run, h: Home, v: Val) -> Vec<Val> fails { BadTemplate } {
+    match v {
+        .States => h.saved.entities.map { e => text_entity(e.id) },
+        .Domain(d) => { let some = h.saved.entities.filter { e => e.id.starts_with("$d.") }; some.map { e => text_entity(e.id) } },
+        _ => r.listed(v)?,
+    }
+}
+
+fn text_entity(id: str) -> Val { .Entity(id.clone()) }
+
+fn slice_edge(x: i64, n: i64, step: i64) -> i64 {
+    let at = if x < 0 { x + n } else { x }
+    if step > 0 { std.num.clamp(at, 0, n) } else { std.num.clamp(at, -1, n - 1) }
+}
+
+fn Run.slice(r: Run, v: Val, parts: Vec<Option<i64>>) -> Val fails { BadTemplate } {
+    let xs = r.listed(v)?
+    let n = xs.len().to_i64()
+    let step = parts[2] ?? 1
+    if step == 0 { fail wrong("ValueError: slice step cannot be zero") }
+    let i = match parts[0] { .Some(x) => slice_edge(x, n, step), .None => if step > 0 { 0 } else { n - 1 } }
+    let end = match parts[1] { .Some(x) => slice_edge(x, n, step), .None => if step > 0 { n } else { -1 } }
+    let out: Vec<Val> = []
+    while if step > 0 { i < end } else { i > end } { out.push(xs[i.to_u64()].clone()); if std.f64.abs(step.to_f64()) > 1.0e9 { break }; i += step }
+    match v {
+        .Text(_) => { let s: str = ""; for x in out { if x is .Text(t) { s.push(t) } }; .Text(s) },
+        .Tuple(_) => .Tuple(out),
+        _ => .List(out),
+    }
+}
+
+fn Run.item(r: Run, h: Home, v: Val, k: Val) -> Val fails { BadTemplate } {
+    match (v, k) {
+        (.List(xs), .Int(i)) | (.Tuple(xs), .Int(i)) => { let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
+        (.Text(s), .Int(i)) => { let xs = letters(s); let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
+        (.Dict(_), .Int(i)) => v.member("$i") ?? .Undef(""),
+        (.Dict(_), .Text(s)) => v.member(s) ?? .Undef(""),
+        (.States, .Text(s)) => if s.contains(".") { r.entity(h, s) } else { .Domain(s.clone()) },
+        (_, .Text(s)) => r.attr(h, v, s)?,
+        (.Undef(name), _) => fail undefined(name),
+        _ => .Undef(""),
+    }
+}
+
+fn Run.entity(r: Run, h: Home, id: str) -> Val { if h.index.contains(id) { .Entity(id.clone()) } else { .None } }
+
+/// "volet_haut" -> "volet haut", for an entity nobody named.
+fn plain_name(id: str) -> str { let p = std.text.split_once(id, ".") catch { NotFound { .. } => return id.clone() }; p.after.replace("_", " ") }
+
+fn Run.attr(r: Run, h: Home, v: Val, name: str) -> Val fails { BadTemplate } {
+    match v {
+        .Dict(_) => v.member(name) ?? .Undef(""),
+        .Space(i) => { for m in r.spaces[i] { if m.key == name { return m.value.clone() } }; .Undef("") },
+        .States => .Domain(name.clone()),
+        .Domain(d) => r.entity(h, "$d.$name"),
+        .Entity(id) => {
+            let .Some(e) = h.entity(id) else { return .None }
+            match name {
+                "state" => .Text(e.state),
+                "entity_id" => .Text(e.id),
+                "domain" => .Text(id[..(id.find(".") catch { NotFound { .. } => id.len() })].clone()),
+                "object_id" => .Text(id[(id.find(".") catch { NotFound { .. } => 0 }) + 1..].clone()),
+                "name" => match read_json(e.attrs.lookup("friendly_name") ?? "null") { .Text(s) => .Text(s), _ => .Text(plain_name(id)) },
+                "state_with_unit" => { let s = with_unit(h, e, true); .Text(s) },
+                "attributes" => { let out: Vec<Member> = []; e.attrs.for_each({ k, raw => out.push(Member { key: k.clone(), value: read_json(raw) }) }); .Dict(out) },
+                "last_changed" => .Time { ns: e.changed, offset: 0 },
+                "last_updated" | "last_reported" => .Time { ns: e.updated, offset: 0 },
+                "context" => read_json(context_json(e.context, e.by)),
+                _ => .Undef("'template state object' has no attribute '$name'"),
+            }
+        },
+        .Time { ns, offset } => {
+            let d = std.time.at_offset(std.time.Timestamp { ns }, offset_at(h.zone, ns, offset))
+            let date = std.time.format_date(d.date)
+            let clock = show_time(h.zone, ns, offset, " ")
+            match name {
+                "year" => typed_int(date[..4].clone()), "month" => typed_int(date[5..7].clone()), "day" => typed_int(date[8..10].clone()),
+                "hour" => typed_int(clock[11..13].clone()), "minute" => typed_int(clock[14..16].clone()), "second" => typed_int(clock[17..19].clone()),
+                "microsecond" => .Int(floor_div(ns, 1000) - floor_div(ns, 1000000000) * 1000000),
+                _ => .Undef("'datetime.datetime object' has no attribute '$name'"),
+            }
+        },
+        .Day(d) => {
+            let date = v.show(h.zone)
+            match name { "year" => typed_int(date[..4].clone()), "month" => typed_int(date[5..7].clone()), "day" => typed_int(date[8..10].clone()), _ => .Undef("'datetime.date object' has no attribute '$name'") }
+        },
+        .Span(n) => match name {
+            "days" => .Int(floor_div(n, 86400000000000)),
+            "seconds" => .Int(floor_div(n, 1000000000) - floor_div(n, 86400000000000) * 86400),
+            "microseconds" => .Int(floor_div(n, 1000) - floor_div(n, 1000000000) * 1000000),
+            _ => .Undef("'datetime.timedelta object' has no attribute '$name'"),
+        },
+        .Undef(s) => fail undefined(if s.is_empty() { "None" } else { s }),
+        .None => .Undef("'None' has no attribute '$name'"),
+        _ => .Undef("'${type_name(v)} object' has no attribute '$name'"),
+    }
+}
+
+fn typed_int(s: str) -> Val { .Int(parse_int(s) ?? 0) }
+
+/// "15.4 %"
+fn with_unit(h: Home, e: Entity, unit: bool) -> str {
+    let u = read_json(e.attrs.lookup("unit_of_measurement") ?? "null")
+    if !unit || u is .None { e.state.clone() } else { "${e.state} ${u.show(h.zone)}" }
+}
+
+// ---- calls ----
+
+fn Run.call(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
+    let callee = n.kids[0].clone()
+    let args: Vec<Val> = []
+    let on: Val = .None
+    if callee.op == .Attr { on = r.eval(h, callee.kids[0])? }
+    for i in 1..n.kids.len() { args.push(r.eval(h, n.kids[i])?) }
+    let named = split_named(mut args, n.names)
+    if callee.op == .Attr { return r.method(h, on, callee.text, args, named)? }
+    if callee.op != .Name { fail wrong("TypeError: object is not callable") }
+    if r.macros.contains(callee.text) {
+        let m = r.macros.get(callee.text) catch { NotFound { .. } => fail undefined(callee.text) }
+        r.deep += 1
+        if r.deep > 20 { fail wrong("RecursionError: maximum recursion depth exceeded") }
+        let was = r.base
+        let mark = r.vars.len()
+        let given: Vec<Val> = []
+        for i in 0..m.names.len() {
+            let one: Val = if m.kids[i].op == .Absent { .Undef(m.names[i].clone()) } else { r.eval(h, m.kids[i])? }
+            if arg(args, named, i, m.names[i]) is .Some(v) { one = v.clone() }
+            given.push(move one)
+        }
+        r.base = mark
+        for i in 0..m.names.len() { r.vars.push(Member { key: m.names[i].clone(), value: given[i].clone() }) }
+        let out: str = ""
+        let _ = r.exec(h, m.kids[m.names.len()], mut out)?
+        r.vars.truncate(mark)
+        r.base = was
+        r.deep -= 1
+        return .Text(out)
+    }
+    if !is_function(callee.text) { fail undefined(callee.text) }
+    if callee.text == "namespace" || callee.text == "dict" {
+        let ms = match arg(args, [], 0, "") { .Some(.Dict(x)) => x, _ => [] }
+        for m in named { put(mut ms, m.key, m.value.clone()) }
+        if callee.text == "dict" { return .Dict(ms) }
+        r.spaces.push(move ms)
+        return .Space(r.spaces.len() - 1)
+    }
+    r.function(h, callee.text, args, named)?
+}
+
+fn arg(args: Vec<Val>, named: Vec<Member>, i: u64, name: str) -> Option<Val> {
+    if i < args.len() { return .Some(args[i].clone()) }
+    for m in named { if m.key == name { return .Some(m.value.clone()) } }
+    .None
+}
+
+fn need(args: Vec<Val>, named: Vec<Member>, i: u64, name: str) -> Val fails { BadTemplate } {
+    let .Some(v) = arg(args, named, i, name) else { fail wrong("TypeError: missing a required argument: '$name'") }
+    if v is .Undef(s) { if !s.is_empty() { fail undefined(s) } }
+    v
+}
+
+fn need_text(args: Vec<Val>, named: Vec<Member>, i: u64, name: str) -> str fails { BadTemplate } {
+    match need(args, named, i, name)? { .Text(s) => s, .Entity(s) => s, v => fail wrong("TypeError: '$name' must be text, not ${type_name(v)}") }
+}
+
+fn Run.method(mut r: Run, h: Home, on: Val, name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
+    match on {
+        .Undef(s) => fail undefined(s),
+        .Text(s) => match name {
+            "lower" => .Text(std.text.lower(s)),
+            "upper" => .Text(std.text.upper(s)),
+            "title" | "capitalize" => r.filter(h, name, [on.clone()], [])?,
+            "strip" => .Text(if args.is_empty() { s.trim() } else { std.text.trim_matches(s, need_text(args, named, 0, "chars")?) }),
+            "startswith" => .Bool(s.starts_with(need_text(args, named, 0, "prefix")?)),
+            "endswith" => .Bool(s.ends_with(need_text(args, named, 0, "suffix")?)),
+            "replace" => swapped(s, need_text(args, named, 0, "old")?, need_text(args, named, 1, "new")?)?,
+            "split" => {
+                let parts = if arg(args, named, 0, "sep") is .Some(.Text(sep)) {
+                    if sep.is_empty() { fail wrong("ValueError: empty separator") }
+                    if arg(args, named, 1, "maxsplit") is .Some(.Int(k)) { if k >= 0 { std.text.splitn(s, sep, k.to_u64() + 1) } else { s.split(sep) } } else { s.split(sep) }
+                } else { std.text.split_whitespace(s) }
+                .List(parts.map { p => text(p) })
+            },
+            "join" => r.filter(h, "join", [need(args, named, 0, "iterable")?, on.clone()], [])?,
+            "count" => .Int(std.text.count(s, need_text(args, named, 0, "sub")?).to_i64()),
+            "find" => { let sub = need_text(args, named, 0, "sub")?; let at = s.find(sub) catch { NotFound { .. } => return .Int(-1) }; .Int(std.text.char_count(s[..at]).to_i64()) },
+            "isdigit" | "isnumeric" => { for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return .Bool(false) } }; .Bool(!s.is_empty()) },
+            _ => fail wrong("'str object' has no attribute '$name' on this server"),
+        },
+        .List(xs) | .Tuple(xs) => match name {
+            "index" => { let x = need(args, named, 0, "value")?; for i in 0..xs.len() { if equals(xs[i], x) { return .Int(i.to_i64()) } }; fail wrong("ValueError: ${x.repr(h.zone)} is not in list") },
+            "count" => { let x = need(args, named, 0, "value")?; .Int((xs.filter { v => equals(v, x) }).len().to_i64()) },
+            "append" | "extend" | "pop" | "insert" | "remove" | "clear" | "sort" | "reverse" => fail wrong("access to attribute '$name' of 'list' object is unsafe."),
+            _ => fail wrong("'list object' has no attribute '$name'"),
+        },
+        .Dict(ms) => match name {
+            "get" => { let k = need(args, named, 0, "key")?; on.member(key_of(k)?) ?? (arg(args, named, 1, "default") ?? .None) },
+            "items" => .List(ms.map { m => pair_of(m) }),
+            "keys" => .List(ms.map { m => text(m.key) }),
+            "values" => .List(ms.map { m => m.value.clone() }),
+            _ => fail wrong("'dict object' has no attribute '$name'"),
+        },
+        .Time { ns, offset } => match name {
+            "strftime" => .Text(strftime(h, ns, offset, need_text(args, named, 0, "format")?)),
+            "timestamp" => .Float(ns.to_f64() / 1000000000.0),
+            "isoformat" => .Text(show_time(h.zone, ns, offset, "T")),
+            "date" => .Day(floor_div(floor_div(ns, 1000000000) + offset_at(h.zone, ns, offset), 86400)),
+            "weekday" => .Int((floor_div(floor_div(ns, 1000000000) + offset_at(h.zone, ns, offset), 86400) + 3) % 7),
+            "isoweekday" => .Int((floor_div(floor_div(ns, 1000000000) + offset_at(h.zone, ns, offset), 86400) + 3) % 7 + 1),
+            "replace" => {
+                let shift = offset_at(h.zone, ns, offset)
+                let s = floor_div(ns, 1000000000) + shift
+                let day = floor_div(s, 86400)
+                let t = [(s - day * 86400) / 3600, (s - day * 86400) / 60 % 60, (s - day * 86400) % 60, ns - floor_div(ns, 1000000000) * 1000000000]
+                for m in named {
+                    let .Int(v) = m.value else { fail wrong("TypeError: an integer is required") }
+                    match m.key { "hour" => t[0] = v, "minute" => t[1] = v, "second" => t[2] = v, "microsecond" => t[3] = std.num.clamp(v, -1, 1000000) * 1000, _ => fail wrong("datetime.replace(${m.key}=) is not available on this server") }
+                }
+                if t[0] < 0 || t[0] > 23 || t[1] < 0 || t[1] > 59 || t[2] < 0 || t[2] > 59 || t[3] < 0 || t[3] > 999999999 { fail wrong("ValueError: time out of range") }
+                let civil = day * 86400 + t[0] * 3600 + t[1] * 60 + t[2]
+                .Time { ns: (if offset == LOCAL || offset == NAIVE { local_to_unix(h.zone, civil) } else { civil - offset }) * 1000000000 + t[3], offset }
+            },
+            _ => fail wrong("'datetime.datetime object' has no attribute '$name' on this server"),
+        },
+        .Day(d) => match name {
+            "isoformat" => .Text(on.show(h.zone)),
+            "weekday" => .Int((d + 3) % 7),
+            "isoweekday" => .Int((d + 3) % 7 + 1),
+            "strftime" => .Text(strftime(h, d * 86400000000000, 0, need_text(args, named, 0, "format")?)),
+            _ => fail wrong("'datetime.date object' has no attribute '$name' on this server"),
+        },
+        .Span(n) => if name == "total_seconds" { .Float(n.to_f64() / 1000000000.0) } else { fail wrong("'datetime.timedelta object' has no attribute '$name'") },
+        _ => fail wrong("'${type_name(on)} object' has no attribute '$name'"),
+    }
+}
+
+fn pair_of(m: Member) -> Val { .Tuple([text(m.key), m.value.clone()]) }
+
+/// The moment a clock on the wall shows `civil` seconds since 1970; the first of two when it shows it twice.
+pub fn local_to_unix(zone: time.TimeZone, civil: i64) -> i64 {
+    match zone.resolve_local(civil) {
+        .Unique(z) => civil - z.offset_secs.to_i64(),
+        .Ambiguous { earlier, .. } => civil - earlier.offset_secs.to_i64(),
+        .Gap { before, .. } => civil - before.offset_secs.to_i64(),
+    }
+}
+
+fn strftime(h: Home, ns: i64, offset: i64, format: str) -> str {
+    let shift = offset_at(h.zone, ns, offset)
+    let d = std.time.at_offset(std.time.Timestamp { ns }, shift)
+    let s = show_time(h.zone, ns, offset, " ")
+    let hour = parse_int(s[11..13].clone()) ?? 0
+    let day = floor_div(floor_div(ns, 1000000000) + shift, 86400)
+    let first = day - day_of_year(s, day)
+    let out: str = ""
+    let i: u64 = 0
+    while i < format.len() {
+        if format.byte(i) != '%' || i + 1 >= format.len() { let n = std.text.scalar_len(format.byte(i)); out.push(format[i..i + n].clone()); i += n; continue }
+        let bare = format.byte(i + 1) == '-' && i + 2 < format.len()
+        if bare { i += 1 }
+        let c = format.byte(i + 1)
+        if c >= 128 { out.push("%"); i += 1; continue }
+        let piece: str = match c {
+            'Y' => s[..4].clone(), 'y' => s[2..4].clone(), 'm' => s[5..7].clone(), 'd' => s[8..10].clone(),
+            'H' => s[11..13].clone(), 'M' => s[14..16].clone(), 'S' => s[17..19].clone(),
+            'I' => two((hour + 11) % 12 + 1), 'p' => if hour < 12 { "AM" } else { "PM" },
+            'f' => "${1000000 + floor_div(ns, 1000) - floor_div(ns, 1000000000) * 1000000}"[1..].clone(),
+            'a' => std.time.weekday_short(std.time.weekday(d.date)), 'A' => std.time.weekday_long(std.time.weekday(d.date)),
+            'b' => std.time.month_short(d.date.month), 'B' => std.time.month_long(d.date.month),
+            'j' => "${1000 + day - first + 1}"[1..].clone(),
+            'w' => "${(day + 4) % 7}", 'u' => "${(day + 3) % 7 + 1}",
+            'F' => s[..10].clone(), 'T' => s[11..19].clone(), 'R' => s[11..16].clone(),
+            's' => "${floor_div(ns, 1000000000)}",
+            'z' => if offset == NAIVE { "" } else { let z = if shift < 0 { 0 - shift } else { shift }; "${if shift < 0 { "-" } else { "+" }}${two(z / 3600)}${two(z / 60 % 60)}" },
+            '%' => "%",
+            _ => { let x: str = "%"; x.push_byte(c); x },
+        }
+        if bare { while piece.len() > 1 && piece.byte(0) == '0' { piece = piece[1..].clone() } }
+        out.push(piece)
+        i += 2
+    }
+    out
+}
+
+/// Days since the first of January, from "2026-12-31 ...".
+fn day_of_year(s: str, day: i64) -> i64 {
+    let jan = std.time.parse_date("${s[..4].clone()}-01-01") catch { _ => return 0 }
+    day - std.time.days_from_civil(jan)
+}
+
+/// A date and time in text: with an offset, or without one.
+pub fn parse_time(zone: time.TimeZone, s: str) -> Option<Val> {
+    let t = s.trim()
+    if t.len() < 10 || !std.text.is_ascii(t) { return .None }
+    let day = std.time.parse_date(t[..10].clone()) catch { _ => return .None }
+    let civil = std.time.days_from_civil(day) * 86400
+    if civil > MAX_SECONDS || civil < 0 - MAX_SECONDS { return .None }
+    let rest = t[10..].clone()
+    if rest.is_empty() { return .Some(.Time { ns: local_to_unix(zone, civil) * 1000000000, offset: NAIVE }) }
+    if rest.byte(0) != 'T' && rest.byte(0) != ' ' { return .None }
+    rest = rest[1..].clone()
+    let cut = rest.len()
+    for i in 0..rest.len() { let b = rest.byte(i); if b == '+' || b == '-' || b == 'Z' || b == 'z' { cut = i; break } }
+    let .Some(clock) = parse_clock(rest[..cut].clone().trim()) else { return .None }
+    let zoned = rest[cut..].clone()
+    if zoned.is_empty() { return .Some(.Time { ns: local_to_unix(zone, civil + floor_div(clock, 1000000000)) * 1000000000 + clock % 1000000000, offset: NAIVE }) }
+    let offset: i64 = 0
+    if zoned.byte(0) == '+' || zoned.byte(0) == '-' {
+        let digits = zoned[1..].clone().replace(":", "")
+        if digits.len() == 2 { digits.push("00") }
+        if digits.len() != 4 { return .None }
+        let .Some(n) = parse_int(digits) else { return .None }
+        if n < 0 || n > 2359 { return .None }
+        offset = (n / 100) * 3600 + (n % 100) * 60
+        if zoned.byte(0) == '-' { offset = 0 - offset }
+    }
+    .Some(.Time { ns: (civil - offset) * 1000000000 + clock, offset })
+}
+
+/// "9:05", "09:05:30.5" -> ns since midnight
+pub fn parse_clock(s: str) -> Option<i64> {
+    let parts = s.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    for p in parts { if p.is_empty() || p.byte(0) == '-' || p.byte(0) == '+' { return .None } }
+    let .Some(hour) = parse_int(parts[0]) else { return .None }
+    let .Some(minute) = parse_int(parts[1]) else { return .None }
+    let .Some(second) = parse_float(if parts.len() == 3 { parts[2].clone() } else { "0" }) else { return .None }
+    if hour > 23 || minute > 59 || second >= 60.0 { return .None }
+    .Some((hour * 3600 + minute * 60) * 1000000000 + std.f64.round(second * 1000000.0).to_i64() * 1000)
+}

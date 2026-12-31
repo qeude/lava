@@ -1,0 +1,655 @@
+/// Matter devices, through matterjs-server on this machine: it holds the keys and speaks to the devices, over a plain WebSocket we read
+/// and write as Home Assistant does. One thread keeps that line open. Of each node it keeps only the attributes its entities show;
+/// what they are is worked out in matter_shape.blood, and who they are in the house in arrivals.blood.
+namespace lava
+
+/// `url`: where the server listens, as ws://127.0.0.1:5580/ws. Empty: no Matter here.
+@derive(std.Json)
+pub struct Matter { url: str = "" }
+
+/// What this thread tells the house.
+pub enum Word {
+    /// Everything there is on a node. `doubtful`: the entities it may still have, though what they show is missing for now.
+    Node { id: str, comers: Vec<Comer>, entrants: Vec<Entrant>, doubtful: Vec<str> },
+    Gone { id: str },
+    /// The nodes the server knows, once it has told them all.
+    All { fabric: str, ids: Vec<str> },
+    /// An empty context: the device said so by itself.
+    Said { unique: str, state: str, more: Vec<(str, str)>, context: str, user: str },
+    /// The answer to a question of the interface; `code`: why not, "" when all went well.
+    Answer { ticket: str, code: str, body: str },
+    Trouble { what: str, why: str },
+    /// The server is not there.
+    Away,
+}
+
+/// One question to the server. `path`: the attribute that will hold `value` if it agrees, for those who can't wait for the device to say so.
+pub struct Step { command: str, args: str, path: str = "", value: Val = .None }
+
+/// What waits for an answer. `group`: the steps of one order, of which the first that fails stops the others.
+struct Asking { id: u64 = 0, node: str = "", step: Step, group: u64 = 0, unique: str = "", ticket: str = "", kind: str = "", until: u64 = 0 }
+struct Kept { there: bool, values: Map<str, Val>, fixtures: Vec<Fixture>, asked: bool = false }
+/// `awaited` was sent; `queue` was not yet: a node answers one order at a time.
+struct Link { fabric: str = "", nodes: Map<str, Kept> = Map.new(), queue: Vec<Asking> = [], awaited: Vec<Asking> = [], count: u64 = 0, tx: Vec<str> = [], said: Vec<Word> = [], ready: bool = false }
+
+const MATTER_ORDER_PATIENCE: u64 = 60
+const MATTER_ASK_PATIENCE: u64 = 600
+const LOCK_PATIENCE: str = ",\"timed_request_timeout_ms\":10000"
+
+// ---- orders ----
+
+fn members_json(ms: Vec<(str, str)>) -> str { "{${std.text.join(ms.map { m => "${quote(m.0)}:${m.1}" }, ",")}}" }
+fn device_command(node: str, end: u64, cluster: str, name: str, payload: str, more: str) -> Step {
+    Step { command: "device_command", args: "{\"node_id\":$node,\"endpoint_id\":$end,\"cluster_id\":$cluster,\"command_name\":${quote(name)},\"payload\":$payload$more}" }
+}
+fn Fixture.tell(f: Fixture, node: str, cluster: str, name: str, payload: str) -> Step { device_command(node, f.end, cluster, name, payload, "") }
+fn Fixture.write(f: Fixture, node: str, attribute: str, value: str) -> Step { Step { command: "write_attribute", args: "{\"node_id\":$node,\"attribute_path\":\"${f.end}/$attribute\",\"value\":$value}", path: "${f.end}/$attribute", value: read_json(value) } }
+
+/// What to ask of a node so that an entity does what it is told; nothing when it can't.
+pub fn Fixture.steps(f: Fixture, node: str, values: Map<str, Val>, service: str, v: Val) -> Vec<Step> {
+    let row = MATTER_ROWS[f.row]
+    let first = first_need(row)
+    match row_kind(row) {
+        "light" => f.light_steps(node, values, service, v),
+        "switch" => {
+            let on = service == "turn_on"
+            if service != "turn_on" && service != "turn_off" { return [] }
+            if first == "6/0" { return [f.tell(node, "6", if on != row_has(row, "inv") { "On" } else { "Off" }, "{}")] }
+            if row_has(row, "mask") { let (was, bit) = (bits(f.at(values, first)), std.num.parse_i64(of_row(row, "mask")) ?? 0); return [f.write(node, first, "${if on { was | bit } else if was & bit != 0 { was - bit } else { was }}")] }
+            let number = of_row(row, "v") == "yes" && !(f.at(values, first) is .Bool(_))
+            [f.write(node, first, if number { if on { "1" } else { "0" } } else { "$on" })]
+        },
+        "button" => {
+            let c = of_row(row, "cmd").split("/")
+            let payload: Vec<(str, str)> = []
+            if row_has(row, "arg") { let a = of_row(row, "arg").split("="); payload.push((a[0].clone(), a[1].clone())) }
+            if service == "press" { [f.tell(node, c[0], c[1], members_json(payload))] } else { [] }
+        },
+        "number" => {
+            let .Some(x) = v.member("value") else { return [] }
+            let .Some(raw) = write_as(row, x) else { return [] }
+            if service != "set_value" { return [] }
+            if row_has(row, "cmd") { return [f.tell(node, "8", "MoveToLevel", "{\"level\":$raw,\"transitionTime\":null,\"optionsMask\":0,\"optionsOverride\":0}")] }
+            [f.write(node, first, raw)]
+        },
+        "select" => match write_as(row, v.member("option") ?? .None) { .Some(raw) => if service == "select_option" { [f.write(node, first, raw)] } else { [] }, .None => [] },
+        "cover" => {
+            let to = match (v.member(if service == "set_cover_position" { "position" } else { "tilt_position" }) ?? .None).number() { .Some(p) => "${(100 - std.f64.clamp(p, 0.0, 100.0).to_i64()) * 100}", .None => "" }
+            // One that also goes up and down is opened and closed as a whole.
+            if service.ends_with("_cover_tilt") && bits(f.at(values, "258/65532")) & 1 != 0 { return [] }
+            match service {
+                "open_cover" | "open_cover_tilt" => [f.tell(node, "258", "UpOrOpen", "{}")],
+                "close_cover" | "close_cover_tilt" => [f.tell(node, "258", "DownOrClose", "{}")],
+                "stop_cover" | "stop_cover_tilt" => [f.tell(node, "258", "StopMotion", "{}")],
+                "set_cover_position" => if to.is_empty() { [] } else { [f.tell(node, "258", "GoToLiftPercentage", "{\"liftPercent100thsValue\":$to}")] },
+                "set_cover_tilt_position" => if to.is_empty() { [] } else { [f.tell(node, "258", "GoToTiltPercentage", "{\"tiltPercent100thsValue\":$to}")] },
+                _ => [],
+            }
+        },
+        "lock" => {
+            let code = word_at(v, "code")
+            let pin = if code.is_empty() { "{}" } else { "{\"pinCode\":${quote(std.enc.base64_str(std.bytes.of_str(code), .Standard))}}" }
+            let bolt = bits(f.at(values, "257/65532")) & 4096 != 0
+            let name = match service { "lock" => "LockDoor", "unlock" => if bolt { "UnboltDoor" } else { "UnlockDoor" }, "open" => if bolt { "UnlockDoor" } else { "" }, _ => "" }
+            if name.is_empty() { [] } else { [device_command(node, f.end, "257", name, pin, LOCK_PATIENCE)] }
+        },
+        "climate" => f.climate_steps(node, values, service, v),
+        "fan" => f.fan_steps(node, values, service, v),
+        _ => [],
+    }
+}
+
+fn Fixture.light_steps(f: Fixture, node: str, values: Map<str, Val>, service: str, v: Val) -> Vec<Step> {
+    if service == "turn_off" { return [f.tell(node, "6", "Off", "{}")] }
+    if service != "turn_on" { return [] }
+    let modes = f.light_modes(values)
+    let (low, high) = level_range(values, f.end)
+    let base = 0.0
+    if f.at(values, "6/0").truth() { if f.at(values, "8/0").number() is .Some(l) { base = std.f64.round_ties_even((l - low) * 255.0 / (high - low)) } }
+    let level: Option<i64> = .None
+    if number_in(v, "brightness") is .Some(b) { level = .Some(std.f64.clamp(b, 0.0, 255.0).to_i64()) }
+    if number_in(v, "brightness_pct") is .Some(p) { level = .Some(whole_level(255.0 * p / 100.0)) }
+    if number_in(v, "brightness_step") is .Some(s) { level = .Some(whole_level(base + s)) }
+    if number_in(v, "brightness_step_pct") is .Some(s) { level = .Some(whole_level((std.f64.round_ties_even(base / 255.0 * 100.0) + s) / 100.0 * 255.0)) }
+    if level == .Some(0) { return [f.tell(node, "6", "Off", "{}")] }
+    // A slow change is refused by a lamp known not to manage it: the attribute the house shows says so, and the page doesn't offer it.
+    let fade = "\"transitionTime\":${(std.f64.clamp(number_in(v, "transition") ?? 0.0, 0.0, 6553.0) * 10.0).to_i64()}"
+    let either = "$fade,\"optionsMask\":1,\"optionsOverride\":1"
+    // Any way of naming a colour becomes one the lamp knows.
+    let (hs, xy) = (two_parts(v, "hs_color"), two_parts(v, "xy_color"))
+    let warm = number_in(v, "color_temp_kelvin")
+    let rgb: Option<(u8, u8, u8)> = .None
+    let given = as_list(v.member("rgb_color")).map { x => std.f64.clamp(x.number() ?? 0.0, 0.0, 255.0).to_u8() }
+    if given.len() == 3 { rgb = .Some((given[0], given[1], given[2])) }
+    if warm is .Some(k) && !modes.contains("color_temp") { let (r, g, b) = white_at(k.to_i64()); let (hue, sat) = hue_of(r, g, b); rgb = .Some(rgb_of(hue, sat)) }
+    if hs is .Some(p) && !modes.contains("hs") { rgb = .Some(rgb_of(p.0, p.1)); hs = .None }
+    if xy is .Some(p) && !modes.contains("xy") { rgb = .Some(rgb_at(p.0, p.1)); xy = .None }
+    if rgb is .Some(c) {
+        let (as_hs, as_xy) = color_ways(c.0, c.1, c.2)
+        let one = as_list(.Some(read_json(if modes.contains("hs") { as_hs } else { as_xy })))
+        let place = (one[0].number() ?? 0.0, one[1].number() ?? 0.0)
+        if modes.contains("hs") { hs = .Some(place) } else { xy = .Some(place) }
+    }
+    let out: Vec<Step> = []
+    if hs is .Some(p) && modes.contains("hs") { out.push(f.tell(node, "768", "MoveToHueAndSaturation", "{\"hue\":${(p.0 / 360.0 * 254.0).to_i64()},\"saturation\":${(p.1 * 254.0 / 100.0).to_i64()},$either}")) }
+    else if xy is .Some(p) && modes.contains("xy") { out.push(f.tell(node, "768", "MoveToColor", "{\"colorX\":${(p.0 * 65536.0).to_i64()},\"colorY\":${(p.1 * 65536.0).to_i64()},$either}")) }
+    else if warm is .Some(k) && modes.contains("color_temp") && k >= 1.0 { out.push(f.tell(node, "768", "MoveToColorTemperature", "{\"colorTemperatureMireds\":${std.num.min((1000000.0 / k).to_i64(), 65279)},$either}")) }
+    if level is .Some(l) && modes[0] != "onoff" { out.push(f.tell(node, "8", "MoveToLevelWithOnOff", "{\"level\":${std.f64.round_ties_even(l.to_f64() * (high - low) / 255.0 + low).to_i64()},$fade,\"optionsMask\":0,\"optionsOverride\":0}")) }
+    else { out.push(f.tell(node, "6", "On", "{}")) }
+    out
+}
+
+fn mode_number(mode: str) -> Option<i64> { match mode { "off" => .Some(0), "heat_cool" => .Some(1), "cool" => .Some(3), "heat" => .Some(4), "fan_only" => .Some(7), "dry" => .Some(8), _ => .None } }
+fn Fixture.climate_steps(f: Fixture, node: str, values: Map<str, Val>, service: str, v: Val) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let shown = f.climate(values).0
+    match service {
+        "set_hvac_mode" | "turn_off" => if mode_number(if service == "turn_off" { "off" } else { word_at(v, "hvac_mode") }) is .Some(n) { out.push(f.write(node, "513/28", "$n")) },
+        "turn_on" => {
+            if shown != "off" { return [] }
+            if f.is_dark(values) { out.push(f.tell(node, "6", "On", "{}")); if system_mode(f.at(values, "513/28")) != "off" { return out } }
+            let has = bits(f.at(values, "513/65532"))
+            let mode = f.memo.lookup("last") ?? if has & 32 != 0 { "heat_cool" } else if has & 1 != 0 { "heat" } else { "cool" }
+            out.push(f.write(node, "513/28", "${mode_number(mode) ?? 4}"))
+        },
+        "set_temperature" => {
+            let mode = word_at(v, "hvac_mode")
+            if mode_number(mode) is .Some(n) { out.push(f.write(node, "513/28", "$n")) } else { mode = shown }
+            if number_in(v, "temperature") is .Some(t) { out.push(f.write(node, if mode == "cool" { "513/17" } else { "513/18" }, "${std.f64.round_ties_even(t * 100.0).to_i64()}")); return out }
+            if number_in(v, "target_temp_low") is .Some(t) { out.push(f.write(node, "513/18", "${std.f64.round_ties_even(t * 100.0).to_i64()}")) }
+            if number_in(v, "target_temp_high") is .Some(t) { out.push(f.write(node, "513/17", "${std.f64.round_ties_even(t * 100.0).to_i64()}")) }
+        },
+        // Many devices don't say that the preset changed: it is taken as done.
+        "set_preset_mode" => for p in f.preset_names(values) { if p.0 == word_at(v, "preset_mode") { let s = f.tell(node, "513", "SetActivePresetRequest", "{\"presetHandle\":${as_json(p.1)}}"); s.path = "${f.end}/513/78"; s.value = p.1.clone(); out.push(s) } },
+        _ => (),
+    }
+    out
+}
+
+fn Fixture.fan_steps(f: Fixture, node: str, values: Map<str, Val>, service: str, v: Val) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let windy = f.breeze(values).1.ends_with("_wind")
+    let presets = fan_presets(bits(f.at(values, "514/1")), bits(f.at(values, "514/65532")), bits(f.at(values, "514/9")))
+    let percent = number_in(v, "percentage")
+    let preset = word_at(v, "preset_mode")
+    if service == "turn_on" && percent is .None && preset.is_empty() {
+        let (speed, last) = (f.memo.lookup("percent") ?? "", f.memo.lookup("preset") ?? "")
+        if !speed.is_empty() { percent = parse_float(speed) } else if !last.is_empty() { preset = last } else if !presets.is_empty() { preset = presets[0].clone() } else { percent = .Some(50.0) }
+    }
+    let off = service == "turn_off" || service == "set_percentage" && percent == .Some(0.0)
+    match service {
+        "turn_off" | "turn_on" | "set_percentage" | "set_preset_mode" => {
+            if percent is .Some(p) && !off { return [f.write(node, "514/2", "${std.f64.clamp(p, 0.0, 100.0).to_i64()}")] }
+            if !off && !presets.contains(preset) { return [] }
+            if preset.ends_with("_wind") && !off { return [f.write(node, "514/10", if preset == "natural_wind" { "2" } else { "1" })] }
+            if windy { out.push(f.write(node, "514/10", "0")) }
+            out.push(f.write(node, "514/0", if off { "0" } else { match preset { "low" => "1", "medium" => "2", "high" => "3", _ => "5" } }))
+        },
+        "oscillate" => out.push(f.write(node, "514/8", if (v.member("oscillating") ?? .None).truth() { "${bits(f.at(values, "514/7"))}" } else { "0" })),
+        "set_direction" => out.push(f.write(node, "514/11", if word_at(v, "direction") == "reverse" { "1" } else { "0" })),
+        _ => (),
+    }
+    out
+}
+
+// ---- the interface's questions ----
+
+/// What a `matter/…` command of the interface asks of the server; none when it is not one of those we have.
+pub fn matter_ask(kind: str, node: str, v: Val) -> Option<Step> {
+    let ask = match kind {
+        "commission" => ("commission_with_code", "{\"code\":${json_at(v, "code")},\"network_only\":${if v.member("network_only") is .Some(_) { json_at(v, "network_only") } else { "true" }}}"),
+        "commission_on_network" => ("commission_on_network", "{\"setup_pin_code\":${json_at(v, "pin")},\"ip_addr\":${json_at(v, "ip_addr")}}"),
+        "set_thread" => ("set_thread_dataset", "{\"dataset\":${json_at(v, "thread_operation_dataset")}}"),
+        "set_wifi_credentials" => ("set_wifi_credentials", "{\"ssid\":${json_at(v, "network_name")},\"credentials\":${json_at(v, "password")}}"),
+        "open_commissioning_window" => ("open_commissioning_window", "{\"node_id\":$node,\"timeout\":300,\"iteration\":1000,\"option\":1}"),
+        "remove_matter_fabric" => return .Some(device_command(node, 0, "62", "RemoveFabric", "{\"fabricIndex\":${json_at(v, "fabric_index")}}", "")),
+        "interview_node" => ("interview_node", "{\"node_id\":$node}"),
+        "ping_node" => ("ping_node", "{\"node_id\":$node}"),
+        "node_diagnostics" => ("get_node", "{\"node_id\":$node}"),
+        _ => return .None,
+    }
+    .Some(Step { command: ask.0.clone(), args: ask.1.clone() })
+}
+
+fn json_at(v: Val, key: str) -> str { as_json(v.member(key) ?? .None) }
+fn from_base64(v: Val) -> str { if v is .Text(s) { std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch { _ => return s.clone() }) } else { "" } }
+fn part_of(v: Val, key: str) -> Val { v.member(key) ?? .None }
+/// How a node is linked to the network, as the page of a device shows it; its addresses and the names of the makers come after.
+pub fn diagnostics_of(node: Val) -> Vec<Member> {
+    let all = node.member("attributes") ?? .None
+    let (network, kind, name, mac) = ("unknown", "unknown", "", "")
+    for i in as_list(.Some(part_of(all, "0/51/0"))) {
+        if !(i.member("1") ?? .None).truth() { continue }
+        network = match bits(i.member("7") ?? .None) { 1 => "wifi", 2 => "ethernet", 4 => "thread", _ => continue }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(words_of(i.member("4") ?? .None)), .Standard) catch { _ => [] }
+        mac = std.text.join(raw.map { b => std.enc.hex_str([b]) }, ":")
+        break
+    }
+    if network == "thread" {
+        name = words_of(part_of(all, "0/53/2"))
+        if part_of(all, "0/53/2") is .None { name = "" }
+        kind = match bits(part_of(all, "0/53/1")) { 2 => "sleepy_end_device", 5 | 6 => "routing_end_device", 3 | 4 => "end_device", _ => "unknown" }
+    }
+    if network == "wifi" { kind = "end_device" }
+    if (network == "wifi" || network == "unknown") && bits(part_of(all, "0/49/65532")) & 1 != 0 {
+        name = from_base64(part_of(all, "0/49/6"))
+        if name.is_empty() { for n in as_list(.Some(part_of(all, "0/49/1"))) { if name.is_empty() && (n.member("1") ?? .None).truth() { name = from_base64(n.member("0") ?? .None) } } }
+    }
+    if (node.member("is_bridge") ?? .None).truth() { kind = "bridge" }
+    let fabrics: Vec<Val> = []
+    for f in as_list(.Some(part_of(all, "0/62/1"))) { fabrics.push(.Dict([Member { key: "fabric_id", value: f.member("3") ?? .None }, Member { key: "vendor_id", value: f.member("2") ?? .None }, Member { key: "fabric_index", value: f.member("254") ?? .None }, Member { key: "fabric_label", value: f.member("5") ?? .None }, Member { key: "vendor_name", value: .None }])) }
+    [Member { key: "node_id", value: node.member("node_id") ?? .None }, Member { key: "network_type", value: text(network) }, Member { key: "node_type", value: text(kind) }, Member { key: "network_name", value: if name.is_empty() { .None } else { text(name) } },
+        Member { key: "ip_adresses", value: .List([]) }, Member { key: "mac_address", value: if mac.is_empty() { .None } else { text(mac) } }, Member { key: "available", value: node.member("available") ?? .None }, Member { key: "active_fabrics", value: .List(fabrics) }, Member { key: "active_fabric_index", value: part_of(all, "0/62/5") }]
+}
+
+// ---- the line ----
+
+fn Link.ask(mut l: Link, move a: Asking, now: u64) {
+    l.count += 1
+    a.id = l.count
+    a.until = now + (if a.kind == "order" { MATTER_ORDER_PATIENCE } else { MATTER_ASK_PATIENCE }) * SECOND
+    l.tx.push("{\"message_id\":\"${a.id}\",\"command\":${quote(a.step.command)},\"args\":${a.step.args}}")
+    l.awaited.push(move a)
+}
+fn Link.get_node(mut l: Link, id: str, now: u64) {
+    let .Some(k) = l.nodes.remove(id) else { return }
+    let again = !k.asked
+    k.asked = true
+    l.nodes.insert(id.clone(), move k)
+    if again { l.ask(Asking { node: id.clone(), step: Step { command: "get_node", args: "{\"node_id\":$id}" }, kind: "node" }, now) }
+}
+/// Sends the orders whose node is free.
+fn Link.pump(mut l: Link, now: u64) {
+    let left: Vec<Asking> = []
+    let busy: Vec<str> = []
+    for a in l.awaited { if a.kind == "order" { busy.push(a.node.clone()) } }
+    for a in move std.mem.take(mut l.queue) { if busy.contains(a.node) { left.push(move a) } else { busy.push(a.node.clone()); l.ask(move a, now) } }
+    l.queue = move left
+}
+
+/// Tells how an entity is. What an order changed is told as its doing.
+fn Link.tell(mut l: Link, k: Kept, f: Fixture, now: u64) needs { std.sys.Clock } {
+    let caused = now < f.until
+    let none: Vec<(str, str)> = []
+    let (state, more) = if k.there && f.reachable(k.values) { f.shows(k.values, wall() / 1000000000) } else { ("unavailable", none) }
+    l.said.push(.Said { unique: f.unique.clone(), state, more, context: if caused { f.context.clone() } else { "" }, user: if caused { f.user.clone() } else { "" } })
+}
+/// What an entity remembers of what it showed: a fan its last speed, a thermostat its last way of working.
+fn Fixture.recall(mut f: Fixture, values: Map<str, Val>) {
+    let kind = row_kind(MATTER_ROWS[f.row])
+    if kind == "fan" && !f.is_dark(values) {
+        let (_, preset) = f.breeze(values)
+        if !preset.is_empty() { f.memo.insert("preset", preset) }
+        let speed = bits(f.at(values, "514/3"))
+        if speed > 0 && speed != 255 { f.memo.insert("percent", "$speed") }
+    }
+    if kind == "climate" { let mode = system_mode(f.at(values, "513/28")); if mode != "off" { f.memo.insert("last", mode) } }
+}
+
+/// Looks at a whole node again: its entities, and how they are.
+fn Link.settle(mut l: Link, node: Val, now: u64) needs { std.sys.Clock } {
+    let s = shape_of(node, l.fabric)
+    // One that was never read says nothing of what it has.
+    if s.ends.is_empty() { return }
+    let old: Vec<Fixture> = match l.nodes.remove(s.id) { .Some(k) => k.fixtures.clone(), .None => [] }
+    let entrants: Vec<Entrant> = []
+    let fixtures: Vec<Fixture> = []
+    let doubtful: Vec<str> = []
+    for (e, new, sure) in s.discover() {
+        let f = new.clone()
+        let before = old.find_index({ o => o.unique == e.unique })
+        if !sure && before is .None { doubtful.push(e.unique.clone()); continue }
+        if before is .Some(i) { f.memo = old[i].memo.clone(); f.context = old[i].context.clone(); f.user = old[i].user.clone(); f.until = old[i].until; f.lapse = old[i].lapse }
+        // Those Home Assistant puts aside at first are only listed.
+        if !row_has(MATTER_ROWS[e.row], "off") { fixtures.push(f.clone()) }
+        entrants.push(e.clone())
+    }
+    let k = Kept { there: (node.member("available") ?? .None).truth(), values: s.kept(fixtures), fixtures }
+    for f in mut k.fixtures { f.recall(k.values) }
+    l.said.push(.Node { id: s.id.clone(), comers: s.comers(), entrants, doubtful })
+    for f in k.fixtures { l.tell(k, f, now) }
+    l.nodes.insert(s.id.clone(), move k)
+}
+
+/// One attribute changed.
+fn Link.changed(mut l: Link, id: str, path: str, value: Val, now: u64) needs { std.sys.Clock } {
+    let .Some(k) = l.nodes.remove(id) else { return }
+    let known = k.values.contains(path)
+    if known { k.values.insert(path.clone(), value.clone()) }
+    let parts = path.split("/")
+    let own = if parts.len() == 3 { "${parts[1]}/${parts[2]}" } else { "" }
+    if known {
+        let told: Vec<Fixture> = []
+        for f in mut k.fixtures {
+            let row = MATTER_ROWS[f.row]
+            if !(parts[0] == "${f.end}" && follows(row).contains(own)) && !(own == "57/17" && (parts[0] == "${f.end}" || parts[0] == "${f.top}")) { continue }
+            f.recall(k.values)
+            // A lock that says anything has got over what it was asked.
+            let _ = f.memo.remove("doing")
+            f.lapse = 0
+            // A cover says where it goes and where it is one after the other.
+            if row_kind(row) == "cover" { f.lapse = now + SECOND / 10 } else { told.push(f.clone()) }
+        }
+        for f in told { l.tell(k, f, now) }
+    }
+    l.nodes.insert(id.clone(), move k)
+    // What it can do, or what it is made of, changed.
+    if own == "29/0" || own == "29/3" || known && own.ends_with("/65532") { l.get_node(id, now) }
+}
+
+fn switch_event(event: i64, data: Val) -> str { match event { 0 => "switch_latched", 1 => "initial_press", 2 => "long_press", 3 => "short_release", 4 => "long_release", 6 => "multi_press_${int_of(data.member("totalNumberOfPressesCounted") ?? .None) ?? 1}", _ => "" } }
+/// A button was pressed, or a lock says who worked it.
+fn Link.happens(mut l: Link, v: Val, now: u64) needs { std.sys.Clock } {
+    let id = words_of(v.member("node_id") ?? .None)
+    let (end, cluster, event) = (bits(v.member("endpoint_id") ?? .None), bits(v.member("cluster_id") ?? .None), bits(v.member("event_id") ?? .None))
+    let data = v.member("data") ?? .None
+    let .Some(k) = l.nodes.remove(id) else { return }
+    let told: Vec<Fixture> = []
+    for f in mut k.fixtures {
+        let kind = row_kind(MATTER_ROWS[f.row])
+        if f.end.to_i64() != end { continue }
+        if kind == "event" && cluster == 59 {
+            let what = switch_event(event, data)
+            let entry = event_types(bits(f.at(k.values, "59/65532")), bits(f.at(k.values, "59/2")))
+            if !entry.contains(what) { continue }
+            let more: Vec<(str, str)> = [("event_type", quote(what))]
+            for m in as_members(.Some(data.clone())) { more.push((m.key.clone(), as_json(m.value))) }
+            l.said.push(.Said { unique: f.unique.clone(), state: "${iso(wall())[..23].clone()}+00:00", more, context: "", user: "" })
+        }
+        if kind == "lock" && cluster == 257 && event == 2 {
+            let sources = "Unspecified,Manual,Proprietary Remote,Keypad,Auto,Button,Schedule,Remote,RFID,Biometric,Aliro".split(",")
+            let n = int_of(data.member("operationSource") ?? .None) ?? -1
+            f.memo.insert("by", if n >= 0 && n < sources.len().to_i64() { sources[n.to_u64()].clone() } else { "Unknown" })
+            told.push(f.clone())
+        }
+    }
+    for f in told { l.tell(k, f, now) }
+    l.nodes.insert(id, move k)
+}
+
+/// What entities do by themselves after a while.
+fn Link.tick(mut l: Link, now: u64) needs { std.sys.Clock } {
+    for id in l.nodes.keys() {
+        let .Some(k) = l.nodes.remove(id) else { continue }
+        let told: Vec<Fixture> = []
+        for f in mut k.fixtures { if f.lapse > 0 && f.lapse <= now { f.lapse = 0; let _ = f.memo.remove("doing"); told.push(f.clone()) } }
+        for f in told { l.tell(k, f, now) }
+        l.nodes.insert(id.clone(), move k)
+    }
+    let late: Vec<Asking> = []
+    let left: Vec<Asking> = []
+    for a in move std.mem.take(mut l.awaited) { if a.until <= now { late.push(move a) } else { left.push(move a) } }
+    l.awaited = move left
+    for a in late { l.failed(a, "timeout", "the Matter server does not answer", now) }
+}
+fn Link.next(l: Link) -> u64 {
+    let next: u64 = 0
+    for a in l.awaited { if next == 0 || a.until < next { next = a.until } }
+    l.nodes.for_each({ _, k => for f in k.fixtures { if f.lapse > 0 && (next == 0 || f.lapse < next) { next = f.lapse } } })
+    next
+}
+
+/// A step that was refused, or got no answer: the rest of its order is dropped.
+fn Link.failed(mut l: Link, a: Asking, code: str, why: str, now: u64) needs { std.sys.Clock } {
+    if !a.ticket.is_empty() { l.said.push(.Answer { ticket: a.ticket.clone(), code: code.clone(), body: why.clone() }); return }
+    if a.kind == "node" { if l.nodes.remove(a.node) is .Some(k) { k.asked = false; l.nodes.insert(a.node.clone(), move k) } }
+    if a.kind != "order" { l.said.push(.Trouble { what: "matter", why: "${a.step.command}: $why" }); return }
+    l.queue.retain({ q => q.group != a.group })
+    l.said.push(.Trouble { what: a.unique.clone(), why: why.clone() })
+    l.undo(a, now)
+}
+/// A lock no longer does what it was asked.
+fn Link.undo(mut l: Link, a: Asking, now: u64) needs { std.sys.Clock } {
+    let .Some(k) = l.nodes.remove(a.node) else { return }
+    let told: Vec<Fixture> = []
+    for f in mut k.fixtures { if f.unique == a.unique && f.memo.contains("doing") { let _ = f.memo.remove("doing"); f.lapse = 0; told.push(f.clone()) } }
+    for f in told { l.tell(k, f, now) }
+    l.nodes.insert(a.node.clone(), move k)
+}
+
+fn Link.answered(mut l: Link, a: Asking, result: Val, now: u64) needs { std.sys.Clock } {
+    match a.kind {
+        "start" => {
+            let ids: Vec<str> = []
+            for n in as_list(.Some(result.clone())) { ids.push(words_of(n.member("node_id") ?? .None)); l.settle(n, now) }
+            l.said.push(.All { fabric: l.fabric.clone(), ids })
+            l.ready = true
+        },
+        "node" => l.settle(result, now),
+        "order" => {
+            // A write is agreed to even when one of its attributes was refused.
+            for r in as_list(.Some(result.clone())) { let status = bits(r.member("Status") ?? .None); if status != 0 { return l.failed(a, "refused", "the device refuses it (status $status)", now) } }
+            if a.step.path.is_empty() { return }
+            // Those that only learn it later would show the old value meanwhile.
+            if a.step.path.ends_with("/513/28") || a.step.path.ends_with("/513/78") { l.changed(a.node, a.step.path, a.step.value, now) }
+        },
+        "node_diagnostics" => l.ask(Asking { step: Step { command: "get_node_ip_addresses", args: "{\"node_id\":${words_of(result.member("node_id") ?? .None)},\"prefer_cache\":true,\"scoped\":false}", value: .Dict(diagnostics_of(result)) }, ticket: a.ticket.clone(), kind: "addresses" }, now),
+        "addresses" => {
+            let all = as_members(.Some(a.step.value.clone()))
+            put(mut all, "ip_adresses", result.clone())
+            let makers = as_list(a.step.value.member("active_fabrics")).map { f => as_json(f.member("vendor_id") ?? .None) }
+            l.ask(Asking { step: Step { command: "get_vendor_names", args: "{\"filter_vendors\":[${std.text.join(makers, ",")}]}", value: .Dict(all) }, ticket: a.ticket.clone(), kind: "makers" }, now)
+        },
+        "makers" => {
+            let all = as_members(.Some(a.step.value.clone()))
+            let fabrics: Vec<Val> = []
+            for f in as_list(a.step.value.member("active_fabrics")) { let ms = as_members(.Some(f.clone())); put(mut ms, "vendor_name", result.member(words_of(f.member("vendor_id") ?? .None)) ?? .None); fabrics.push(.Dict(ms)) }
+            put(mut all, "active_fabrics", .List(fabrics))
+            l.said.push(.Answer { ticket: a.ticket.clone(), code: "", body: as_json(.Dict(all)) })
+        },
+        // These answer nothing in Home Assistant.
+        _ => l.said.push(.Answer { ticket: a.ticket.clone(), code: "", body: if a.kind == "ping_node" || a.kind == "open_commissioning_window" { as_json(result) } else { "null" } }),
+    }
+}
+
+/// One message of the server.
+fn Link.hear(mut l: Link, words: str, now: u64) needs { std.sys.Clock } {
+    let v = std.json.Value.parse(words) catch { _ => return }
+    if v.get_view("compressed_fabric_id") is .Some(f) && v.get_view("event") is .None {
+        l.fabric = hex16(f.as_u64() ?? 0)
+        l.ask(Asking { step: Step { command: "start_listening", args: "{}" }, kind: "start" }, now)
+        return
+    }
+    if v.get_view("message_id") is .Some(m) {
+        let id = std.num.parse_u64(m.as_str() ?? "") catch { _ => return }
+        let .Some(i) = l.awaited.find_index({ a => a.id == id }) else { return }
+        let a = l.awaited.remove(i) catch { _ => return }
+        if v.get_view("error_code") is .Some(e) { let why = text_at(v, "details"); l.failed(a, e.encode(), if why.is_empty() { "error ${e.encode()}" } else { why }, now) }
+        else { l.answered(a, match v.get_view("result") { .Some(r) => from_json(r), .None => .None }, now) }
+        return
+    }
+    // Before the whole list came, there is nothing to change.
+    let .Some(d) = v.get_view("data") else { return }
+    if !l.ready { return }
+    let data = from_json(d)
+    match text_at(v, "event") {
+        "attribute_updated" => { let p = as_list(.Some(data)); if p.len() == 3 { l.changed(words_of(p[0]), words_of(p[1]), p[2], now) } },
+        "node_added" => l.settle(data, now),
+        "node_updated" => {
+            let id = words_of(data.member("node_id") ?? .None)
+            if (data.member("available") ?? .None).truth() || !l.nodes.contains(id) { l.settle(data, now); return }
+            let .Some(k) = l.nodes.remove(id) else { return }
+            k.there = false
+            for f in k.fixtures { l.tell(k, f, now) }
+            l.nodes.insert(id, move k)
+        },
+        "node_removed" => { let id = words_of(data); let _ = l.nodes.remove(id); l.queue.retain({ q => q.node != id }); l.said.push(.Gone { id }) },
+        "endpoint_added" | "endpoint_removed" => l.get_node(words_of(data.member("node_id") ?? .None), now),
+        "node_event" => l.happens(data, now),
+        _ => (),
+    }
+}
+
+/// What the house asks: an order for an entity, by its unique id, or a question of the interface, whose ticket is in `context`.
+fn Link.take(mut l: Link, o: Order, now: u64) needs { std.sys.Clock } {
+    let v = read_json(o.data)
+    if o.entity == "matter" {
+        let node = o.user.clone()
+        if matter_ask(o.service, node, v) is .Some(step) { l.ask(Asking { step, ticket: o.context.clone(), kind: o.service.clone() }, now) }
+        return
+    }
+    for id in l.nodes.keys() {
+        let .Some(k) = l.nodes.remove(id) else { continue }
+        let told: Vec<Fixture> = []
+        for f in mut k.fixtures {
+            if f.unique != o.entity { continue }
+            let steps = f.steps(id, k.values, o.service, v)
+            if steps.is_empty() { l.said.push(.Trouble { what: f.unique.clone(), why: "can't do that: ${o.service}" }); continue }
+            f.context = o.context.clone()
+            f.user = o.user.clone()
+            f.until = now + 5 * SECOND
+            l.count += 1
+            let group = l.count
+            for s in steps { l.queue.push(Asking { node: id.clone(), step: s.clone(), group, unique: f.unique.clone(), kind: "order" }) }
+            if row_kind(MATTER_ROWS[f.row]) == "lock" {
+                let locked = int_of(f.at(k.values, "257/0")) == .Some(1)
+                if o.service == "open" || locked == (o.service == "unlock") {
+                    f.memo.insert("doing", match o.service { "lock" => "locking", "unlock" => "unlocking", _ => "opening" })
+                    f.lapse = now + (if o.service == "open" && !locked { 5 } else { 30 }) * SECOND
+                    told.push(f.clone())
+                }
+            }
+        }
+        for f in told { l.tell(k, f, now) }
+        l.nodes.insert(id.clone(), move k)
+    }
+}
+
+/// The line is cut: nobody answers for the devices, nor for what was asked.
+fn Link.cut(mut l: Link, now: u64) needs { std.sys.Clock } {
+    l.ready = false
+    l.tx = []
+    let lost = std.mem.take(mut l.awaited)
+    for q in move std.mem.take(mut l.queue) { if !lost.any({ x => x.group == q.group }) { lost.push(move q) } }
+    let orders: Vec<u64> = []
+    for a in lost {
+        if a.ticket.is_empty() && a.kind != "order" || a.kind == "order" && orders.contains(a.group) { continue }
+        orders.push(a.group)
+        l.failed(a, "not_connected", "the Matter server is not there", now)
+    }
+    for id in l.nodes.keys() {
+        let .Some(k) = l.nodes.remove(id) else { continue }
+        k.there = false
+        k.asked = false
+        for f in mut k.fixtures { f.lapse = 0; let _ = f.memo.remove("doing") }
+        for f in k.fixtures { l.tell(k, f, now) }
+        l.nodes.insert(id.clone(), move k)
+    }
+}
+
+/// ws://127.0.0.1:5580/ws -> its host, port and path. The server is on this machine or on the local network: an address, no name.
+pub fn matter_place(url: str) -> Option<(str, u16, str)> {
+    if !url.starts_with("ws://") { return .None }
+    let rest = url[5..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let place = rest[..slash].clone()
+    let colon = place.find(":") ?? place.len()
+    let host = if place[..colon] == "localhost" { "127.0.0.1" } else { place[..colon].clone() }
+    let _ = std.sys.Ipv4Addr.parse(host) catch { _ => return .None }
+    .Some((host, if colon < place.len() { std.num.parse_u64(place[colon + 1..]) catch { _ => return .None } } else { 80 }.to_u16(), if slash < rest.len() { rest[slash..].clone() } else { "/" }))
+}
+
+fn Link.deliver(mut l: Link, words: std.sync.Channel<Word>, bell: std.sys.Waker) {
+    if l.said.is_empty() { return }
+    for w in move std.mem.take(mut l.said) { let _ = words.try_send(move w) }
+    bell.wake()
+}
+
+bundle Matters = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
+const MATTER_KEY: str = "bGFudGVybiBtYXR0ZXIuLg=="
+
+/// Keeps one connection until it ends. False when the house stops.
+fn Link.live(mut l: Link, fd: std.os.Fd, host: str, path: str, orders: std.sync.Receiver<Order>, words: std.sync.Channel<Word>, bell: std.sys.Waker) -> bool needs { Matters } {
+    let slot = std.sync.IoSlot.new()
+    let line: std.sync.WaitSource = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { _ => std.sync.WaitSource.none() }
+    let staying = true
+    let queue = slot.chan(orders)
+    let rx = std.bytes.Bytes.new()
+    let message: Vec<u8> = []
+    let shaken = false
+    let last = std.sys.Clock.now()
+    let pinged = false
+    let ended = !line.is_valid()
+    try { std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $MATTER_KEY\r\n\r\n"))? } catch { _ => ended = true }
+    while !ended {
+        let now = std.sys.Clock.now()
+        // Silence for two minutes, in spite of a ping, means the line is dead.
+        let next = last + (if !shaken { 10 } else if pinged { 120 } else { 55 }) * SECOND
+        if next <= now { if !shaken || pinged { break }; pinged = true; try { std.sys.Net.send(fd, masked(9, []))? } catch { _ => break }; continue }
+        let own = l.next()
+        if own > 0 && own < next { next = own }
+        let got: Option<u32> = std.sync.wait_any(mut slot, [queue.source(), line], .Some(std.sync.wait_clock_ns() + (if next > now { next - now } else { 0 }))) catch { _ => break }
+        now = std.sys.Clock.now()
+        // What was asked is taken at each turn, whichever of the two woke us.
+        while true { match slot.chan_recv(queue) { .Ok(o) => if shaken { l.take(o, now) } else { l.refuse(o) }, .Err(.Closed) => { staying = false; ended = true; break }, .Err(.Empty) => break } }
+        if got == .Some(1) {
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut rx, 262144)? } catch { _ => 0 }
+            if n == 0 { break }
+            last = now
+            pinged = false
+        }
+        if !shaken {
+            let head = std.text.from_utf8_lossy(rx)
+            let end = head.find("\r\n\r\n") catch { _ => continue }
+            if !head.starts_with("HTTP/1.1 101") || !head.contains(accept_key(MATTER_KEY)) { break }
+            rx.consume(end + 4)
+            shaken = true
+        }
+        while !ended {
+            let .Some((opcode, payload, used)) = heard_frame(rx, 67108864) else { break }
+            let whole = rx.len() > 0 && rx.byte(0) & 0x80 != 0
+            rx.consume(used)
+            if opcode == 8 { ended = true; break }
+            if opcode == 9 { try { std.sys.Net.send(fd, masked(10, payload))? } catch { _ => ended = true } }
+            if opcode > 2 { continue }
+            message.append_move(move payload)
+            if whole { let all: Vec<u8> = std.mem.take(mut message); l.hear(std.text.from_utf8_lossy(all), now) }
+        }
+        // A long message leaves no room behind it.
+        if rx.len() == 0 { rx = std.bytes.Bytes.new() }
+        l.tick(now)
+        l.pump(now)
+        for m in move std.mem.take(mut l.tx) { try { std.sys.Net.send(fd, masked(1, std.bytes.of_str(m)))? } catch { _ => ended = true } }
+        l.deliver(words, bell)
+    }
+    if slot.remove_chan(move queue) is .Some(o) { l.refuse(o) }
+    std.sync.IoSlot.close(move slot) catch { _ => () }
+    staying
+}
+fn Link.refuse(mut l: Link, o: Order) { l.said.push(if o.entity == "matter" { Word.Answer { ticket: o.context.clone(), code: "not_connected", body: "the Matter server is not there" } } else { Word.Trouble { what: o.entity.clone(), why: "the Matter server is not there" } }) }
+
+/// One receiver is held from start to end: the channel closes for good with its last one.
+pub fn work_matter(set: Matter, orders: std.sync.Channel<Order>, words: std.sync.Channel<Word>, bell: std.sys.Waker) needs { Matters } { std.sync.Channel.with_receiver(orders, { r => keep_matter(set, r, words, bell) }) }
+fn keep_matter(set: Matter, orders: std.sync.Receiver<Order>, words: std.sync.Channel<Word>, bell: std.sys.Waker) needs { Matters } {
+    let l = Link {}
+    let place = matter_place(set.url)
+    if place is .None && !set.url.is_empty() { l.said.push(.Trouble { what: "matter", why: "not an address it can use: ${set.url}" }); l.deliver(words, bell) }
+    let pause: u64 = 5
+    let due: u64 = 0
+    let missed = false
+    while true {
+        let now = std.sys.Clock.now()
+        // Until it is there, whoever asks is told so.
+        if place is .None || now < due {
+            match move orders.recv_timeout(if place is .None { 3600 * SECOND } else { due - now }) { .Ok(o) => { l.refuse(o); l.deliver(words, bell) }, .Err(.Closed) => return, .Err(.Timeout) => () }
+            continue
+        }
+        let .Some((host, port, path)) = place else { continue }
+        let ip = std.sys.Ipv4Addr.parse(host) catch { _ => return }
+        let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?) } catch { _ => .None }
+        if move fd is .Some(open) {
+            let begun = std.sys.Clock.now()
+            let staying = l.live(open, "$host:$port", path, orders, words, bell)
+            std.sys.Net.close_quiet(move open)
+            let was = l.ready
+            l.cut(std.sys.Clock.now())
+            if !staying { return }
+            if was { pause = 5; missed = false }
+            if was || std.sys.Clock.now() - begun > 60 * SECOND { l.said.push(.Trouble { what: "matter", why: "the server went away" }) }
+            if !was { l.said.push(.Away) }
+        } else if !missed { missed = true; l.said.push(.Trouble { what: "matter", why: "no server at ${set.url}" }); l.said.push(.Away) }
+        l.deliver(words, bell)
+        due = std.sys.Clock.now() + pause * SECOND
+        pause = std.num.min(pause * 2, 60)
+    }
+}

@@ -1,0 +1,260 @@
+- id: volets_fiables
+  alias: Volets - Ouverture/fermeture fiable
+  description: >-
+    Quand un volet (ou un groupe de volets : Volets, Volets Salon) doit s'ouvrir
+    ou se fermer complètement, vérifie qu'il y arrive et renvoie la commande aux
+    volets qui n'ont pas bougé. S'applique à toutes les sources (dashboards,
+    HomeKit/Siri, automatisations). Une nouvelle demande, un stop ou une position
+    intermédiaire sur un volet arrête les essais pour ce volet. Les relances
+    portent le marqueur inerte label_id: none et ne sont pas retraitées.
+  mode: parallel
+  max: 30
+  triggers:
+    - trigger: event
+      event_type: call_service
+      event_data:
+        domain: cover
+  variables:
+    managed:
+      # - cover.z  # module HS (reachable=False) - a remettre apres reparation
+      - cover.a
+      - cover.b
+      - cover.c
+      - cover.d
+      - cover.e
+    names_map:
+      cover.z: Z
+      cover.a: A
+      cover.b: B
+      cover.c: C
+      cover.d: D
+      cover.e: E
+    service_data: "{{ trigger.event.data.service_data }}"
+    # Seuls les volets nommés explicitement : quand on vise un groupe, HA relaie
+    # la commande à chaque volet dans un événement suivant, qui sera traité à son tour.
+    leaves: >-
+      {% set ids = service_data.entity_id | default([]) %}
+      {{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}
+    target: >-
+      {%- set svc = trigger.event.data.service -%}
+      {%- set pos = service_data.position | default(none) -%}
+      {%- if svc == 'open_cover' -%}100
+      {%- elif svc == 'close_cover' -%}0
+      {%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}
+      {%- else -%}none{%- endif -%}
+    from_retry: "{{ service_data.label_id | default('') == 'none' }}"
+  conditions:
+    - condition: template
+      value_template: "{{ leaves | count > 0 and not from_retry }}"
+  actions:
+    # Prévient les essais en cours sur ces volets qu'une nouvelle demande les remplace.
+    - event: volets_fiables_demande
+      event_data:
+        entities: "{{ leaves }}"
+        run: "{{ context.id }}"
+    - condition: template
+      value_template: "{{ target != 'none' }}"
+    - variables:
+        target: "{{ target | int }}"
+        pending: "{{ leaves }}"
+        start_positions: "{{ leaves | map('state_attr', 'current_position') | map('int', -1) | list }}"
+        retried: []
+        last_sent: "{{ as_timestamp(now()) }}"
+        action_word: "{{ 'fermer' if target | int == 0 else 'ouvrir' }}"
+        # Le soir, un volet resté ouvert est le cas gênant : on insiste plus longtemps.
+        max_minutes: "{{ 60 if target | int == 0 and is_state('sun.sun', 'below_horizon') else 20 }}"
+        deadline: "{{ as_timestamp(now()) + max_minutes | int * 0.5 }}"
+    - repeat:
+        until: "{{ pending | count == 0 }}"
+        sequence:
+          - wait_for_trigger:
+              - trigger: event
+                event_type: volets_fiables_demande
+              - trigger: template
+                value_template: "{{ pending | reject('is_state_attr', 'current_position', target) | list | count == 0 }}"
+            timeout: "{{ [2 * repeat.index, 6] | min }}"
+            continue_on_timeout: true
+          # Une autre demande sur certains de ces volets : on les lui laisse.
+          - if: "{{ wait.trigger is not none and wait.trigger.event is defined and wait.trigger.event.data.run != context.id }}"
+            then:
+              - variables:
+                  pending: "{{ pending | reject('in', wait.trigger.event.data.entities) | list }}"
+          - variables:
+              reached: "{{ pending | select('is_state_attr', 'current_position', target) | list }}"
+              moving: "{{ pending | select('is_state', ['opening', 'closing']) | list }}"
+              # A bougé puis s'est arrêté ailleurs : quelqu'un est intervenu
+              # (télécommande, app Velux…) ; on respecte cette action.
+              moved_elsewhere: >-
+                {% set ns = namespace(l=[]) %}
+                {% for e in pending if e not in reached and e not in moving %}
+                  {% set p = state_attr(e, 'current_position') | int(-1) %}
+                  {% set s = start_positions[leaves.index(e)] %}
+                  {% if p != -1 and s != -1 and p != s %}{% set ns.l = ns.l + [e] %}{% endif %}
+                {% endfor %}
+                {{ ns.l }}
+          - repeat:
+              for_each: "{{ reached | select('in', retried) | list }}"
+              sequence:
+                - action: logbook.log
+                  data:
+                    name: Volets fiables
+                    entity_id: "{{ repeat.item }}"
+                    message: "a fini par {{ 'se fermer' if target == 0 else 's’ouvrir' }} après une ou plusieurs nouvelles tentatives"
+          - repeat:
+              for_each: "{{ moved_elsewhere }}"
+              sequence:
+                - action: logbook.log
+                  data:
+                    name: Volets fiables
+                    entity_id: "{{ repeat.item }}"
+                    message: "arrêté à {{ state_attr(repeat.item, 'current_position') }} % par une autre action, pas de nouvelle tentative"
+          - variables:
+              pending: "{{ pending | reject('in', reached + moved_elsewhere) | list }}"
+          - if: "{{ pending | count > 0 and as_timestamp(now()) >= deadline | float }}"
+            then:
+              - repeat:
+                  for_each: "{{ pending }}"
+                  sequence:
+                    - action: logbook.log
+                      data:
+                        name: Volets fiables
+                        entity_id: "{{ repeat.item }}"
+                        message: "n'a pas pu {{ action_word }} après {{ max_minutes }} min d'essais"
+              - variables:
+                  names: "{% set ns = namespace(l=[]) %}{% for e in pending %}{% set ns.l = ns.l + [names_map[e]] %}{% endfor %}{{ ns.l | join(', ') }}"
+                  message: "Impossible de {{ action_word }} : {{ names }} (après {{ max_minutes }} minutes d'essais)."
+              - action: persistent_notification.create
+                data:
+                  notification_id: volets_fiables
+                  title: Volets récalcitrants
+                  message: "{{ message }}"
+              # Prévient la personne qui a fait la demande, ou les deux téléphones sinon.
+              - repeat:
+                  for_each: >-
+                    {{ {'u1': ['mobile_app_un'],
+                        'u2': ['mobile_app_deux']}
+                       .get(trigger.event.context.user_id or '', ['mobile_app_un', 'mobile_app_deux']) }}
+                  sequence:
+                    - action: "notify.{{ repeat.item }}"
+                      continue_on_error: true
+                      data:
+                        title: Volets récalcitrants
+                        message: "{{ message }}"
+              - stop: Abandon après délai maximum
+          # Ceux qui n'ont pas bougé : on renvoie la commande (pas plus d'une fois toutes les 45 s).
+          - variables:
+              resend: "{{ pending | reject('in', moving) | list }}"
+          - if: "{{ resend | count > 0 and as_timestamp(now()) - last_sent | float >= 1.5 }}"
+            then:
+              - repeat:
+                  for_each: "{{ resend }}"
+                  sequence:
+                    - action: logbook.log
+                      data:
+                        name: Volets fiables
+                        entity_id: "{{ repeat.item }}"
+                        message: "toujours pas {{ 'fermé' if target == 0 else 'ouvert' }} ({{ state_attr(repeat.item, 'current_position') }} %), nouvelle tentative"
+              - action: cover.set_cover_position
+                continue_on_error: true
+                target:
+                  entity_id: "{{ resend }}"
+                  # Marqueur inerte qui identifie nos relances.
+                  label_id: "none"
+                data:
+                  position: "{{ target }}"
+              - variables:
+                  last_sent: "{{ as_timestamp(now()) }}"
+                  retried: "{{ (retried + resend) | unique | list }}"
+
+- id: langue
+  alias: Langue
+  mode: queued
+  triggers:
+    - {trigger: event, event_type: essai, event_data: {quoi: langue}, id: ev}
+    - {trigger: state, entity_id: input_x.t, to: 'on', id: st}
+  variables:
+    n: 1
+  actions:
+    - variables: {n: "{{ n + 1 }}", neuf: haut}
+    - event: dit
+      event_data: {t: "{{ trigger.id }}", p: "{{ trigger.platform }}", n: "{{ n }}"}
+    - if: "{{ true }}"
+      then:
+        - variables: {n: 50, dedans: 1}
+        - event: dit
+          event_data: {n: "{{ n }}", dedans: "{{ dedans }}"}
+    - event: dit
+      event_data: {n: "{{ n }}", dedans: "{{ dedans is defined }}"}
+    - repeat:
+        count: 3
+        sequence:
+          - variables: {somme: "{{ somme | default(0) + repeat.index }}"}
+          - condition: template
+            value_template: "{{ repeat.index != 2 }}"
+          - event: dit
+            event_data: {i: "{{ repeat.index }}", f: "{{ repeat.first }}", l: "{{ repeat.last }}", somme: "{{ somme }}"}
+    - repeat:
+        while: "{{ repeat.index < 3 }}"
+        sequence:
+          - event: dit
+            event_data: {w: "{{ repeat.index }}", d: "{{ repeat.last is defined }}"}
+          - delay: 0.2
+    - choose:
+        - conditions: "{{ n == 1 }}"
+          sequence: [{event: dit, event_data: {c: 1}}]
+        - conditions:
+            - "{{ n == 50 }}"
+            - condition: or
+              conditions: ["{{ false }}", {condition: state, entity_id: cover.a, state: ['x', 'open']}]
+          sequence: [{event: dit, event_data: {c: 2}}]
+      default: [{event: dit, event_data: {c: 3}}]
+    - wait_template: "{{ is_state('input_x.u', 'on') }}"
+      timeout: "00:00:01"
+    - event: dit
+      event_data: {fini: "{{ wait.completed }}", reste: "{{ wait.remaining > 0 }}"}
+    - wait_for_trigger: [{trigger: state, entity_id: input_x.u, from: 'off', to: 'on'}]
+      timeout: {seconds: 3}
+    - event: dit
+      event_data: {par: "{{ wait.trigger.to_state.state if wait.trigger else 'personne' }}"}
+    - if:
+        - condition: numeric_state
+          entity_id: cover.a
+          attribute: current_position
+          above: 50
+      then: [{event: dit, event_data: {haut: true}}]
+      else: [{event: dit, event_data: {haut: false}}]
+    - sequence:
+        - condition: "{{ false }}"
+        - event: jamais
+    - event: dit
+      event_data: {apres: "condition"}
+    - action: logbook.log
+      data: {name: Essai, message: "{{ [1, 'a'] }}", entity_id: cover.a}
+    - action: cover.stop_cover
+      target: {entity_id: cover.a}
+    - action: nexiste.pas
+      continue_on_error: true
+    - event: dit
+      event_data: {apres: "erreur"}
+    - if: "{{ trigger.id == 'st' }}"
+      then: [{stop: assez}]
+    - event: dit
+      event_data: {fin: "{{ n }}", vide: "{{ rien }}", liste: ["{{ n }}", "x{{ n }}"]}
+- id: unique
+  alias: Unique
+  triggers: [{trigger: event, event_type: essai, event_data: {quoi: unique}}]
+  actions: [{delay: 1}, {event: dit, event_data: {unique: 1}}]
+- id: reprend
+  alias: Reprend
+  mode: restart
+  triggers: [{trigger: event, event_type: essai, event_data: {quoi: reprend}}]
+  conditions: ["{{ trigger.event.data.n > 0 }}"]
+  actions: [{delay: {milliseconds: 800}}, {event: dit, event_data: {reprend: "{{ trigger.event.data.n }}"}}]
+- id: modele
+  alias: Modele
+  triggers: [{trigger: template, value_template: "{{ state_attr('cover.b', 'current_position') | int(0) < 10 }}"}]
+  actions: [{event: dit, event_data: {modele: 1}}, {wait_for_trigger: [{trigger: event, event_type: jamais_vu}], timeout: 0.5, continue_on_timeout: false}, {event: jamais}]
+- id: soi
+  alias: Soi
+  triggers: [{trigger: event, event_type: essai, event_data: {quoi: soi}}]
+  actions: [{event: echo, event_data: {}}, {wait_for_trigger: [{trigger: event, event_type: echo}], timeout: 0.6}, {event: dit, event_data: {soi: "{{ wait.trigger is none }}"}}]

@@ -1,0 +1,364 @@
+/// The Velux shutters and their sensors, through Velux's own service: nothing in the house answers for them.
+/// `work_covers` asks and orders; `hear_covers` keeps a WebSocket open, where the service says at once when a shutter moves.
+namespace lava
+
+/// `entities`: by the identity Velux gives what they show ("532a..", "<home>:<room>_co2", "0a:.._battery").
+/// Without `password` nor `refresh`, the token is borrowed: it is used until it ends, and never renewed.
+@derive(std.Json)
+pub struct Blinds { client: str = "", client_secret: str = "", user: str = "", password: str = "", access: str = "", refresh: str = "", expires: i64 = 0, entities: Map<str, str> = Map.new() }
+
+@derive(std.Json)
+struct Pass { access: str = "", refresh: str = "", expires: i64 = 0 }
+
+const VELUX: str = "https://app.velux-active.com"
+const NETATMO: str = "https://api.netatmo.com"
+const VELUX_APP: str = "791304000"
+const COVER_ROUND: u64 = 30000000000
+
+/// What is known of one shutter. `aim`: where it was last sent, until it gets there.
+struct Blind { name: str = "", bridge: str = "", at: i64 = -1, to: i64 = -1, aim: i64 = -1, heard: i64 = 0 }
+
+struct Shed { pass: Pass, home: str = "", blinds: Map<str, Blind> = Map.new(), bridges: Map<str, str> = Map.new(), chosen: Map<str, str> = Map.new(), chosen_at: u64 = 0, missed: u64 = 0, trouble: str = "" }
+
+bundle Sheds = { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random }
+
+fn Blind.way(b: Blind) -> str {
+    for to in [b.to, b.aim] { if b.at >= 0 && to >= 0 && b.at != to { return if to > b.at { "opening" } else { "closing" } } }
+    ""
+}
+fn Blind.report(b: Blind, entity: str) -> Report {
+    if b.at < 0 { return Report { entity: entity.clone(), state: "unknown", more: [("is_closed", "null"), ("current_position", "")] } }
+    let way = b.way()
+    Report { entity: entity.clone(), state: if !way.is_empty() { way } else if b.at == 0 { "closed" } else { "open" }, more: [("is_closed", "${b.at == 0}"), ("current_position", "${b.at}")] }
+}
+/// Where the service says it is. What we asked is forgotten once it is there, or once the service speaks of a move itself.
+fn Blind.take(mut b: Blind, v: Val) {
+    if (v.member("current_position") ?? .None).number() is .Some(x) { b.at = x.to_i64() }
+    if (v.member("target_position") ?? .None).number() is .Some(x) { b.to = x.to_i64() }
+    if b.at >= 0 && (b.to >= 0 && b.at != b.to || b.at == b.aim) { b.aim = -1 }
+}
+
+/// A token that still holds; renewed when it must be, or taken with the password when `fresh`. False: none to be had.
+fn Shed.enter(mut s: Shed, b: Blinds, dir: str, fresh: bool) -> bool needs { Sheds } {
+    let now = wall() / 1000000000
+    if !fresh && !s.pass.access.is_empty() && now < s.pass.expires - 60 { return true }
+    if b.password.is_empty() { return false }
+    let common = "client_id=${web_quote(b.client)}&client_secret=${web_quote(b.client_secret)}&app_version=$VELUX_APP"
+    let ways: Vec<str> = []
+    if !fresh && !s.pass.refresh.is_empty() { ways.push("$common&grant_type=refresh_token&refresh_token=${web_quote(s.pass.refresh)}") }
+    ways.push("$common&grant_type=password&username=${web_quote(b.user)}&password=${web_quote(b.password)}&scope=velux_scopes&user_prefix=velux")
+    for w in ways {
+        let got = fetch([Errand { key: "", url: "$NETATMO/oauth2/token", method: "POST", body: w.clone() }], "")
+        let v = read_json(got[0].body)
+        let access = word_at(v, "access_token")
+        if access.is_empty() {
+            s.trouble = "Velux gives no token (${got[0].status} ${word_at(v, "error")})"
+            // Only a refusal is worth trying otherwise.
+            if got[0].status != 400 && got[0].status != 401 { return false }
+            continue
+        }
+        let lasts = ((v.member("expires_in") ?? v.member("expire_in") ?? .None).number() ?? 10800.0).to_i64()
+        s.pass = Pass { access, refresh: word_at(v, "refresh_token"), expires: now + lasts }
+        std.sys.Fs.write_durable("$dir/velux.json", std.bytes.of_str(std.json.encode(s.pass)), .Stable) catch { _ => s.trouble = "velux.json can't be written" }
+        return true
+    }
+    false
+}
+
+/// Asks Velux; none when it refuses. An old token is changed once.
+fn Shed.ask(mut s: Shed, b: Blinds, dir: str, url: str, method: str, kind: str, body: str) -> Option<Val> needs { Sheds } {
+    for turn in 0..2u64 {
+        if !s.enter(b, dir, turn == 1) { return .None }
+        let heads: Vec<str> = ["Authorization: Bearer ${s.pass.access}"]
+        if !kind.is_empty() { heads.push("Content-Type: $kind") }
+        let got = fetch([Errand { key: "", url: url.clone(), method: method.clone(), heads, body: body.clone() }], "")
+        let v = read_json(got[0].body)
+        if got[0].status == 200 { return .Some(v) }
+        s.trouble = if got[0].status == 0 { "Velux does not answer" } else { "Velux refuses (${got[0].status})" }
+        let why = got[0].body.lower()
+        if !(got[0].status == 403 && why.contains("access token")) && !why.contains("invalid access token") { return .None }
+    }
+    .None
+}
+/// A value of a form.
+fn web_quote(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) { if b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '.' || b == '_' { out = "$out${std.text.from_utf8_lossy([b])}" } else { out = "$out%${hex_of([b])}" } }
+    out
+}
+fn errors_of(v: Val) -> Vec<Val> { as_list((v.member("body") ?? .None).member("errors")) }
+
+/// Everything Velux knows, as reports; empty when it does not answer.
+fn Shed.read(mut s: Shed, b: Blinds, dir: str, zone: time.TimeZone) -> Vec<Report> needs { Sheds } {
+    let form = "application/x-www-form-urlencoded"
+    if s.home.is_empty() {
+        let .Some(v) = s.ask(b, dir, "$NETATMO/api/homesdata", "POST", form, "app_type=app_velux") else { return [] }
+        for h in as_list((v.member("body") ?? .None).member("homes")) {
+            let all = as_list(h.member("modules"))
+            if all.is_empty() || !s.home.is_empty() { continue }
+            s.home = word_at(h, "id")
+            for m in all {
+                let id = word_at(m, "id")
+                s.bridges.insert(id.clone(), word_at(m, "bridge"))
+                if word_at(m, "type") == "NXO" { s.blinds.insert(id, Blind { name: word_at(m, "name"), bridge: word_at(m, "bridge") }) }
+            }
+        }
+        if s.home.is_empty() { return [] }
+    }
+    let .Some(v) = s.ask(b, dir, "$NETATMO/api/homestatus", "POST", form, "home_id=${s.home}") else { return [] }
+    let home = (v.member("body") ?? .None).member("home") ?? .None
+    let modules = as_list(home.member("modules"))
+    let wrong = errors_of(v)
+    if modules.is_empty() && wrong.is_empty() { s.trouble = "Velux sends an empty home"; return [] }
+    let said: Vec<Report> = []
+    let seen: Map<str, bool> = Map.new()
+    for m in modules {
+        let id = word_at(m, "id")
+        let kind = word_at(m, "type")
+        if kind == "NXO" { if s.blinds.lookup(id) is .Some(found) { let x = found.clone(); x.take(m); s.blinds.insert(id.clone(), move x) } }
+        if kind == "NXS" || kind == "NXD" {
+            if b.entities.lookup("${id}_battery") is .Some(e) {
+                let more: Vec<(str, str)> = []
+                for k in ["battery_level", "battery_state", "last_seen", "reachable", "rf_state", "rf_strength"] { if m.member(k) is .Some(x) { more.push((k.clone(), x.json(zone))) } }
+                said.push(Report { entity: e.clone(), state: if m.member("battery_percent") is .Some(x) { x.show(zone) } else { "unknown" }, more })
+                seen.insert(e.clone(), true)
+            }
+        }
+        if kind == "NXG" { if b.entities.lookup("${id}_connectivity") is .Some(e) { said.push(Report { entity: e.clone(), state: "on" }); seen.insert(e.clone(), true) } }
+    }
+    for x in wrong { if (x.member("code") ?? .None).number() == .Some(6.0) { if b.entities.lookup("${word_at(x, "id")}_connectivity") is .Some(e) { if !seen.contains(e) { said.push(Report { entity: e.clone(), state: "off" }); seen.insert(e.clone(), true) } } } }
+    for r in as_list(home.member("rooms")) {
+        let more: Vec<(str, str)> = []
+        for k in ["algo_status", "auto_close_ts", "min_comfort_humidity", "max_comfort_humidity", "max_comfort_co2"] { if r.member(k) is .Some(x) { more.push((k.clone(), x.json(zone))) } }
+        for k in ["min_comfort_temperature", "max_comfort_temperature"] { if (r.member(k) ?? .None).number() is .Some(x) { more.push(("${k}_celsius", show_float(x / 10.0))) } }
+        for k in ["temperature", "co2", "humidity", "air_quality", "lux"] {
+            let .Some(e) = b.entities.lookup("${s.home}:${word_at(r, "id")}_$k") else { continue }
+            let .Some(x) = (r.member(k) ?? .None).number() else { continue }
+            said.push(Report { entity: e.clone(), state: match k { "temperature" => show_float(x / 10.0), "lux" => show_float(x * 10.764), _ => (r.member(k) ?? .None).show(zone) }, more: more.clone() })
+            seen.insert(e.clone(), true)
+        }
+    }
+    // What the sensors steer is a setting: asked every quarter of an hour.
+    if s.chosen_at <= std.sys.Clock.now() {
+        if s.ask(b, dir, "$VELUX/syncapi/v1/getconfigs?home_id=${s.home}", "GET", "", "") is .Some(c) {
+            for m in as_list(((c.member("body") ?? .None).member("home") ?? .None).member("modules")) { let w = word_at(m, "controlled_openers"); if !w.is_empty() { s.chosen.insert(word_at(m, "id"), w) } }
+            s.chosen_at = std.sys.Clock.now() + 900000000000
+        }
+    }
+    b.entities.for_each({ k, e =>
+        if s.blinds.lookup(k) is .Some(x) { said.push(x.report(e)) }
+        else if k.ends_with("_identify") { said.push(Report { entity: e.clone(), state: "back" }) }
+        else if k.ends_with("_controlled_openers") { said.push(Report { entity: e.clone(), state: s.chosen.lookup(k[..k.len() - 19]) ?? "unavailable" }) }
+        else if !seen.contains(e) { said.push(Report { entity: e.clone(), state: if k.ends_with("_connectivity") { "unknown" } else { "unavailable" } }) }
+    })
+    said
+}
+
+/// What the service says by itself of the shutters. Older news than what is known is dropped.
+fn Shed.hear(mut s: Shed, b: Blinds, news: str, mut said: Vec<Report>) {
+    let v = read_json(news)
+    let home = v.member("home") ?? .None
+    if word_at(home, "id") != s.home { return }
+    for m in as_list(home.member("modules")) {
+        let id = word_at(m, "id")
+        let .Some(found) = s.blinds.lookup(id) else { continue }
+        let x = found.clone()
+        let when = ((m.member("last_seen") ?? v.member("timestamp") ?? .None).number() ?? 0.0).to_i64()
+        if when > 0 && when < x.heard { continue }
+        if when > 0 { x.heard = when }
+        x.take(m)
+        if b.entities.lookup(id) is .Some(e) { said.push(x.report(e)) }
+        s.blinds.insert(id, move x)
+    }
+}
+
+/// Carries out the orders that came together: the shutters among them are told in one message, so that they leave together.
+fn Shed.obey(mut s: Shed, b: Blinds, dir: str, zone: str, orders: Vec<Order>, mut said: Vec<Report>) needs { Sheds } {
+    let moves: Vec<(Order, str, i64)> = []
+    for o in orders {
+        let key = ""
+        b.entities.for_each({ k, e => if e == o.entity { key = k.clone() } })
+        if key.is_empty() { continue }
+        if s.home.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: "Velux has not answered yet" }); continue }
+        if key.ends_with("_identify") && o.service == "press" {
+            let id = key[..key.len() - 9].clone()
+            let bridge = s.bridges.lookup(id) ?? ""
+            let more = if bridge.is_empty() { "" } else { ",\"bridge\":${quote(bridge)}" }
+            let got = s.ask(b, dir, "$VELUX/syncapi/v1/setstate", "POST", "application/json", "{\"app_type\":\"app_velux\",\"app_version\":\"$VELUX_APP\",\"home\":{\"id\":${quote(s.home)},\"timezone\":${quote(zone)},\"modules\":[{\"id\":${quote(id)},\"identify\":true$more}]}}")
+            if got is .Some(v) { if errors_of(v).is_empty() { continue } }
+            said.push(Report { entity: o.entity.clone(), state: "", trouble: "Identify command failed" })
+            continue
+        }
+        if key.ends_with("_controlled_openers") && o.service == "select_option" {
+            let to = word_at(read_json(o.data), "option")
+            let id = key[..key.len() - 19].clone()
+            if !["windows", "external_covers"][..].to_vec().contains(to) { said.push(Report { entity: o.entity.clone(), state: "", trouble: "no such choice: $to" }); continue }
+            let got = s.ask(b, dir, "$VELUX/syncapi/v1/setconfigs", "POST", "application/json", "{\"home_id\":${quote(s.home)},\"home\":{\"modules\":[{\"id\":${quote(id)},\"bridge\":${quote(s.bridges.lookup(id) ?? "")},\"controlled_openers\":${quote(to)}}]}}")
+            if got is .Some(v) { if errors_of(v).is_empty() && word_at(v, "status") == "ok" {
+                s.chosen.insert(id, to.clone())
+                said.push(Report { entity: o.entity.clone(), state: to, context: o.context.clone(), user: o.user.clone() })
+                continue
+            } }
+            said.push(Report { entity: o.entity.clone(), state: "", trouble: "Failed to update controlled products" })
+            continue
+        }
+        let to: i64 = match o.service {
+            "open_cover" => 100, "close_cover" => 0, "stop_cover" => -1,
+            "set_cover_position" => match (read_json(o.data).member("position") ?? .None).number() { .Some(x) => std.num.clamp(x, 0.0, 100.0).to_i64(), .None => continue },
+            _ => continue,
+        }
+        // The last word on a shutter is the one that counts.
+        moves.retain({ m => m.1 != key })
+        moves.push((o.clone(), key, to))
+    }
+    if moves.is_empty() { return }
+    let list = ""
+    for m in moves { list = "$list${if list.is_empty() { "" } else { "," }}{\"id\":${quote(m.1)},\"target_position\":${m.2},\"bridge\":${quote(s.bridges.lookup(m.1) ?? "")}}" }
+    let got = s.ask(b, dir, "$NETATMO/api/setstate", "POST", "application/json", "{\"home\":{\"id\":${quote(s.home)},\"modules\":[$list]}}")
+    let taken = false
+    if got is .Some(v) { taken = word_at(v, "status") == "ok" && errors_of(v).is_empty() }
+    for m in moves {
+        let x = (s.blinds.lookup(m.1) ?? Blind {}).clone()
+        if !taken { said.push(Report { entity: m.0.entity.clone(), state: "", trouble: "Could not ${if m.2 < 0 { "stop cover" } else { "set cover position to ${m.2}%" }} for ${x.name}: ${if got is .None { s.trouble.clone() } else { "VELUX did not accept the command" }}" }); continue }
+        x.aim = if m.2 == x.at { -1 } else { m.2 }
+        let r = x.report(m.0.entity)
+        r.context = m.0.context.clone()
+        r.user = m.0.user.clone()
+        said.push(r)
+        s.blinds.insert(m.1.clone(), move x)
+    }
+}
+
+pub fn work_covers(b: Blinds, dir: str, zone: time.TimeZone, zone_name: str, orders: std.sync.Channel<Order>, passes: std.sync.Channel<str>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Sheds } {
+    defer std.sync.Channel.close(passes)
+    let s = Shed { pass: Pass { access: b.access.clone(), refresh: b.refresh.clone(), expires: b.expires } }
+    // The last token we got ourselves is newer than the one the settings hold.
+    let kept: Option<Pass> = try { .Some(std.json.decode<Pass>(std.sys.Fs.read_text("$dir/velux.json")?)?) } catch { _ => .None }
+    if kept is .Some(p) { if p.expires > s.pass.expires { s.pass = p.clone() } }
+    let due: u64 = 0
+    let quick: u64 = 0
+    let told = ""
+    let down = true
+    while true {
+        let now = std.sys.Clock.now()
+        let first: Option<Order> = .None
+        match move orders.recv_timeout(if due > now { due - now } else { 0 }) { .Ok(o) => first = .Some(o.clone()), .Err(.Closed) => return, .Err(.Timeout) => () }
+        if b.entities.len() == 0 { due = now + 3600000000000; continue }
+        let said: Vec<Report> = []
+        if first is .Some(o) {
+            let all: Vec<Order> = []
+            if o.entity == "velux" { s.hear(b, o.data, mut said) } else { all.push(o.clone()) }
+            // What comes in the same breath, as for a group, goes together.
+            while !all.is_empty() {
+                match move orders.recv_timeout(40000000) { .Ok(next) => if next.entity == "velux" { s.hear(b, next.data, mut said) } else { all.push(next.clone()) }, .Err(.Closed) => return, .Err(.Timeout) => break }
+            }
+            let before = said.len()
+            if !all.is_empty() { s.obey(b, dir, zone_name, all, mut said) }
+            if said.len() > before { quick = std.sys.Clock.now() + 45000000000; due = 0 }
+        } else {
+            said = s.read(b, dir, zone)
+            let after = std.sys.Clock.now()
+            due = after + if after < quick { COVER_ROUND / 2 } else { COVER_ROUND }
+            if said.is_empty() {
+                s.missed += 1
+                // One answer missed says nothing.
+                if s.missed == 3 && !down || s.missed == 1 && down {
+                    let first_of = true
+                    b.entities.for_each({ _, e => said.push(Report { entity: e.clone(), state: "unavailable", trouble: if first_of { s.trouble.clone() } else { "" } }); first_of = false })
+                    down = true
+                }
+            } else { s.missed = 0; down = false }
+            if s.pass.access != told { told = s.pass.access.clone(); let _ = passes.try_send(told.clone()) }
+        }
+        let any = !said.is_empty()
+        for r in move said { let _ = reports.try_send(move r) }
+        if any { bell.wake() }
+    }
+}
+
+/// A frame as a client sends it: masked. Nothing here is secret from the one who reads it, so the mask is plain.
+fn masked(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x80 | opcode]
+    let n = payload.len()
+    if n < 126 { out.push(0x80 | n.to_u8()) } else { out.push(0xfe); out.push((n >> 8).to_u8()); out.push((n & 255).to_u8()) }
+    for _ in 0..4u64 { out.push(0) }
+    for i in 0..n { out.push(payload[i]) }
+    out
+}
+/// The first whole frame a server sent: its opcode, what it holds, and its length; none while it is not all there. One longer than `most` ends the talk.
+fn heard_frame(rx: [u8], most: u64 = 4000000) -> Option<(u8, Vec<u8>, u64)> {
+    if rx.len() < 2 { return .None }
+    let size = (rx[1] & 0x7f).to_u64()
+    let at: u64 = 2
+    let more: u64 = if size == 126 { 2 } else if size == 127 { 8 } else { 0 }
+    if rx.len() < at + more { return .None }
+    if more > 0 { size = 0; for i in 0..more { size = (size & 0xffffffffff) * 256 + rx[at + i].to_u64() }; at += more }
+    if size > most { return .Some((8, [], rx.len())) }
+    if rx.len() < at + size { return .None }
+    .Some((rx[0] & 0x0f, rx[at..at + size].to_vec(), at + size))
+}
+
+/// Keeps the WebSocket open and passes on what comes from it. openssl does the TLS: Blood's own is unaudited.
+pub fn hear_covers(passes: std.sync.Channel<str>, orders: std.sync.Channel<Order>) needs { std.sys.Process, std.sys.Clock } {
+    let pass = ""
+    let pause: u64 = 5
+    let host = "app.velux-active.com"
+    while true {
+        // A new token serves for the next connection; the one that is open stays.
+        match move passes.recv_timeout(if pass.is_empty() { 3600000000000 } else { pause * 1000000000 }) { .Ok(p) => { let had = !pass.is_empty(); pass = p.clone(); if had { continue } }, .Err(.Closed) => return, .Err(.Timeout) => () }
+        if pass.is_empty() { continue }
+        pause = std.num.min(pause * 2, 300)
+        let argv: Vec<str> = ["openssl", "s_client", "-quiet", "-no_ign_eof", "-verify_quiet", "-verify_return_error", "-verify_hostname", host.clone(), "-servername", host.clone(), "-connect", "$host:443"]
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) catch { _ => continue }
+        let ended = false
+        let sent = false
+        let rx: Vec<u8> = []
+        let last = std.sys.Clock.now()
+        let pinged = last
+        child.write_all(std.bytes.of_str("GET /ws/ HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: bGFudGVybiBsYW50ZXJuIQ==\r\n\r\n")) catch { _ => ended = true }
+        while !ended {
+            match move passes.recv_timeout(0) { .Ok(p) => pass = p.clone(), .Err(.Closed) => break, .Err(.Timeout) => () }
+            let into = std.bytes.Bytes.new()
+            let n = child.read_stdout_within(mut into, 1000000000) catch { _ => 0 }
+            let now = std.sys.Clock.now()
+            if n > 0 { last = now; for i in 0..into.len() { rx.push(into.byte(i)) } }
+            else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+            if !sent {
+                let head = std.text.from_utf8_lossy(rx)
+                if !head.contains("\r\n\r\n") { if now > last + 20000000000 { break }; continue }
+                let end = head.find("\r\n\r\n") ?? 0
+                // It may send us to another of its names, and to no one else's.
+                if head.starts_with("HTTP/1.1 30") {
+                    let to = header(head, "location")
+                    let name = ""
+                    if to.starts_with("https://") { let end = to[8..].find("/") ?? (to.len() - 8); name = to[8..8 + end].clone() }
+                    if name.ends_with(".velux-active.com") && name != host { host = name; pause = 1 }
+                    break
+                }
+                if !head.starts_with("HTTP/1.1 101") || !head.contains(accept_key("bGFudGVybiBsYW50ZXJuIQ==")) { break }
+                rx = rx[end + 4..].to_vec()
+                let hello = "{\"action\":\"Subscribe\",\"filter\":\"silent\",\"access_token\":${quote(pass)},\"app_type\":\"app_velux\",\"platform\":\"Android\",\"version\":\"$VELUX_APP\"}"
+                child.write_all(masked(1, std.bytes.of_str(hello))) catch { _ => ended = true }
+                sent = true
+            }
+            while heard_frame(rx) is .Some(f) {
+                rx = rx[f.2..].to_vec()
+                if f.0 == 8 { ended = true; break }
+                if f.0 == 9 { child.write_all(masked(10, f.1)) catch { _ => ended = true } }
+                if f.0 != 1 { continue }
+                let v = read_json(std.text.from_utf8_lossy(f.1))
+                let status = word_at(v, "status")
+                if status == "ok" { pause = 5 } else if !status.is_empty() { ended = true; break }
+                if word_at(v, "push_type") != "embedded_json" { continue }
+                pause = 5
+                let more = v.member("extra_params") ?? .None
+                let _ = orders.try_send(Order { entity: "velux", service: "heard", data: if more is .Text(t) { t.clone() } else { more.json(time.TimeZone.utc()) }, context: "", user: "" })
+            }
+            if now > pinged + 30000000000 { pinged = now; child.write_all(masked(9, [])) catch { _ => ended = true } }
+            // Each ping gets an answer: silence means the line is dead.
+            if now > last + 75000000000 { break }
+        }
+        child.close_stdin()
+        let _ = std.sys.IoChild.close(move child) catch { _ => continue }
+    }
+}

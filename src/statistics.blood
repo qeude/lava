@@ -1,0 +1,329 @@
+/// recorder/*: hourly and five-minute statistics.
+namespace lava
+
+pub struct Meta { id: i64, name: str, source: str, unit: Option<str>, class: Option<str>, kind: i64, sums: bool, label: Option<str> }
+
+struct Point { start: f64, end: f64, mean: Option<f64> = .None, weight: f64 = 0.0, min: Option<f64> = .None, max: Option<f64> = .None, reset: Option<f64> = .None, state: Option<f64> = .None, sum: Option<f64> = .None, change: Option<f64> = .None }
+
+const HOUR: f64 = 3600.0
+
+pub fn metas(mut db: bsqlite.Database) -> Vec<Meta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query("select id, statistic_id, source, unit_of_measurement, unit_class, mean_type, has_sum, name from statistics_meta order by id")?
+    r.rows.map { x => Meta { id: long(x.vals[0]), name: words(x.vals[1]) ?? "", source: words(x.vals[2]) ?? "", unit: words(x.vals[3]), class: words(x.vals[4]), kind: long(x.vals[5]), sums: long(x.vals[6]) != 0, label: words(x.vals[7]) } }
+}
+
+fn attribute(e: Entity, name: str) -> Option<str> { match e.attrs.lookup(name) { .Some(x) => { let v = read_json(x); if v is .Text(s) { .Some(s.clone()) } else { .None } }, .None => .None } }
+
+/// The unit people see this statistic in.
+fn Home.unit_shown(h: Home, m: Meta) -> Option<str> {
+    let .Some(class) = class_of(m.class, m.unit) else { return m.unit.clone() }
+    let .Some(e) = h.entity(m.name) else { return m.unit.clone() }
+    let now = attribute(e, "unit_of_measurement")
+    if ratio(class, now ?? "") is .Some(_) { now } else { m.unit.clone() }
+}
+
+fn Home.convert_for(h: Home, m: Meta, asked: Option<std.json.Value>) -> Option<Convert> {
+    let .Some(class) = class_of(m.class, m.unit) else { return .None }
+    let to = match h.entity(m.name) { .Some(e) => attribute(e, "unit_of_measurement"), .None => m.unit.clone() }
+    if asked is .Some(u) { let x = text_at(u, class); if !x.is_empty() { to = .Some(x) } }
+    converter(class, m.unit, to)
+}
+
+fn meta_json(h: Home, m: Meta) -> str {
+    "{\"statistic_id\":${quote(m.name)},\"display_unit_of_measurement\":${json_text(h.unit_shown(m))},\"has_mean\":${m.kind == 1},\"mean_type\":${m.kind},\"has_sum\":${m.sums},\"name\":${json_text(m.label)},\"source\":${quote(m.source)},\"statistics_unit_of_measurement\":${json_text(m.unit)},\"unit_class\":${json_text(m.class)}}"
+}
+
+/// What a sensor's state_class makes of it: the kind of mean and whether it adds up; none when it has no statistics.
+pub fn kept_as(e: Entity) -> Option<(i64, bool)> {
+    if !e.id.starts_with("sensor.") { return .None }
+    match attribute(e, "state_class") ?? "" { "measurement" => .Some((1, false)), "measurement_angle" => .Some((2, false)), "total" | "total_increasing" => .Some((0, true)), _ => .None }
+}
+
+fn Home.tell_metas(h: Home, mut db: bsqlite.Database, v: std.json.Value) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = metas(mut db)?
+    let known: Map<str, bool> = Map.new()
+    for m in all { known.insert(m.name.clone(), true) }
+    // Sensors which will have statistics at the next count.
+    for e in h.saved.entities {
+        if known.contains(e.id) { continue }
+        if kept_as(e) is .Some(k) { let unit = attribute(e, "unit_of_measurement"); all.push(Meta { id: 0, name: e.id.clone(), source: "recorder", unit: unit.clone(), class: class_of(.None, unit), kind: k.0, sums: k.1, label: .None }) }
+    }
+    let only = names_at(v, "statistic_ids")
+    let sort = text_at(v, "statistic_type")
+    let out: Vec<str> = []
+    for m in all {
+        if !only.is_empty() && !only.contains(m.name) { continue }
+        if sort == "sum" && !m.sums || sort == "mean" && m.kind == 0 { continue }
+        out.push(meta_json(h, m))
+    }
+    .Good("[${std.text.join(out, ",")}]")
+}
+
+/// Where the day, week, month or year around `at` starts and ends, by the clock of the house.
+fn bounds(zone: time.TimeZone, period: str, at: f64) -> (f64, f64) {
+    let s = std.f64.floor(at).to_i64()
+    let day = floor_div(s + offset_at(zone, s * 1000000000, LOCAL), 86400)
+    let d = std.time.civil_from_days(day)
+    let text = std.time.format_date(d)
+    let year = parse_int(text[..4].clone()) ?? 1970
+    let month = parse_int(text[5..7].clone()) ?? 1
+    match period {
+        "day" => (midnight(zone, day), midnight(zone, day + 1)),
+        "week" => { let monday = day - floor_mod(day + 3, 7); (midnight(zone, monday), midnight(zone, monday + 7)) },
+        "month" => (midnight(zone, first_of(year, month)), midnight(zone, if month == 12 { first_of(year + 1, 1) } else { first_of(year, month + 1) })),
+        _ => (midnight(zone, first_of(year, 1)), midnight(zone, first_of(year + 1, 1))),
+    }
+}
+
+pub fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+fn first_of(year: i64, month: i64) -> i64 { let d = std.time.parse_date("$year-${two(month)}-01") catch { _ => return 0 }; std.time.days_from_civil(d) }
+
+fn Home.tell_statistics(h: Home, mut db: bsqlite.Database, v: std.json.Value) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .At(start) = moment_at(h, v, "start_time") else { return .Bad { code: "invalid_start_time", why: "Invalid start_time" } }
+    let from = instant(start)
+    let to: Option<f64> = match moment_at(h, v, "end_time") { .Absent => .None, .Wrong => return .Bad { code: "invalid_end_time", why: "Invalid end_time" }, .At(t) => .Some(instant(t)) }
+    let period = text_at(v, "period")
+    if !among(period, ["5minute", "hour", "day", "week", "month", "year"]) { return .Bad { code: "invalid_format", why: "Unknown period" } }
+    let types: Vec<str> = names_at(v, "types")
+    if v.get_view("types") is .None { types = ["change", "last_reset", "max", "mean", "min", "state", "sum"] }
+    let grouped = period != "5minute" && period != "hour"
+    if grouped { from = bounds(h.zone, period, from).0; if to is .Some(t) { to = .Some(bounds(h.zone, period, t).1) } }
+    let ids = names_at(v, "statistic_ids")
+    let all = metas(mut db)?.filter { m => ids.contains(m.name) }
+    let asked: Option<std.json.Value> = match v.get_view("units") { .Some(u) => .Some(u.to_owned()), .None => .None }
+    // Columns no statistic of the question has are left out of the answer.
+    let means = all.any({ m => m.kind != 0 })
+    let sums = all.any({ m => m.sums })
+    let table = if period == "5minute" { "statistics_short_term" } else { "statistics" }
+    let length = if period == "5minute" { 300.0 } else { HOUR }
+    let out: str = "{"
+    for m in all {
+        let convert = h.convert_for(m, asked)
+        let range: Vec<bsqlite.OwnedVal> = [.Int(m.id), .Real(from)]
+        if to is .Some(t) { range.push(.Real(t)) }
+        let r = db.query_params("select start_ts, mean, mean_weight, min, max, last_reset_ts, state, sum from $table where metadata_id = ?1 and start_ts >= ?2${if to is .Some(_) { " and start_ts < ?3" } else { "" }} order by start_ts", range)?
+        if r.len() == 0 { continue }
+        let points: Vec<Point> = []
+        let group: (f64, f64) = (0.0, 0.0)
+        let total: f64 = 0.0
+        let count: f64 = 0.0
+        let circle: Vec<(f64, f64)> = []
+        for x in r.rows {
+            let at = num(x.vals[0]) ?? 0.0
+            let p = Point { start: at, end: at + length, mean: turned(convert, num(x.vals[1])), weight: num(x.vals[2]) ?? 0.0, min: turned(convert, num(x.vals[3])), max: turned(convert, num(x.vals[4])), reset: num(x.vals[5]), state: turned(convert, num(x.vals[6])), sum: turned(convert, num(x.vals[7])) }
+            if !grouped { points.push(move p); continue }
+            if points.is_empty() || at >= group.1 {
+                group = bounds(h.zone, period, at)
+                points.push(Point { start: group.0, end: group.1 })
+                total = 0.0
+                count = 0.0
+                circle.clear()
+            }
+            let g = points[points.len() - 1].clone()
+            if p.mean is .Some(n) {
+                total += n
+                count += 1.0
+                if m.kind == 2 { circle.push((n, p.weight)); g.mean = .Some(round_mean(circle).0) } else { g.mean = .Some(total / count) }
+            }
+            if p.min is .Some(n) { g.min = .Some(match g.min { .Some(y) => std.f64.min(n, y), .None => n }) }
+            if p.max is .Some(n) { g.max = .Some(match g.max { .Some(y) => std.f64.max(n, y), .None => n }) }
+            g.reset = p.reset
+            g.state = p.state
+            g.sum = p.sum
+            points[points.len() - 1] = move g
+        }
+        if types.contains("change") && sums {
+            let b = db.query_params("select sum from $table where metadata_id = ?1 and start_ts < ?2 order by start_ts desc limit 1", [.Int(m.id), .Real(from)])?
+            let before = if b.len() > 0 { num(b.rows[0].vals[0]) ?? 0.0 } else { 0.0 }
+            before = turned(convert, .Some(before)) ?? before
+            for i in 0..points.len() { if points[i].sum is .Some(s) { points[i].change = .Some(s - before); before = s } }
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push(quote(m.name)); out.push(":[")
+        for i in 0..points.len() {
+            let p = points[i].clone()
+            if i > 0 { out.push(",") }
+            out.push("{\"start\":${(p.start * 1000.0).to_i64()},\"end\":${(p.end * 1000.0).to_i64()}")
+            if means {
+                if types.contains("mean") { out.push(",\"mean\":${figure(p.mean)}") }
+                if types.contains("min") { out.push(",\"min\":${figure(p.min)}") }
+                if types.contains("max") { out.push(",\"max\":${figure(p.max)}") }
+            }
+            if types.contains("last_reset") { out.push(",\"last_reset\":${match p.reset { .Some(t) => "${(t * 1000.0).to_i64()}", .None => "null" }}") }
+            if sums {
+                if types.contains("state") { out.push(",\"state\":${figure(p.state)}") }
+                if types.contains("sum") { out.push(",\"sum\":${figure(p.sum)}") }
+                if types.contains("change") { out.push(",\"change\":${figure(p.change)}") }
+            }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    .Good(out)
+}
+
+/// The mean of directions, each with its weight, and the weight of the mean.
+pub fn round_mean(xs: Vec<(f64, f64)>) -> (f64, f64) {
+    let s = 0.0
+    let c = 0.0
+    for x in xs { let a = x.0 * 0.017453292519943295; s += std.f64.sin(a) * x.1; c += std.f64.cos(a) * x.1 }
+    let d = std.f64.atan2(s, c) * 57.29577951308232
+    (if d < 0.0 { d + 360.0 } else { d }, std.f64.sqrt(s * s + c * c))
+}
+
+// ---- one figure for a whole period ----
+
+fn edge_at(h: Home, p: std.json.Value, key: str) -> Option<f64> { match moment_at(h, p, key) { .At(t) => .Some(instant(t)), _ => .None } }
+
+/// The period a card asks about: fixed, by the calendar, or the last so many hours.
+fn Home.period_of(h: Home, v: std.json.Value, now: i64) -> Option<(Option<f64>, Option<f64>)> {
+    if v.get_view("fixed_period") is .Some(p) {
+        return .Some((edge_at(h, p, "start_time"), edge_at(h, p, "end_time")))
+    }
+    if v.get_view("rolling_window") is .Some(p) {
+        let shift = match p.get_view("offset") { .Some(x) => seconds_in(from_json(x)), .None => 0.0 }
+        let long_ago = match p.get_view("duration") { .Some(x) => seconds_in(from_json(x)), .None => 0.0 }
+        return .Some((.Some(instant(now) - long_ago + shift), .Some(instant(now) + shift)))
+    }
+    if v.get_view("calendar") is .Some(p) {
+        let n = (number_at(p, "offset") ?? 0.0).to_i64()
+        if n > 1000 || n < -100000 { return .None }
+        let kind = text_at(p, "period")
+        let t = instant(now)
+        if kind == "hour" { let s = std.f64.floor(t / HOUR) * HOUR + n.to_f64() * HOUR; return .Some((.Some(s), .Some(s + HOUR))) }
+        let b = bounds(h.zone, "day", t)
+        if kind == "week" {
+            let first = match text_at(p, "first_weekday") { "tue" => 1, "wed" => 2, "thu" => 3, "fri" => 4, "sat" => 5, "sun" => 6, _ => 0 }
+            let day = floor_div(b.0.to_i64() + offset_at(h.zone, b.0.to_i64() * 1000000000, LOCAL), 86400)
+            let start = day - floor_mod(day + 3 - first, 7) + n * 7
+            return .Some((.Some(local_to_unix(h.zone, start * 86400).to_f64()), .Some(local_to_unix(h.zone, (start + 7) * 86400).to_f64())))
+        }
+        // One period at a time: months and days around a clock change don't have one length.
+        let w = if kind == "day" { b } else { bounds(h.zone, kind, t) }
+        let left = n
+        while left > 0 { w = bounds(h.zone, kind, w.1 + 1.0); left -= 1 }
+        while left < 0 { w = bounds(h.zone, kind, w.0 - 1.0); left += 1 }
+        return .Some((.Some(w.0), .Some(w.1)))
+    }
+    .Some((.None, .None))
+}
+
+/// {"hours": 1, "minutes": 5}, or seconds
+fn seconds_in(v: Val) -> f64 { std.f64.clamp(span_in(v), -3000000000.0, 3000000000.0) }
+fn span_in(v: Val) -> f64 {
+    if v.number() is .Some(n) { return n }
+    if v is .Text(s) { if parse_clock(s) is .Some(ns) { return instant(ns) } }
+    (part(v, "days").number() ?? 0.0) * 86400.0 + (part(v, "hours").number() ?? 0.0) * HOUR + (part(v, "minutes").number() ?? 0.0) * 60.0 + (part(v, "seconds").number() ?? 0.0) + (part(v, "milliseconds").number() ?? 0.0) / 1000.0
+}
+
+/// Adds up what a stretch of one table holds.
+struct Heap { max: Option<f64> = .None, min: Option<f64> = .None, total: f64 = 0.0, length: f64 = 0.0, circle: Vec<(f64, f64)> = [] }
+
+fn Heap.add(mut g: Heap, mut db: bsqlite.Database, table: str, m: Meta, from: Option<f64>, to: Option<f64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let where = "metadata_id = ?1 and start_ts >= ?2 and start_ts < ?3"
+    let params: Vec<bsqlite.OwnedVal> = [.Int(m.id), .Real(from ?? 0.0), .Real(to ?? 99999999999.0)]
+    let r = db.query_params("select max(max), min(min), avg(mean), count(mean) from $table where $where", params)?
+    let x = r.rows[0].vals.clone()
+    if num(x[0]) is .Some(n) { g.max = .Some(match g.max { .Some(y) => std.f64.max(n, y), .None => n }) }
+    if num(x[1]) is .Some(n) { g.min = .Some(match g.min { .Some(y) => std.f64.min(n, y), .None => n }) }
+    if m.kind == 2 {
+        let c = db.query_params("select mean, mean_weight from $table where $where and mean is not null", params)?
+        for y in c.rows { g.circle.push((num(y.vals[0]) ?? 0.0, num(y.vals[1]) ?? 0.0)) }
+    } else if num(x[2]) is .Some(n) {
+        let length = long(x[3]).to_f64() * (if table == "statistics" { HOUR } else { 300.0 })
+        g.total += n * length
+        g.length += length
+    }
+}
+
+fn one_sum(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params(sql, params)?
+    if r.len() == 0 { .None } else { num(r.rows[0].vals[0]) }
+}
+
+/// The sum a period's change is measured from.
+fn sum_before(mut db: bsqlite.Database, table: str, id: i64, from: f64) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let size = if table == "statistics" { HOUR } else { 300.0 }
+    let edge = std.f64.floor((from + size - 0.000001) / size) * size - size
+    if table == "statistics" { if one_sum(mut db, "select sum from $table where metadata_id = ?1 and sum is not null and start_ts <= ?2 order by start_ts desc limit 1", [.Int(id), .Real(edge)])? is .Some(x) { return .Some(x) } }
+    one_sum(mut db, "select sum from $table where metadata_id = ?1 and sum is not null and start_ts >= ?2 order by start_ts limit 1", [.Int(id), .Real(edge)])?
+}
+
+fn sum_at_end(mut db: bsqlite.Database, table: str, id: i64, from: Option<f64>, to: Option<f64>) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    one_sum(mut db, "select sum from $table where metadata_id = ?1 and sum is not null and start_ts >= ?2 and start_ts < ?3 order by start_ts desc limit 1", [.Int(id), .Real(from ?? 0.0), .Real(to ?? 99999999999.0)])?
+}
+
+fn Home.tell_figure(h: Home, mut db: bsqlite.Database, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let name = text_at(v, "statistic_id")
+    let found = metas(mut db)?.filter { m => m.name == name }
+    if found.is_empty() { return .Good("{}") }
+    let m = found[0].clone()
+    let now = wall()
+    let .Some(p) = h.period_of(v, now) else { return .Bad { code: "invalid_format", why: "Unknown period" } }
+    let from = p.0
+    let to = p.1
+    if to is .Some(t) { if t > instant(now) { to = .Some(instant(now)) } }
+    let types: Vec<str> = names_at(v, "types")
+    if v.get_view("types") is .None { types = [] }
+    if types.is_empty() { types = ["max", "mean", "min", "change"] }
+    let oldest = one_sum(mut db, "select start_ts from statistics where metadata_id = ?1 order by start_ts limit 1", [.Int(m.id)])?
+    // Whole hours come from the hourly table; what sticks out at both ends from the five-minute one.
+    let only_tail = false
+    if from is .Some(a) && to is .Some(b) { only_tail = b - a < HOUR }
+    let head: Option<(f64, f64)> = .None
+    let tail: Option<(f64, Option<f64>)> = .None
+    // A statistic born within the days the five-minute table keeps starts with what that table knows of its first hour.
+    let first_five = one_sum(mut db, "select start_ts from statistics_short_term where metadata_id = ?1 order by start_ts limit 1", [.Int(m.id)])?
+    if !only_tail && oldest is .Some(o) && first_five is .Some(f) { if f - o < HOUR && (from ?? 0.0) < f { head = .Some((f, whole_hour(f) + HOUR)) } }
+    if !only_tail && head is .None && from is .Some(a) { if broken(a) { head = .Some((a, whole_hour(a) + HOUR)) } }
+    match to {
+        .None => {
+            let last = one_sum(mut db, "select start_ts from statistics where metadata_id = ?1 order by start_ts desc limit 1", [.Int(m.id)])?
+            tail = .Some((match last { .Some(x) => x + HOUR, .None => whole_hour(instant(now)) }, .None))
+        },
+        .Some(b) => if only_tail { tail = .Some((from ?? 0.0, .Some(b))) } else if broken(b) { tail = .Some((whole_hour(b), .Some(b))) },
+    }
+    let main_from: Option<f64> = match head { .Some(x) => .Some(x.1), .None => from }
+    let main_to: Option<f64> = match tail { .Some(x) => .Some(x.0), .None => to }
+    let g = Heap {}
+    if tail is .Some(x) { g.add(mut db, "statistics_short_term", m, .Some(x.0), x.1)? }
+    if !only_tail { g.add(mut db, "statistics", m, main_from, main_to)? }
+    if head is .Some(x) { g.add(mut db, "statistics_short_term", m, .Some(x.0), .Some(x.1))? }
+    let change: Option<f64> = .None
+    if m.sums {
+        let old: Option<f64> = .Some(0.0)
+        if from is .Some(a) {
+            let early = false
+            if !only_tail && oldest is .Some(o) && main_from is .Some(x) { early = whole_hour(x) - HOUR < o }
+            // The five-minute table knows best, as far as it goes back.
+            let near: Option<f64> = .None
+            if !early && head is .Some(x) && first_five is .Some(f) { if oldest is .None || f < (oldest ?? 0.0) || f <= x.0 { near = sum_before(mut db, "statistics_short_term", m.id, x.0)? } }
+            if near is .Some(_) { old = near } else if !early {
+                if only_tail { old = sum_before(mut db, "statistics_short_term", m.id, a)? } else { old = sum_before(mut db, "statistics", m.id, main_from ?? a)? }
+                if old is .None { old = .Some(0.0) }
+            }
+        }
+        let new: Option<f64> = .None
+        if tail is .Some(x) { new = sum_at_end(mut db, "statistics_short_term", m.id, .Some(x.0), x.1)? }
+        if new is .None && !only_tail { new = sum_at_end(mut db, "statistics", m.id, main_from, main_to)? }
+        if new is .None && head is .Some(x) { new = sum_at_end(mut db, "statistics_short_term", m.id, .Some(x.0), .Some(x.1))? }
+        if new is .Some(n) { change = .Some(n - (old ?? 0.0)) }
+    }
+    let mean: Option<f64> = if m.kind == 2 { if g.circle.is_empty() { .None } else { .Some(round_mean(g.circle).0) } } else if m.kind == 1 && g.length > 0.0 { .Some(g.total / g.length) } else { .None }
+    let asked: Option<std.json.Value> = match v.get_view("units") { .Some(u) => .Some(u.to_owned()), .None => .None }
+    let convert = h.convert_for(m, asked)
+    // A change of 10 °C is one of 18 °F, not of 50.
+    if change is .Some(_) && convert is .Some(c) { change = match (turned(convert, change), c.of(0.0)) { (.Some(n), .Some(zero)) => .Some(n - zero), (x, _) => x } }
+    let out: Vec<str> = []
+    if types.contains("max") { out.push("\"max\":${figure(turned(convert, g.max))}") }
+    if types.contains("mean") { out.push("\"mean\":${figure(turned(convert, mean))}") }
+    if types.contains("min") { out.push("\"min\":${figure(turned(convert, g.min))}") }
+    if types.contains("change") { out.push("\"change\":${figure(change)}") }
+    .Good("{${std.text.join(out, ",")}}")
+}
+
+fn midnight(zone: time.TimeZone, day: i64) -> f64 { local_to_unix(zone, day * 86400).to_f64() }
+fn whole_hour(t: f64) -> f64 { std.f64.floor(t / HOUR) * HOUR }
+fn broken(t: f64) -> bool { std.f64.floor(t / 60.0) * 60.0 != whole_hour(t) }
+fn turned(how: Option<Convert>, x: Option<f64>) -> Option<f64> { if how is .Some(c) { if x is .Some(n) { return c.of(n) } }; x }

@@ -1,0 +1,101 @@
+namespace lava
+
+// What a whole house of devices gives is checked against the real server and the real Home Assistant (ref/matter_test.mjs). Here: what those
+// devices don't have, and what the server may say at a bad moment.
+
+const LAMP: str = "{\"node_id\":5,\"available\":true,\"attributes\":{\"0/29/0\":[{\"0\":22,\"1\":1}],\"0/40/1\":\"Lab\",\"0/40/2\":4660,\"0/40/3\":\"Lamp\",\"0/40/4\":7,\"0/40/15\":\"S1\",\"1/29/0\":[{\"0\":257,\"1\":2}],\"1/6/0\":false,\"1/6/65532\":1,\"1/8/0\":10,\"1/8/2\":1,\"1/8/3\":254,\"1/8/65532\":3}}"
+fn node_of(attributes: str) -> Val { read_json("{\"node_id\":1,\"available\":true,\"attributes\":{\"0/29/0\":[{\"0\":22,\"1\":1}],\"0/40/2\":1,\"0/40/3\":\"Thing\",\"0/40/4\":1,$attributes}}") }
+fn entrant_of(s: Shape, key: str) -> Option<(Entrant, Fixture, bool)> { for x in s.discover() { if row_key(MATTER_ROWS[x.0.row]) == key { return .Some(x.clone()) } }; .None }
+fn fixed_in(e: Entrant, key: str) -> str { for f in e.fixed { if f.0 == key { return f.1.clone() } }; "" }
+
+test "a Matter server is an address" {
+    assert matter_place("ws://127.0.0.1:5580/ws") == .Some(("127.0.0.1", 5580u16, "/ws"))
+    assert matter_place("ws://localhost") == .Some(("127.0.0.1", 80u16, "/"))
+    assert matter_place("wss://127.0.0.1:5580/ws") is .None && matter_place("ws://homeassistant:5580/ws") is .None && matter_place("") is .None
+}
+
+test "a Matter node says what it is" {
+    let s = shape_of(read_json(LAMP), "00000000000000AB")
+    let all = s.comers()
+    assert all.len() == 1 && all[0].ident == "00000000000000AB-0000000000000005-MatterNodeDevice" && all[0].name == "Lamp" && all[0].serial == "S1"
+    let .Some((e, f, sure)) = entrant_of(s, "MatterLight") else { assert false; return }
+    assert sure && f.end == 1 && e.unique == "00000000000000AB-0000000000000005-MatterNodeDevice-1-MatterLight-6-0"
+    assert fixed_in(e, "supported_color_modes") == "[\"brightness\"]"
+}
+
+test "the air is measured in the unit of its device" {
+    let dust = "\"1/29/0\":[{\"0\":44,\"1\":1}],\"1/1070/0\":3.5"
+    let .Some((ppm, _, _)) = entrant_of(shape_of(node_of(dust), "AB"), "TotalVolatileOrganicCompoundsSensor") else { assert false; return }
+    assert fixed_in(ppm, "unit_of_measurement") == "\"ppm\"" && ppm.class() == "volatile_organic_compounds_parts"
+    let .Some((heavy, _, _)) = entrant_of(shape_of(node_of("$dust,\"1/1070/8\":4"), "AB"), "TotalVolatileOrganicCompoundsSensor") else { assert false; return }
+    assert fixed_in(heavy, "unit_of_measurement") == "\"μg/m³\"" && heavy.class() == "volatile_organic_compounds"
+    // Carbon dioxide is only told in ppm.
+    let .Some((gas, _, _)) = entrant_of(shape_of(node_of("\"1/29/0\":[{\"0\":44,\"1\":1}],\"1/1037/0\":600,\"1/1037/8\":4"), "AB"), "CarbonDioxideSensor") else { assert false; return }
+    assert fixed_in(gas, "unit_of_measurement") == "\"ppm\""
+}
+
+test "a value missing for now does not take an entity away" {
+    let .Some((_, _, sure)) = entrant_of(shape_of(node_of("\"1/29/0\":[{\"0\":770,\"1\":1}],\"1/1026/0\":null"), "AB"), "TemperatureSensor") else { assert false; return }
+    assert !sure
+}
+
+/// A line whose server has told its nodes.
+fn line_with(node: str) -> Link needs { std.sys.Clock } {
+    let l = Link {}
+    l.hear("{\"compressed_fabric_id\":171,\"schema_version\":11}", 0)
+    l.hear("{\"message_id\":\"1\",\"result\":[$node]}", 0)
+    l
+}
+fn states_of(l: Link) -> str { let out: Vec<str> = []; for w in l.said { if w is .Said { state, .. } { out.push(state.clone()) } }; std.text.join(out, " ") }
+fn order_for(service: str, data: str) -> Order { Order { entity: "00000000000000AB-0000000000000005-MatterNodeDevice-1-MatterLight-6-0", service: service.clone(), data: data.clone(), context: "C", user: "U" } }
+
+test "orders to a Matter node wait for one another" {
+    provide { std.sys.Host } {
+        let l = line_with(LAMP)
+        assert l.ready && states_of(l).starts_with("off")
+        l.tx = []
+        l.take(order_for("turn_on", "{\"brightness\":255}"), 0)
+        l.take(order_for("turn_off", "{}"), 0)
+        l.pump(0)
+        assert l.tx.len() == 1 && l.tx[0].contains("MoveToLevelWithOnOff") && l.tx[0].contains("\"level\":254")
+        l.pump(0)
+        assert l.tx.len() == 1
+        l.hear("{\"message_id\":\"${l.awaited[0].id}\",\"result\":null}", 0)
+        l.pump(0)
+        assert l.tx.len() == 2 && l.tx[1].contains("\"Off\"")
+        // What changes just after is the doing of who asked.
+        l.said = []
+        l.hear("{\"event\":\"attribute_updated\",\"data\":[5,\"1/6/0\",true]}", 1)
+        let .Said { state, context, user, .. } = l.said[0].clone() else { assert false; return }
+        assert state == "on" && context == "C" && user == "U"
+        l.said = []
+        l.hear("{\"event\":\"attribute_updated\",\"data\":[5,\"1/6/0\",false]}", 6 * SECOND)
+        let .Said { state: later, context: own, .. } = l.said[0].clone() else { assert false; return }
+        assert later == "off" && own.is_empty()
+    }
+}
+
+test "a Matter server that hangs up leaves nobody waiting" {
+    provide { std.sys.Host } {
+        let l = line_with(LAMP)
+        l.take(Order { entity: "matter", service: "ping_node", data: "{}", context: "T", user: "5" }, 0)
+        l.take(order_for("turn_on", "{}"), 0)
+        l.said = []
+        l.cut(0)
+        assert states_of(l) == "unavailable" && l.awaited.is_empty() && l.queue.is_empty()
+        assert l.said.any({ w => w is .Answer { ticket, code, .. } && ticket == "T" && code == "not_connected" })
+        assert l.said.any({ w => w is .Trouble { .. } })
+        // Words that make no sense change nothing.
+        for x in ["", "[]", "{\"event\":\"attribute_updated\",\"data\":[5]}", "{\"event\":\"node_event\",\"data\":null}", "{\"message_id\":\"99\",\"result\":{}}", "{\"event\":\"node_added\",\"data\":{\"node_id\":6}}"] { l.hear(x, 0) }
+        assert l.nodes.len() == 1
+    }
+}
+
+test "how a Matter device is named in the house" {
+    let door = MATTER_ROWS.find_index({ r => r.starts_with("binary_sensor|ContactSensor|") }) ?? 0
+    let t = Texts { own: [read_json("{\"component.matter.entity.binary_sensor.door.name\":\"Porte\"}")], plain: [] }
+    assert t.call(Entrant { unique: "", device: "", row: door }) == ("", "door")
+    assert t.call(Entrant { unique: "", device: "", row: door, postfix: "2" }) == ("Porte (2)", "door")
+    assert node_prefix("AB-05-MatterNodeDevice") == "AB-05-"
+    assert full_name("Lampe", "") == "Lampe" && full_name("Lampe", "Seuil") == "Lampe Seuil"
+}

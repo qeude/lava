@@ -1,0 +1,2874 @@
+{
+ "states": [
+  {
+   "entity_id": "cover.t_un",
+   "state": "open",
+   "attributes": {
+    "current_position": 100,
+    "friendly_name": "Volet un"
+   }
+  },
+  {
+   "entity_id": "cover.t_deux",
+   "state": "closing",
+   "attributes": {
+    "current_position": 40
+   }
+  },
+  {
+   "entity_id": "cover.t_trois",
+   "state": "closed",
+   "attributes": {
+    "current_position": 0
+   }
+  },
+  {
+   "entity_id": "sensor.t_pile",
+   "state": "15.4",
+   "attributes": {
+    "unit_of_measurement": "%",
+    "friendly_name": "Pile é"
+   }
+  },
+  {
+   "entity_id": "sensor.t_mort",
+   "state": "unavailable",
+   "attributes": {}
+  },
+  {
+   "entity_id": "sensor.t_pile2",
+   "state": "88",
+   "attributes": {}
+  },
+  {
+   "entity_id": "binary_sensor.t_jour",
+   "state": "on",
+   "attributes": {}
+  },
+  {
+   "entity_id": "fan.t_vent",
+   "state": "on",
+   "attributes": {
+    "oscillating": false,
+    "preset_modes": [
+     "a",
+     "b"
+    ]
+   }
+  }
+ ],
+ "variables": {},
+ "gold": [
+  {
+   "template": "{{ service_data.label_id | default('') == 'none' }}",
+   "variables": {
+    "service_data": {
+     "label_id": "none"
+    }
+   },
+   "result": true
+  },
+  {
+   "template": "{{ service_data.label_id | default('') == 'none' }}",
+   "variables": {
+    "service_data": {}
+   },
+   "result": false
+  },
+  {
+   "template": "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   "variables": {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {
+     "entity_id": "cover.t_un"
+    }
+   },
+   "result": [
+    "cover.t_un"
+   ]
+  },
+  {
+   "template": "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   "variables": {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {
+     "entity_id": [
+      "cover.t_un",
+      "cover.t_un",
+      "light.x",
+      "cover.t_deux"
+     ]
+    }
+   },
+   "result": [
+    "cover.t_un",
+    "cover.t_deux"
+   ]
+  },
+  {
+   "template": "{% set ids = service_data.entity_id | default([]) %}\n{{ ([ids] if ids is string else ids | list) | select('in', managed) | unique | list }}",
+   "variables": {
+    "managed": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "service_data": {}
+   },
+   "result": []
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "open_cover"
+      }
+     }
+    },
+    "service_data": {}
+   },
+   "result": 100
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "close_cover"
+      }
+     }
+    },
+    "service_data": {}
+   },
+   "result": 0
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": 100
+    }
+   },
+   "result": 100
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": "0"
+    }
+   },
+   "result": 0
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "set_cover_position"
+      }
+     }
+    },
+    "service_data": {
+     "position": 50
+    }
+   },
+   "result": "none"
+  },
+  {
+   "template": "{%- set svc = trigger.event.data.service -%}\n{%- set pos = service_data.position | default(none) -%}\n{%- if svc == 'open_cover' -%}100\n{%- elif svc == 'close_cover' -%}0\n{%- elif svc == 'set_cover_position' and pos is not none and pos | int(-1) in [0, 100] -%}{{ pos | int }}\n{%- else -%}none{%- endif -%}",
+   "variables": {
+    "trigger": {
+     "event": {
+      "data": {
+       "service": "stop_cover"
+      }
+     }
+    },
+    "service_data": {}
+   },
+   "result": "none"
+  },
+  {
+   "template": "{{ leaves | count > 0 and not from_retry }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": true
+  },
+  {
+   "template": "{{ target != 'none' }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": true
+  },
+  {
+   "template": "{{ target | int }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": 0
+  },
+  {
+   "template": "{{ leaves | map('state_attr', 'current_position') | map('int', -1) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    100,
+    40,
+    0
+   ]
+  },
+  {
+   "template": "{{ 'fermer' if target | int == 0 else 'ouvrir' }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": "fermer"
+  },
+  {
+   "template": "{{ 60 if target | int == 0 and is_state('sun.sun', 'nope') else 20 }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": 20
+  },
+  {
+   "template": "{{ pending | count == 0 }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": false
+  },
+  {
+   "template": "{{ pending | reject('is_state_attr', 'current_position', 0) | list | count == 0 }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": false
+  },
+  {
+   "template": "{{ [60 * repeat.index, 300] | min }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": 120
+  },
+  {
+   "template": "{{ pending | reject('in', reached) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_un",
+    "cover.t_deux"
+   ]
+  },
+  {
+   "template": "{{ pending | select('is_state_attr', 'current_position', 0) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_trois"
+   ]
+  },
+  {
+   "template": "{{ pending | select('is_state', ['opening', 'closing']) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_deux"
+   ]
+  },
+  {
+   "template": "{% set ns = namespace(l=[]) %}\n{% for e in pending if e not in reached and e not in moving %}\n  {% set p = state_attr(e, 'current_position') | int(-1) %}\n  {% set s = start_positions[leaves.index(e)] %}\n  {% if p != -1 and s != -1 and p != s %}{% set ns.l = ns.l + [e] %}{% endif %}\n{% endfor %}\n{{ ns.l }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": []
+  },
+  {
+   "template": "{{ reached | select('in', retried) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_trois"
+   ]
+  },
+  {
+   "template": "a fini par {{ 'se fermer' if target == 0 else 's’ouvrir' }} après",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": "a fini par s’ouvrir après"
+  },
+  {
+   "template": "{{ pending | reject('in', reached + moving) | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_un"
+   ]
+  },
+  {
+   "template": "{% set ns = namespace(l=[]) %}{% for e in pending %}{% set ns.l = ns.l + [names_map[e]] %}{% endfor %}{{ ns.l | join(', ') }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": "Salon é, Bureau, Trois"
+  },
+  {
+   "template": "{{ {'u1': ['mobile_app_a'], 'u2': ['mobile_app_b']}.get(user or '', ['mobile_app_a', 'mobile_app_b']) }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "mobile_app_b"
+   ]
+  },
+  {
+   "template": "{{ (retried + pending) | unique | list }}",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": [
+    "cover.t_trois",
+    "cover.t_un",
+    "cover.t_deux"
+   ]
+  },
+  {
+   "template": "toujours pas ({{ state_attr('cover.t_deux', 'current_position') }} %), nouvelle",
+   "variables": {
+    "leaves": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "pending": [
+     "cover.t_un",
+     "cover.t_deux",
+     "cover.t_trois"
+    ],
+    "target": "0",
+    "start_positions": [
+     100,
+     60,
+     0
+    ],
+    "retried": [
+     "cover.t_trois"
+    ],
+    "reached": [
+     "cover.t_trois"
+    ],
+    "moving": [
+     "cover.t_deux"
+    ],
+    "names_map": {
+     "cover.t_un": "Salon é",
+     "cover.t_deux": "Bureau",
+     "cover.t_trois": "Trois"
+    },
+    "repeat": {
+     "index": 2
+    },
+    "from_retry": false,
+    "user": "u2"
+   },
+   "result": "toujours pas (40 %), nouvelle"
+  },
+  {
+   "template": "{{ wait.trigger is not none and wait.trigger.event is defined and wait.trigger.event.data.run != 'r1' }}",
+   "variables": {
+    "wait": {
+     "trigger": null
+    }
+   },
+   "result": false
+  },
+  {
+   "template": "{{ wait.trigger is not none and wait.trigger.event is defined and wait.trigger.event.data.run != 'r1' }}",
+   "variables": {
+    "wait": {
+     "trigger": {
+      "event": {
+       "data": {
+        "run": "r2"
+       }
+      }
+     }
+    }
+   },
+   "result": true
+  },
+  {
+   "template": "{{ wait.trigger is not none and wait.trigger.event is defined }}",
+   "variables": {
+    "wait": {
+     "trigger": {
+      "platform": "template"
+     }
+    }
+   },
+   "result": false
+  },
+  {
+   "template": "{% set ns = namespace(l=[]) %}\n{% for e, nom in piles.items() if states(e) | float(100) < seuil %}\n  {% set ns.l = ns.l + [nom ~ ' : ' ~ states(e) | float | round ~ ' %'] %}\n{% endfor %}\n{{ ns.l }}",
+   "variables": {
+    "seuil": 20,
+    "piles": {
+     "sensor.t_pile": "Thermo",
+     "sensor.t_mort": "IKEA",
+     "sensor.t_pile2": "Velux"
+    }
+   },
+   "result": [
+    "Thermo : 15 %"
+   ]
+  },
+  {
+   "template": "{{ faibles | count > 0 }}",
+   "variables": {
+    "faibles": [
+     "x"
+    ]
+   },
+   "result": true
+  },
+  {
+   "template": "{{ faibles | join('\n') }}",
+   "variables": {
+    "faibles": [
+     "a : 1 %",
+     "b : 2 %"
+    ]
+   },
+   "result": "a : 1 %\nb : 2 %"
+  },
+  {
+   "template": "{{ not state_attr('fan.t_vent', 'oscillating') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{% if is_state('binary_sensor.t_jour', 'on') %}\n  {{ 9 == 9 }}\n{% else %}\n  {{ 9 == 11 }}\n{% endif %}\n",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 1 + 2 * 3 }}",
+   "variables": {},
+   "result": 7
+  },
+  {
+   "template": "{{ 7 / 2 }}",
+   "variables": {},
+   "result": 3.5
+  },
+  {
+   "template": "{{ 6 / 2 }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ 7 // 2 }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ -7 // 2 }}",
+   "variables": {},
+   "result": -4
+  },
+  {
+   "template": "{{ -7 % 3 }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ 2 ** 10 }}",
+   "variables": {},
+   "result": 1024
+  },
+  {
+   "template": "{{ 2 ** -1 }}",
+   "variables": {},
+   "result": 0.5
+  },
+  {
+   "template": "{{ 1 ~ 2 ~ 'a' }}",
+   "variables": {},
+   "result": "12a"
+  },
+  {
+   "template": "{{ '1' + '2' }}",
+   "variables": {},
+   "result": 12
+  },
+  {
+   "template": "{{ 'ab' * 3 }}",
+   "variables": {},
+   "result": "ababab"
+  },
+  {
+   "template": "{{ [1] * 3 }}",
+   "variables": {},
+   "result": [
+    1,
+    1,
+    1
+   ]
+  },
+  {
+   "template": "{{ 1.0 }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ 0.1 + 0.2 }}",
+   "variables": {},
+   "result": 0.30000000000000004
+  },
+  {
+   "template": "{{ 1e20 }}",
+   "variables": {},
+   "result": "1e+20"
+  },
+  {
+   "template": "{{ 0.00001 }}",
+   "variables": {},
+   "result": "1e-05"
+  },
+  {
+   "template": "{{ 100000000000000000.0 }}",
+   "variables": {},
+   "result": "1e+17"
+  },
+  {
+   "template": "{{ 1_000 }}",
+   "variables": {},
+   "result": 1000
+  },
+  {
+   "template": "{{ -5 | abs }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ 1 if false }}",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "{{ (1 if false) is defined }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ true }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ none }}",
+   "variables": {},
+   "result": null
+  },
+  {
+   "template": "{{ True and None }}",
+   "variables": {},
+   "result": null
+  },
+  {
+   "template": "{{ '' or 'x' }}",
+   "variables": {},
+   "result": "x"
+  },
+  {
+   "template": "{{ not 1 }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 1 < 2 < 3 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 3 > 2 > 2 }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 'a' < 'b' }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 1 == 1.0 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ true == 1 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'a' in 'abc' }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'x' not in ['x'] }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 'k' in {'k': 1} }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ [1, 2.5, 'x', none, true, [], {}] }}",
+   "variables": {},
+   "result": [
+    1,
+    2.5,
+    "x",
+    null,
+    true,
+    [],
+    {}
+   ]
+  },
+  {
+   "template": "{{ {'a': 1, 'b': [1, 2]} }}",
+   "variables": {},
+   "result": {
+    "a": 1,
+    "b": [
+     1,
+     2
+    ]
+   }
+  },
+  {
+   "template": "{{ (1, 2) }}",
+   "variables": {},
+   "result": [
+    1,
+    2
+   ]
+  },
+  {
+   "template": "{{ (1,) }}",
+   "variables": {},
+   "result": [
+    1
+   ]
+  },
+  {
+   "template": "{{ 1, 2 }}",
+   "variables": {},
+   "result": [
+    1,
+    2
+   ]
+  },
+  {
+   "template": "{{ \"it's\" }}",
+   "variables": {},
+   "result": "it's"
+  },
+  {
+   "template": "{{ [\"it's\", 'a\"b', 'l\\n', 'é'] }}",
+   "variables": {},
+   "result": [
+    "it's",
+    "a\"b",
+    "l\n",
+    "é"
+   ]
+  },
+  {
+   "template": "{{ 'abc'[0] }}",
+   "variables": {},
+   "result": "a"
+  },
+  {
+   "template": "{{ 'abc'[-1] }}",
+   "variables": {},
+   "result": "c"
+  },
+  {
+   "template": "{{ 'héllo'[1:3] }}",
+   "variables": {},
+   "result": "él"
+  },
+  {
+   "template": "{{ [1,2,3,4][1:] }}",
+   "variables": {},
+   "result": [
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "template": "{{ [1,2,3,4][:-1] }}",
+   "variables": {},
+   "result": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "template": "{{ [1,2,3,4][::2] }}",
+   "variables": {},
+   "result": [
+    1,
+    3
+   ]
+  },
+  {
+   "template": "{{ [1,2,3][::-1] }}",
+   "variables": {},
+   "result": [
+    3,
+    2,
+    1
+   ]
+  },
+  {
+   "template": "{{ [1][5] }}",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "{{ [1][5] is defined }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ nope }}",
+   "variables": {},
+   "error": "'nope' is undefined"
+  },
+  {
+   "template": "{{ nope.x }}",
+   "variables": {},
+   "error": "'nope' is undefined"
+  },
+  {
+   "template": "{{ nope | default('d') }}",
+   "variables": {},
+   "result": "d"
+  },
+  {
+   "template": "{{ '' | default('d') }}",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "{{ '' | default('d', true) }}",
+   "variables": {},
+   "result": "d"
+  },
+  {
+   "template": "{{ {'a': {'b': 3}}.a.b }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ {'a': 1}['a'] }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ {'a': 1}.zz is none }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ {'items': 5}['items'] }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{% for i in range(3) %}{{ i }}{% endfor %}",
+   "variables": {},
+   "result": "012"
+  },
+  {
+   "template": "{% for i in range(2, 10, 3) %}{{ i }},{% endfor %}",
+   "variables": {},
+   "result": [
+    2,
+    5,
+    8
+   ]
+  },
+  {
+   "template": "{% for i in [] %}x{% else %}vide{% endfor %}",
+   "variables": {},
+   "result": "vide"
+  },
+  {
+   "template": "{% for a in 'xyz' %}{{ loop.index }}{{ loop.index0 }}{{ loop.first }}{{ loop.last }}{{ loop.length }}{{ loop.revindex }} {% endfor %}",
+   "variables": {},
+   "result": "10TrueFalse33 21FalseFalse32 32FalseTrue31"
+  },
+  {
+   "template": "{% for k, v in {'a': 1, 'b': 2}.items() %}{{ k }}={{ v }};{% endfor %}",
+   "variables": {},
+   "result": "a=1;b=2;"
+  },
+  {
+   "template": "{% for a, b in [[1, 2], [3, 4]] %}{{ a + b }} {% endfor %}",
+   "variables": {},
+   "result": "3 7"
+  },
+  {
+   "template": "{% for i in range(5) %}{% if i == 1 %}{% continue %}{% endif %}{% if i == 3 %}{% break %}{% endif %}{{ i }}{% endfor %}",
+   "variables": {},
+   "result": "02"
+  },
+  {
+   "template": "{% set x = 1 %}{% for i in [1, 2] %}{% set x = x + i %}{% endfor %}{{ x }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{% set x = 1 %}{% if true %}{% set x = 2 %}{% endif %}{{ x }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{% set a, b = 1, 2 %}{{ a }}{{ b }}",
+   "variables": {},
+   "result": 12
+  },
+  {
+   "template": "{% set x %}hé {{ 1 + 1 }}{% endset %}{{ x }}",
+   "variables": {},
+   "result": "hé 2"
+  },
+  {
+   "template": "{% macro m(a, b=2) %}{{ a + b }}{% endmacro %}{{ m(1) }} {{ m(1, b=5) }}",
+   "variables": {},
+   "result": "3 6"
+  },
+  {
+   "template": "a {#- c -#} b",
+   "variables": {},
+   "result": "ab"
+  },
+  {
+   "template": "{% raw %}{{ x }}{% endraw %}",
+   "variables": {},
+   "result": "{{ x }}"
+  },
+  {
+   "template": "x  \n  {%- if true %} y {%- endif %}  z",
+   "variables": {},
+   "result": "x y  z"
+  },
+  {
+   "template": "  {{ 1 }}  ",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ '{{' }}",
+   "variables": {},
+   "result": "{{"
+  },
+  {
+   "template": "{% if 0 %}a{% elif [] %}b{% elif 'x' %}c{% else %}d{% endif %}",
+   "variables": {},
+   "result": "c"
+  },
+  {
+   "template": "{{ 'oui' if 2 > 1 else 'non' }}",
+   "variables": {},
+   "result": "oui"
+  },
+  {
+   "template": "{{ 3 is odd }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 4 is divisibleby 2 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 4 is divisibleby(3) }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 'a' is string }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 1 is number }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ true is number }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ [] is iterable }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ {} is mapping }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'a' is sequence }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ none is none }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 5 is gt 3 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 5 is not lt(3) }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 1 is in [1, 2] }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'abc' is match('a.') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'xabc' is search('ab') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'abc' | upper }}",
+   "variables": {},
+   "result": "ABC"
+  },
+  {
+   "template": "{{ 'ABC é' | lower }}",
+   "variables": {},
+   "result": "abc é"
+  },
+  {
+   "template": "{{ 'hello world' | title }}",
+   "variables": {},
+   "result": "Hello World"
+  },
+  {
+   "template": "{{ 'hELLO wORLD' | capitalize }}",
+   "variables": {},
+   "result": "Hello world"
+  },
+  {
+   "template": "{{ '  x ' | trim }}|",
+   "variables": {},
+   "result": "x|"
+  },
+  {
+   "template": "{{ 'a-b-c' | replace('-', '+') }}",
+   "variables": {},
+   "result": "a+b+c"
+  },
+  {
+   "template": "{{ 'a-b'.split('-') }}",
+   "variables": {},
+   "result": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "template": "{{ 'a  b c'.split() }}",
+   "variables": {},
+   "result": [
+    "a",
+    "b",
+    "c"
+   ]
+  },
+  {
+   "template": "{{ 'abc'.startswith('a') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'a.b'.split('.')[1] }}",
+   "variables": {},
+   "result": "b"
+  },
+  {
+   "template": "{{ ' x '.strip() }}|",
+   "variables": {},
+   "result": "x|"
+  },
+  {
+   "template": "{{ '-'.join(['a', 'b']) }}",
+   "variables": {},
+   "result": "a-b"
+  },
+  {
+   "template": "{{ 'abc' | length }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ 'é' | length }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ 'abc' | list }}",
+   "variables": {},
+   "result": [
+    "a",
+    "b",
+    "c"
+   ]
+  },
+  {
+   "template": "{{ 'cba' | sort | join }}",
+   "variables": {},
+   "result": "abc"
+  },
+  {
+   "template": "{{ 'abc' | reverse }}",
+   "variables": {},
+   "result": "cba"
+  },
+  {
+   "template": "{{ [1, 2] | reverse | list }}",
+   "variables": {},
+   "result": [
+    2,
+    1
+   ]
+  },
+  {
+   "template": "{{ '12' | int }}",
+   "variables": {},
+   "result": 12
+  },
+  {
+   "template": "{{ '12.7' | int }}",
+   "variables": {},
+   "result": 12
+  },
+  {
+   "template": "{{ 'x' | int(5) }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ 'x' | int }}",
+   "variables": {},
+   "error": "ValueError: Template error: int got invalid input 'x' when rendering template '{{ 'x' | int }}' but no default was specified"
+  },
+  {
+   "template": "{{ none | int(3) }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ '3.50' | float }}",
+   "variables": {},
+   "result": 3.5
+  },
+  {
+   "template": "{{ 'x' | float('y') }}",
+   "variables": {},
+   "result": "y"
+  },
+  {
+   "template": "{{ 'x' | float }}",
+   "variables": {},
+   "error": "ValueError: Template error: float got invalid input 'x' when rendering template '{{ 'x' | float }}' but no default was specified"
+  },
+  {
+   "template": "{{ 2.5 | round }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ 3.5 | round }}",
+   "variables": {},
+   "result": 4
+  },
+  {
+   "template": "{{ 2.345 | round(2) }}",
+   "variables": {},
+   "result": 2.35
+  },
+  {
+   "template": "{{ 2.341 | round(1, 'ceil') }}",
+   "variables": {},
+   "result": 2.4
+  },
+  {
+   "template": "{{ 2.39 | round(1, 'floor') }}",
+   "variables": {},
+   "result": 2.3
+  },
+  {
+   "template": "{{ 2.7 | round(0) }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ 5 | round(1) }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ 21.349999 | round(1) }}",
+   "variables": {},
+   "result": 21.3
+  },
+  {
+   "template": "{{ '7' | float + 1 }}",
+   "variables": {},
+   "result": 8
+  },
+  {
+   "template": "{{ int('4') + float('1.5') }}",
+   "variables": {},
+   "result": 5.5
+  },
+  {
+   "template": "{{ 'on' | bool }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'zz' | bool(false) }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ bool('zz') }}",
+   "variables": {},
+   "error": "ValueError: Template error: bool got invalid input 'zz' when rendering template '{{ bool('zz') }}' but no default was specified"
+  },
+  {
+   "template": "{{ [3, 1, 2] | sort }}",
+   "variables": {},
+   "result": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "template": "{{ [3, 1, 2] | sort(reverse=true) }}",
+   "variables": {},
+   "result": [
+    3,
+    2,
+    1
+   ]
+  },
+  {
+   "template": "{{ ['b', 'A', 'c'] | sort }}",
+   "variables": {},
+   "result": [
+    "A",
+    "b",
+    "c"
+   ]
+  },
+  {
+   "template": "{{ [1, 2, 3] | sum }}",
+   "variables": {},
+   "result": 6
+  },
+  {
+   "template": "{{ [1.5, 2] | sum }}",
+   "variables": {},
+   "result": 3.5
+  },
+  {
+   "template": "{{ [1, 5, 3] | max }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ max(1, 5) }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ min([4, 2]) }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ [1, 2] | first }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ [1, 2] | last }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ [] | first }}",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "{{ [1, 1, 2] | unique | list }}",
+   "variables": {},
+   "result": [
+    1,
+    2
+   ]
+  },
+  {
+   "template": "{{ ['a', 'A'] | unique | list }}",
+   "variables": {},
+   "result": [
+    "a"
+   ]
+  },
+  {
+   "template": "{{ [{'n': 1, 'v': true}, {'n': 2, 'v': false}] | selectattr('v') | map(attribute='n') | list }}",
+   "variables": {},
+   "result": [
+    1
+   ]
+  },
+  {
+   "template": "{{ [{'n': 1}, {'n': 2}] | selectattr('n', 'gt', 1) | list }}",
+   "variables": {},
+   "result": [
+    {
+     "n": 2
+    }
+   ]
+  },
+  {
+   "template": "{{ [{'n': 1}, {'n': 2}] | rejectattr('n', 'eq', 1) | list }}",
+   "variables": {},
+   "result": [
+    {
+     "n": 2
+    }
+   ]
+  },
+  {
+   "template": "{{ [{'n': 2}, {'n': 1}] | sort(attribute='n') }}",
+   "variables": {},
+   "result": [
+    {
+     "n": 1
+    },
+    {
+     "n": 2
+    }
+   ]
+  },
+  {
+   "template": "{{ [{'n': 2}, {'n': 1}] | sum(attribute='n') }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ [0, 1, '', 'a'] | select | list }}",
+   "variables": {},
+   "result": [
+    1,
+    "a"
+   ]
+  },
+  {
+   "template": "{{ ['a', 'b'] | map('upper') | list }}",
+   "variables": {},
+   "result": [
+    "A",
+    "B"
+   ]
+  },
+  {
+   "template": "{{ [1, 2] | map('string') | list }}",
+   "variables": {},
+   "result": [
+    "1",
+    "2"
+   ]
+  },
+  {
+   "template": "{{ {'b': 1, 'a': 2} | dictsort }}",
+   "variables": {},
+   "result": [
+    [
+     "a",
+     2
+    ],
+    [
+     "b",
+     1
+    ]
+   ]
+  },
+  {
+   "template": "{{ {'a': 1} | items | list }}",
+   "variables": {},
+   "result": [
+    [
+     "a",
+     1
+    ]
+   ]
+  },
+  {
+   "template": "{{ {'a': 1}.keys() | list }}",
+   "variables": {},
+   "result": [
+    "a"
+   ]
+  },
+  {
+   "template": "{{ {'a': 1} | list }}",
+   "variables": {},
+   "result": [
+    "a"
+   ]
+  },
+  {
+   "template": "{{ [1, 2] | join('-') }}",
+   "variables": {},
+   "result": "1-2"
+  },
+  {
+   "template": "{{ [[1, 2], [3]] | flatten }}",
+   "variables": {},
+   "result": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "template": "{{ [1, 2] | contains(2) }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ dict(a=1, b='x') }}",
+   "variables": {},
+   "result": {
+    "a": 1,
+    "b": "x"
+   }
+  },
+  {
+   "template": "{{ [1, 2, 3] | random is number }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ {'a': [1, 'é', true, none, 1.5]} | to_json }}",
+   "variables": {},
+   "result": "{\"a\":[1,\"é\",true,null,1.5]}"
+  },
+  {
+   "template": "{{ '{\"a\": [1, 2]}' | from_json }}",
+   "variables": {},
+   "result": {
+    "a": [
+     1,
+     2
+    ]
+   }
+  },
+  {
+   "template": "{{ ('{\"a\": 5}' | from_json).a }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ 'Été à Paris' | slugify }}",
+   "variables": {},
+   "result": "ete_a_paris"
+  },
+  {
+   "template": "{{ iif(1 > 0, 'y', 'n') }}",
+   "variables": {},
+   "result": "y"
+  },
+  {
+   "template": "{{ true | iif('y', 'n') }}",
+   "variables": {},
+   "result": "y"
+  },
+  {
+   "template": "{{ 3 | multiply(2) }}",
+   "variables": {},
+   "result": 6
+  },
+  {
+   "template": "{{ 3 | add(2) }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ 'a1b22' | regex_replace('[0-9]+', '#') }}",
+   "variables": {},
+   "result": "a#b#"
+  },
+  {
+   "template": "{{ 'abc' | regex_match('b') }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 'abc' | regex_search('b') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'a1b22' | regex_findall('[0-9]+') }}",
+   "variables": {},
+   "result": [
+    "1",
+    "22"
+   ]
+  },
+  {
+   "template": "{{ states('sensor.t_pile') }}",
+   "variables": {},
+   "result": 15.4
+  },
+  {
+   "template": "{{ states('sensor.t_pile') | float }}",
+   "variables": {},
+   "result": 15.4
+  },
+  {
+   "template": "{{ states('sensor.nexiste') }}",
+   "variables": {},
+   "result": "unknown"
+  },
+  {
+   "template": "{{ states('sensor.t_mort') }}",
+   "variables": {},
+   "result": "unavailable"
+  },
+  {
+   "template": "{{ states.sensor.t_pile.state }}",
+   "variables": {},
+   "result": 15.4
+  },
+  {
+   "template": "{{ states.sensor.t_pile.name }}",
+   "variables": {},
+   "result": "Pile é"
+  },
+  {
+   "template": "{{ states.sensor.t_pile2.name }}",
+   "variables": {},
+   "result": "t pile2"
+  },
+  {
+   "template": "{{ states.sensor.t_pile.attributes.unit_of_measurement }}",
+   "variables": {},
+   "result": "%"
+  },
+  {
+   "template": "{{ states.sensor.t_pile.entity_id }}",
+   "variables": {},
+   "result": "sensor.t_pile"
+  },
+  {
+   "template": "{{ states.sensor.t_pile.domain }}",
+   "variables": {},
+   "result": "sensor"
+  },
+  {
+   "template": "{{ states.sensor.t_pile.object_id }}",
+   "variables": {},
+   "result": "t_pile"
+  },
+  {
+   "template": "{{ states.sensor.nexiste }}",
+   "variables": {},
+   "result": null
+  },
+  {
+   "template": "{{ states.sensor.nexiste.state }}",
+   "variables": {},
+   "error": "'None' has no attribute 'state'"
+  },
+  {
+   "template": "{{ states['cover.t_un'].state }}",
+   "variables": {},
+   "result": "open"
+  },
+  {
+   "template": "{{ states('sensor.t_pile', with_unit=True) }}",
+   "variables": {},
+   "result": "15.4 %"
+  },
+  {
+   "template": "{{ states('sensor.t_pile', rounded=True) }}",
+   "variables": {},
+   "result": 15.4
+  },
+  {
+   "template": "{{ states.cover | selectattr('state', 'eq', 'open') | map(attribute='entity_id') | select('search', 't_') | list }}",
+   "variables": {},
+   "result": [
+    "cover.t_un"
+   ]
+  },
+  {
+   "template": "{{ states.cover | map(attribute='entity_id') | select('match', 'cover.t_') | list }}",
+   "variables": {},
+   "result": [
+    "cover.t_un",
+    "cover.t_deux",
+    "cover.t_trois"
+   ]
+  },
+  {
+   "template": "{{ expand('cover.t_un', 'cover.t_deux') | map(attribute='name') | list }}",
+   "variables": {},
+   "result": [
+    "t deux",
+    "Volet un"
+   ]
+  },
+  {
+   "template": "{{ state_attr('cover.t_un', 'nope') }}",
+   "variables": {},
+   "result": null
+  },
+  {
+   "template": "{{ state_attr('cover.nope', 'x') is none }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ state_attr('fan.t_vent', 'preset_modes')[1] }}",
+   "variables": {},
+   "result": "b"
+  },
+  {
+   "template": "{{ is_state('cover.t_un', 'open') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ is_state('cover.t_un', ['open', 'x']) }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ is_state_attr('cover.t_un', 'current_position', 100) }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ has_value('sensor.t_mort') }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ has_value('sensor.t_pile') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'sensor.t_pile' | states }}",
+   "variables": {},
+   "result": 15.4
+  },
+  {
+   "template": "{{ 'cover.t_un' | state_attr('current_position') }}",
+   "variables": {},
+   "result": 100
+  },
+  {
+   "template": "{{ 'cover.t_un' is is_state('open') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'sensor.t_mort' is has_value }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ as_timestamp('2026-12-31T12:00:00+01:00') }}",
+   "variables": {},
+   "result": 1798714800
+  },
+  {
+   "template": "{{ as_timestamp('nope', 5) }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ as_timestamp('2026-07-01 12:00:00') }}",
+   "variables": {},
+   "result": 1782900000
+  },
+  {
+   "template": "{{ 1767178800 | timestamp_custom('%Y-%m-%d %H:%M:%S') }}",
+   "variables": {},
+   "result": "2025-12-31 12:00:00"
+  },
+  {
+   "template": "{{ 1782900000 | timestamp_custom('%d/%m/%y %H h %M %A %a %B %b %j %I %p') }}",
+   "variables": {},
+   "result": "01/07/26 12 h 00 Wednesday Wed July Jul 182 12 PM"
+  },
+  {
+   "template": "{{ 1767178800 | timestamp_custom('%H:%M', false) }}",
+   "variables": {},
+   "result": "11:00"
+  },
+  {
+   "template": "{{ 1767178800 | timestamp_local }}",
+   "variables": {},
+   "result": "2025-12-31T12:00:00+01:00"
+  },
+  {
+   "template": "{{ 1767178800 | timestamp_utc }}",
+   "variables": {},
+   "result": "2025-12-31T11:00:00+00:00"
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00') }}",
+   "variables": {},
+   "result": "2026-12-31 12:00:00+00:00"
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00').hour }}",
+   "variables": {},
+   "result": 12
+  },
+  {
+   "template": "{{ as_local(as_datetime('2026-12-31T12:00:00+00:00')) }}",
+   "variables": {},
+   "result": "2026-12-31 13:00:00+01:00"
+  },
+  {
+   "template": "{{ as_local(as_datetime('2026-12-31T12:00:00+00:00')).strftime('%H:%M') }}",
+   "variables": {},
+   "result": "13:00"
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00').isoformat() }}",
+   "variables": {},
+   "result": "2026-12-31T12:00:00+00:00"
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00').weekday() }}",
+   "variables": {},
+   "result": 3
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00').timestamp() }}",
+   "variables": {},
+   "result": 1798718400
+  },
+  {
+   "template": "{{ timedelta(hours=1, minutes=30) }}",
+   "variables": {},
+   "result": "1:30:00"
+  },
+  {
+   "template": "{{ timedelta(days=2, seconds=5) }}",
+   "variables": {},
+   "result": "2 days, 0:00:05"
+  },
+  {
+   "template": "{{ timedelta(hours=1).total_seconds() }}",
+   "variables": {},
+   "result": 3600
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00') + timedelta(hours=36) }}",
+   "variables": {},
+   "result": "2027-01-02 00:00:00+00:00"
+  },
+  {
+   "template": "{{ (as_datetime('2026-12-31T12:00:00+00:00') - as_datetime('2026-12-30T11:00:00+00:00')) }}",
+   "variables": {},
+   "result": "1 day, 1:00:00"
+  },
+  {
+   "template": "{{ (as_datetime('2026-12-31T12:00:00+00:00') - as_datetime('2026-12-30T11:00:00+00:00')).days }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ as_datetime('2026-12-31T12:00:00+00:00') > as_datetime('2026-12-30T11:00:00+00:00') }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ now().year >= 2026 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ now() - timedelta(days=1) < now() }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ as_timestamp(now()) > 1700000000 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ now().date() == now().date() }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ today_at('10:30').strftime('%H:%M') }}",
+   "variables": {},
+   "result": "10:30"
+  },
+  {
+   "template": "{{ (now() - states.sensor.t_pile.last_changed).total_seconds() < 600 }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 1 / 0 }}",
+   "variables": {},
+   "error": "ZeroDivisionError: division by zero"
+  },
+  {
+   "template": "{{ 'a' + 1 }}",
+   "variables": {},
+   "error": "TypeError: can only concatenate str (not \"int\") to str"
+  },
+  {
+   "template": "{{ 1 + }}",
+   "variables": {},
+   "error": "TemplateSyntaxError: unexpected 'end of print statement'"
+  },
+  {
+   "template": "{% if %}",
+   "variables": {},
+   "error": "TemplateSyntaxError: Expected an expression, got 'end of statement block'"
+  },
+  {
+   "template": "{% for %}",
+   "variables": {},
+   "error": "TemplateSyntaxError: Expected an expression, got 'end of statement block'"
+  },
+  {
+   "template": "{{ foo( }}",
+   "variables": {},
+   "error": "TemplateSyntaxError: unexpected '}', expected ')'"
+  },
+  {
+   "template": "{{ 'x' | nofilter }}",
+   "variables": {},
+   "error": "TemplateAssertionError: No filter named 'nofilter'."
+  },
+  {
+   "template": "{{ nofunc() }}",
+   "variables": {},
+   "error": "'nofunc' is undefined"
+  },
+  {
+   "template": "{% endif %}",
+   "variables": {},
+   "error": "TemplateSyntaxError: Encountered unknown tag 'endif'."
+  },
+  {
+   "template": "{% if true %}",
+   "variables": {},
+   "error": "TemplateSyntaxError: Unexpected end of template. Jinja was looking for the following tags: 'elif' or 'else' or 'endif'. The innermost block that needs to be closed is 'if'."
+  },
+  {
+   "template": "{{ 'a' }",
+   "variables": {},
+   "error": "TemplateSyntaxError: unexpected '}'"
+  },
+  {
+   "template": "plain text",
+   "variables": {},
+   "result": "plain text"
+  },
+  {
+   "template": "",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "08",
+   "variables": {},
+   "result": "08"
+  },
+  {
+   "template": "007",
+   "variables": {},
+   "result": "007"
+  },
+  {
+   "template": "+5",
+   "variables": {},
+   "result": "+5"
+  },
+  {
+   "template": "1.50",
+   "variables": {},
+   "result": "1.50"
+  },
+  {
+   "template": "1e5",
+   "variables": {},
+   "result": "1e5"
+  },
+  {
+   "template": "[1, 2",
+   "variables": {},
+   "result": "[1, 2"
+  },
+  {
+   "template": "null",
+   "variables": {},
+   "result": "null"
+  },
+  {
+   "template": "{{ '0x10' }}",
+   "variables": {},
+   "result": "0x10"
+  },
+  {
+   "template": "{{ '  5' }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ '1,2' }}",
+   "variables": {},
+   "result": [
+    1,
+    2
+   ]
+  },
+  {
+   "template": "{{ \"{'a': 1}\" }}",
+   "variables": {},
+   "result": {
+    "a": 1
+   }
+  },
+  {
+   "template": "{{ '(1)' }}",
+   "variables": {},
+   "result": "(1)"
+  },
+  {
+   "template": "{{ '\"q\"' }}",
+   "variables": {},
+   "result": "\"q\""
+  },
+  {
+   "template": "{{ '-3.0' }}",
+   "variables": {},
+   "result": -3
+  },
+  {
+   "template": "{{ '5.' }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ '+5' }}",
+   "variables": {},
+   "result": 5
+  },
+  {
+   "template": "{{ '08' }}",
+   "variables": {},
+   "result": "08"
+  },
+  {
+   "template": "{{ '1.50' }}",
+   "variables": {},
+   "result": 1.5
+  },
+  {
+   "template": "{{ 'true' }}",
+   "variables": {},
+   "result": "true"
+  },
+  {
+   "template": "{{ 'True' }}",
+   "variables": {},
+   "result": true
+  },
+  {
+   "template": "{{ 'None' }}",
+   "variables": {},
+   "result": null
+  },
+  {
+   "template": "{{ 'none' }}",
+   "variables": {},
+   "result": "none"
+  },
+  {
+   "template": "{{ '[none]' }}",
+   "variables": {},
+   "result": "[none]"
+  },
+  {
+   "template": "{{ '[None, True]' }}",
+   "variables": {},
+   "result": [
+    null,
+    true
+   ]
+  },
+  {
+   "template": "{{ '.5' }}",
+   "variables": {},
+   "result": 0.5
+  },
+  {
+   "template": "{{ '-' }}",
+   "variables": {},
+   "result": "-"
+  },
+  {
+   "template": "{{ '.' }}",
+   "variables": {},
+   "result": "."
+  },
+  {
+   "template": "{{ '- 5' }}",
+   "variables": {},
+   "result": "- 5"
+  },
+  {
+   "template": "{{ '[1, x]' }}",
+   "variables": {},
+   "result": "[1, x]"
+  },
+  {
+   "template": "{{ '{1: 2}' }}",
+   "variables": {},
+   "result": {
+    "1": 2
+   }
+  },
+  {
+   "template": "{{ '()' }}",
+   "variables": {},
+   "result": []
+  },
+  {
+   "template": "{{ '1_000' }}",
+   "variables": {},
+   "result": "1_000"
+  },
+  {
+   "template": "{{ '--5' }}",
+   "variables": {},
+   "result": "--5"
+  },
+  {
+   "template": "{{ '-0' }}",
+   "variables": {},
+   "result": 0
+  },
+  {
+   "template": "{{ '00' }}",
+   "variables": {},
+   "result": "00"
+  },
+  {
+   "template": "{{ '0.0' }}",
+   "variables": {},
+   "result": 0
+  },
+  {
+   "template": "{{ \"'a' 'b'\" }}",
+   "variables": {},
+   "result": "'a' 'b'"
+  },
+  {
+   "template": "{{ '[1,]' }}",
+   "variables": {},
+   "result": [
+    1
+   ]
+  },
+  {
+   "template": "{{ '{}' }}",
+   "variables": {},
+   "result": {}
+  },
+  {
+   "template": "{{ {'a': 1}.zz }}",
+   "variables": {},
+   "result": ""
+  },
+  {
+   "template": "{{ loop }}",
+   "variables": {},
+   "error": "'loop' is undefined"
+  },
+  {
+   "template": "{{ 'a' is defined and nope is defined }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ [1,2,3] | select('gt', 1) | first }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ '%.1f' | upper }}",
+   "variables": {},
+   "result": "%.1F"
+  },
+  {
+   "template": "{{ (now() - timedelta(hours=2)) | relative_time }}",
+   "variables": {},
+   "result": "2 hours"
+  },
+  {
+   "template": "{{ [3,1] | average }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ [1,2,9] | median }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{% set l = [1] %}{{ l.append(2) }}",
+   "variables": {},
+   "error": "access to attribute 'append' of 'list' object is unsafe."
+  },
+  {
+   "template": "{{ 5 | string ~ 'x' }}",
+   "variables": {},
+   "result": "5x"
+  },
+  {
+   "template": "{{ 10 | multiply('x', 7) }}",
+   "variables": {},
+   "result": 7
+  },
+  {
+   "template": "{{ -5 % 3 ~ 'a' }}",
+   "variables": {},
+   "result": "1a"
+  },
+  {
+   "template": "{{ 2 ** 3 ** 2 }}",
+   "variables": {},
+   "result": 64
+  },
+  {
+   "template": "{{ -2 ** 2 }}",
+   "variables": {},
+   "result": 4
+  },
+  {
+   "template": "{{ 'a,b' | replace(',', '') }}",
+   "variables": {},
+   "result": "ab"
+  },
+  {
+   "template": "{{ 'x' * 0 }}|",
+   "variables": {},
+   "result": "|"
+  },
+  {
+   "template": "{{ 1.5 // 1 }}",
+   "variables": {},
+   "result": 1
+  },
+  {
+   "template": "{{ 7.5 % 2 }}",
+   "variables": {},
+   "result": 1.5
+  },
+  {
+   "template": "{{ True + 1 }}",
+   "variables": {},
+   "result": 2
+  },
+  {
+   "template": "{{ none == false }}",
+   "variables": {},
+   "result": false
+  },
+  {
+   "template": "{{ 'É' | lower }}",
+   "variables": {},
+   "result": "é"
+  },
+  {
+   "template": "{{ \"l'été\" | slugify }}",
+   "variables": {},
+   "result": "l_ete"
+  },
+  {
+   "template": "{{ 'Ça va ? Oui' | slugify }}",
+   "variables": {},
+   "result": "ca_va_oui"
+  },
+  {
+   "template": "{{ \"l’été\" | slugify }}",
+   "variables": {},
+   "result": "lete"
+  },
+  {
+   "template": "{{ 3 | multiply(2) | string }}|",
+   "variables": {},
+   "result": "6.0|"
+  },
+  {
+   "template": "{{ '3' | add(2) }}|",
+   "variables": {},
+   "result": "5.0|"
+  },
+  {
+   "template": "{{ 'Mi  Fan 2' | slugify }}",
+   "variables": {},
+   "result": "mi_fan_2"
+  },
+  {
+   "template": "{{ as_datetime('2026-07-01 12:00:00') }}",
+   "variables": {},
+   "result": "2026-07-01 12:00:00"
+  },
+  {
+   "template": "{{ as_datetime('2026-07-01') }}",
+   "variables": {},
+   "result": "2026-07-01 00:00:00"
+  },
+  {
+   "template": "{{ as_local(as_datetime('2026-07-01 12:00:00')) }}",
+   "variables": {},
+   "result": "2026-07-01 12:00:00+02:00"
+  }
+ ]
+}

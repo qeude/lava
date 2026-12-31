@@ -1,0 +1,1 @@
+{"type":"module","private":true,"dependencies":{"playwright-core":"^1.66.1","tweetnacl":"^1.0.3"}}

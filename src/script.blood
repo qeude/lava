@@ -1,0 +1,612 @@
+/// Runs automations and scripts. A run is a stack of frames, moved forward until it has to wait; nothing here blocks.
+namespace lava
+
+enum Level {
+    Steps { steps: Vec<Val>, at: u64 },
+    /// `items` for for_each, `count` for a number of times; else `while` or `until` in `about` decide.
+    /// `outer`: the `repeat` of the loop around this one, given back at the end.
+    Loop { about: Val, items: Option<Vec<Val>>, count: Option<i64>, index: i64, outer: Val },
+}
+
+enum Waiting {
+    No,
+    Delay,
+    /// `since`: only what happened after the wait began can end it.
+    Triggers { triggers: Vec<Val>, seen: Vec<bool>, due: Vec<i64>, since: u64, go_on: bool },
+    Template { source: str, go_on: bool },
+}
+
+pub struct Doing {
+    entity: str, vars: Vec<Member>, frames: Vec<Level>,
+    waiting: Waiting, until: i64,      // ns, 0 for no limit
+    context: str, user: str,
+    started: bool,                     // false for a run queued behind another
+}
+
+/// Something that happened, kept until automations have seen it. `state`: what the entity was, for a change of state.
+pub struct Happening { n: u64, kind: str, data: str, at: i64, context: str, user: str }
+
+enum After { Go, Stop, Abort }
+
+const NS: i64 = 1000000000
+const MAX_RUN_STEPS: u64 = 10000
+
+/// Keeps what happened, when an automation or a wait could look at it.
+pub fn Home.happened(mut h: Home, kind: str, data: str, at: i64, context: str, user: str) {
+    h.count += 1
+    if h.recipes.is_empty() { return }
+    if h.happenings.len() < 2000 { h.happenings.push(Happening { n: h.count, kind: kind.clone(), data: data.clone(), at, context: context.clone(), user: user.clone() }) }
+}
+
+/// Puts automations and scripts in the house; their entities keep the state they had.
+pub fn Home.adopt(mut h: Home, move all: Vec<Recipe>) needs { std.sys.Clock, std.sys.Random } {
+    let now = wall()
+    for r in move all {
+        let attrs: Map<str, str> = Map.new()
+        let auto = r.entity.starts_with("automation.")
+        attrs.insert("last_triggered", "null")
+        attrs.insert("mode", quote(r.mode))
+        attrs.insert("current", "0")
+        if r.mode == "parallel" || r.mode == "queued" { attrs.insert("max", "${r.max}") }
+        if auto { attrs.insert("id", quote(r.unique)) }
+        h.add(r.entity, r.name, if auto { "automation" } else { "script" }, "", if auto { "on" } else { "off" }, move attrs)
+        // Whatever ran when the server stopped isn't running any more.
+        let calm: Map<str, str> = Map.new()
+        calm.insert("current", "0")
+        let was = h.entity(r.entity)
+        if was is .Some(e) { h.set(r.entity, if auto { e.state } else { "off" }, calm, e.context, e.by) }
+        for i in 0..r.triggers.len() {
+            r.due[i] = next_time(h.zone, r.triggers[i], now)
+            r.seen[i] = h.template_holds(r.triggers[i], r.variables, now)
+        }
+        h.recipes.push(move r)
+    }
+    h.happenings.clear()
+    h.happened("homeassistant_start", "{}", now, context_id(), "")
+}
+
+/// The next moment a time trigger names, 0 when it isn't one.
+fn next_time(zone: time.TimeZone, t: Val, now: i64) -> i64 {
+    if trigger_kind(t) != "time" { return 0 }
+    let best: i64 = 0
+    let today = floor_div(floor_div(now, NS) + offset_at(zone, now, LOCAL), 86400)
+    for a in as_list(t.member("at")) {
+        let .Some(clock) = parse_clock(if a is .Text(s) { s } else { "" }) else { continue }
+        for d in 0..3 {
+            let day: i64 = today + d.to_i64()
+            let at = local_to_unix(zone, day * 86400 + clock / NS) * NS
+            if at > now { if best == 0 || at < best { best = at }; break }
+        }
+    }
+    best
+}
+
+fn Home.template_holds(h: Home, t: Val, vars: Vec<Member>, now: i64) -> bool {
+    if trigger_kind(t) != "template" { return false }
+    let s = h.render_at(word_at(t, "value_template"), vars, false, now) catch { BadTemplate { .. } => return false }
+    std.text.ascii_lower_str(s) == "true"
+}
+
+// ---- what sets things off ----
+
+fn context_val(context: str, user: str) -> Val { let c = split_context(context); .Dict([Member { key: "id", value: text(c.0) }, Member { key: "parent_id", value: if c.1.is_empty() { .None } else { text(c.1) } }, Member { key: "user_id", value: if user.is_empty() { .None } else { text(user) } }]) }
+
+/// The `trigger` variable, when what happened matches.
+fn Home.matches(h: Home, t: Val, x: Happening, vars: Vec<Member>) -> Option<Val> {
+    let kind = trigger_kind(t)
+    let out: Vec<Member> = [Member { key: "platform", value: text(kind) }, Member { key: "id", value: text(word_at(t, "id")) }]
+    match kind {
+        "event" => {
+            let named = false
+            for k in as_list(t.member("event_type")) { if k is .Text(s) { if s == x.kind { named = true } } }
+            if !named { return .None }
+            let data = read_json(x.data)
+            for m in as_members(t.member("event_data")) {
+                let want = h.fill(m.value, vars, x.at) catch { BadTemplate { .. } => return .None }
+                match data.member(m.key) { .Some(got) => if !equals(got, want) { return .None }, .None => return .None }
+            }
+            let context = context_val(x.context, x.user)
+            for m in as_members(t.member("context")) { match context.member(m.key) { .Some(got) => { let ok = false; for w in as_list(.Some(m.value.clone())) { if equals(w, got) { ok = true } }; if !ok { return .None } }, .None => return .None } }
+            let event: Vec<Member> = [Member { key: "event_type", value: text(x.kind) }, Member { key: "data", value: data }, Member { key: "origin", value: .Text("LOCAL") }, Member { key: "time_fired", value: .Time { ns: x.at, offset: 0 } }, Member { key: "context", value: context }]
+            out.push(Member { key: "event", value: .Dict(event) })
+            out.push(Member { key: "description", value: .Text("event '${x.kind}'") })
+        },
+        "state" => {
+            if x.kind != "state_changed" { return .None }
+            let data = read_json(x.data)
+            let id = word_at(data, "entity_id")
+            let named = false
+            for k in as_list(t.member("entity_id")) { if k is .Text(s) { if s == id { named = true } } }
+            if !named { return .None }
+            let old = data.member("old_state") ?? .None
+            let new = data.member("new_state") ?? .None
+            let from = state_or_attr(old, word_at(t, "attribute"))
+            let to = state_or_attr(new, word_at(t, "attribute"))
+            // With from, to or attribute, only a change of that value counts.
+            let precise = t.member("from") is .Some(_) || t.member("to") is .Some(_) || t.member("attribute") is .Some(_)
+            if precise && equals(from, to) { return .None }
+            if !allowed(t.member("from"), from) || !allowed(t.member("to"), to) { return .None }
+            out.push(Member { key: "entity_id", value: text(id) })
+            out.push(Member { key: "from_state", value: old })
+            out.push(Member { key: "to_state", value: new })
+            out.push(Member { key: "description", value: .Text("state of $id") })
+        },
+        "homeassistant" => {
+            if x.kind != "homeassistant_start" || word_at(t, "event") != "start" { return .None }
+            out.push(Member { key: "event", value: .Text("start") })
+            out.push(Member { key: "description", value: .Text("Home Assistant starting") })
+        },
+        _ => return .None,
+    }
+    .Some(.Dict(out))
+}
+
+fn state_or_attr(s: Val, name: str) -> Val { if name.is_empty() { s.member("state") ?? .None } else { (s.member("attributes") ?? .None).member(name) ?? .None } }
+fn allowed(want: Option<Val>, got: Val) -> bool {
+    match want { .None => return true, .Some(.None) => return true, _ => () }
+    for w in as_list(want) { if equals(w, got) { return true } }
+    false
+}
+
+/// Looks at everything that happened and at the clock, and moves on every run that can. Call it after each turn of the loop.
+pub fn Home.think(mut h: Home) needs { std.sys.Clock, std.sys.Random } { h.think_at(wall()) }
+
+pub fn Home.think_at(mut h: Home, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    if h.recipes.is_empty() { return }
+    for _turn in 0..50u64 {
+        let batch: Vec<Happening> = std.mem.take(mut h.happenings)
+        let changed: str = ""
+        let cause: str = ""
+        for x in batch { if x.kind == "state_changed" { changed = word_at(read_json(x.data), "entity_id"); cause = x.context.clone() }; h.look(x, now) }
+        h.look_around(now, changed, cause)
+        h.move_on(now)
+        if h.happenings.is_empty() { return }
+    }
+}
+
+/// One happening, against every trigger and every wait.
+fn Home.look(mut h: Home, x: Happening, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    for i in 0..h.recipes.len() {
+        if !h.recipes[i].entity.starts_with("automation.") || !h.enabled(h.recipes[i].entity) { continue }
+        for k in 0..h.recipes[i].triggers.len() {
+            let t = h.recipes[i].triggers[k].clone()
+            if h.matches(t, x, h.recipes[i].variables) is .Some(v) { h.trigger(i, k, v, now, x.context) }
+        }
+    }
+    for i in 0..h.doing.len() {
+        let hit: Option<Val> = .None
+        match h.doing[i].waiting {
+            .Triggers { triggers, since, .. } => if x.n > since { for t in triggers { if hit is .None { hit = h.matches(t, x, h.doing[i].vars) } } },
+            _ => (),
+        }
+        if hit is .Some(v) { h.end_wait(i, .Some(v.clone()), now) }
+    }
+}
+
+/// The clock and the templates, which nothing announces.
+fn Home.look_around(mut h: Home, now: i64, changed: str, cause: str) needs { std.sys.Clock, std.sys.Random } {
+    let minute = floor_div(now, 60 * NS)
+    let look = !changed.is_empty() || minute != h.minute
+    h.minute = minute
+    for i in 0..h.recipes.len() {
+        for k in 0..h.recipes[i].triggers.len() {
+            let t = h.recipes[i].triggers[k].clone()
+            let kind = trigger_kind(t)
+            if kind == "time" && now >= h.recipes[i].due[k] {
+                h.recipes[i].due[k] = next_time(h.zone, t, now)
+                if h.enabled(h.recipes[i].entity) { h.trigger(i, k, clock_trigger("time", now), now, "") }
+            }
+            if kind == "template" && look {
+                let holds = h.template_holds(t, h.recipes[i].variables, now)
+                let was = h.recipes[i].seen[k]
+                h.recipes[i].seen[k] = holds
+                if holds && !was && h.enabled(h.recipes[i].entity) { h.trigger(i, k, template_trigger(changed), now, cause) }
+            }
+        }
+    }
+    for i in 0..h.doing.len() {
+        let vars = h.doing[i].vars.clone()
+        let hit: Option<Val> = .None
+        let ends = false
+        match h.doing[i].waiting.clone() {
+            .Triggers { triggers, seen, due, since, go_on } => {
+                for k in 0..triggers.len() {
+                    if due[k] > 0 && now >= due[k] { hit = .Some(clock_trigger("time", now)); due[k] = next_time(h.zone, triggers[k], now) }
+                    if look && trigger_kind(triggers[k]) == "template" {
+                        let holds = h.template_holds(triggers[k], vars, now)
+                        if holds && !seen[k] { hit = .Some(template_trigger(changed)) }
+                        seen[k] = holds
+                    }
+                }
+                h.doing[i].waiting = .Triggers { triggers, seen, due, since, go_on }
+            },
+            .Template { source, .. } => {
+                let s = h.render_at(source, vars, false, now) catch { BadTemplate { .. } => "" }
+                ends = look && std.text.ascii_lower_str(s) == "true"
+            },
+            _ => (),
+        }
+        if hit is .Some(v) { h.end_wait(i, .Some(v.clone()), now) } else if ends { h.end_wait(i, .None, now) }
+    }
+}
+
+fn clock_trigger(kind: str, now: i64) -> Val { .Dict([Member { key: "platform", value: text(kind) }, Member { key: "now", value: .Time { ns: now, offset: LOCAL } }, Member { key: "description", value: text(kind) }]) }
+
+/// `entity`: whose change made the template true, "" when only time passed.
+fn template_trigger(entity: str) -> Val {
+    .Dict([Member { key: "platform", value: .Text("template") }, Member { key: "entity_id", value: if entity.is_empty() { .None } else { text(entity) } }, Member { key: "description", value: .Text(if entity.is_empty() { "time change or manual update via template" } else { "$entity via template" }) }])
+}
+
+fn Home.enabled(h: Home, id: str) -> bool { match h.entity(id) { .Some(e) => e.state == "on", .None => false } }
+
+/// An automation's trigger fired: checks its conditions, then starts it.
+fn Home.trigger(mut h: Home, i: u64, k: u64, move about: Val, now: i64, cause: str) needs { std.sys.Clock, std.sys.Random } {
+    if about is .Dict(ms) {
+        let all = ms.clone()
+        put(mut all, "idx", .Text("$k"))
+        if word_at(about, "id").is_empty() { put(mut all, "id", .Text("$k")) }
+        about = .Dict(all)
+    }
+    let r = h.recipes[i].clone()
+    let context = if cause.is_empty() { context_id() } else { "${context_id()}/${split_context(cause).0}" }
+    let vars: Vec<Member> = [Member { key: "this", value: state_dict(h, r.entity) }, Member { key: "context", value: context_val(context, "") }, Member { key: "trigger", value: about.clone() }]
+    for m in r.variables {
+        let v = h.fill(m.value, vars, now) catch { BadTemplate { why } => { h.complain(r.name, why); return } }
+        put(mut vars, m.key, move v)
+    }
+    for c in r.conditions { if !h.holds(c, vars, now, r.name) { return } }
+    let source = word_at(about, "description")
+    h.start(i, vars, context, "", source, now)
+}
+
+fn state_dict(h: Home, id: str) -> Val { match h.entity(id) { .Some(e) => read_json(full_state(e)), .None => .None } }
+
+/// Starts a recipe, as its mode allows.
+fn Home.start(mut h: Home, i: u64, vars: Vec<Member>, context: str, user: str, source: str, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    let r = h.recipes[i].clone()
+    let running = (h.doing.filter { d => d.entity == r.entity }).len()
+    if r.mode == "restart" { h.doing.retain({ d => d.entity != r.entity }) }
+    else if running >= r.max { h.complain(r.name, if r.mode == "single" { "Already running" } else { "Maximum number of runs exceeded" }); return }
+    let first = !(r.mode == "queued" && running > 0)
+    h.doing.push(Doing { entity: r.entity.clone(), vars: vars.clone(), frames: [.Steps { steps: r.actions.clone(), at: 0 }], waiting: .No, until: 0, context: context.clone(), user: user.clone(), started: first })
+    let about: Map<str, str> = Map.new()
+    about.insert("last_triggered", "\"${iso(now)}\"")
+    about.insert("current", "${(h.doing.filter { d => d.entity == r.entity }).len()}")
+    if r.entity.starts_with("automation.") {
+        h.fire_as("automation_triggered", "{\"name\":${quote(r.name)},\"entity_id\":${quote(r.entity)},\"source\":${quote(source)},\"item_id\":${quote(r.unique)},\"run_id\":\"${random_hex(16)}\"}", context, user)
+        h.set(r.entity, "on", about, context, user)
+    } else {
+        h.fire_as("script_started", "{\"name\":${quote(r.name)},\"entity_id\":${quote(r.entity)}}", context, user)
+        h.set(r.entity, "on", about, context, user)
+    }
+}
+
+/// What a recipe could not do, for the log of the house.
+fn Home.complain(mut h: Home, name: str, why: str) { if h.complaints.len() < 100 { h.complaints.push("$name: $why") } }
+
+// ---- moving on ----
+
+fn Home.end_wait(mut h: Home, i: u64, trigger: Option<Val>, now: i64) {
+    let left: Val = if h.doing[i].until == 0 { .None } else { .Float((h.doing[i].until - now).to_f64() / 1000000000.0) }
+    let by: Val = match trigger { .Some(v) => v.clone(), .None => .None }
+    let was_template = h.doing[i].waiting is .Template { .. }
+    let about: Vec<Member> = [Member { key: "remaining", value: left }]
+    if was_template { about.push(Member { key: "completed", value: .Bool(true) }) } else { about.push(Member { key: "trigger", value: move by }) }
+    h.doing[i].assign("wait", .Dict(about))
+    h.doing[i].waiting = .No
+    h.doing[i].until = 0
+}
+
+/// A name set anywhere in a run is known until its end.
+fn Doing.assign(mut d: Doing, name: str, move v: Val) { put(mut d.vars, name, move v) }
+
+fn Home.move_on(mut h: Home, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < h.doing.len() {
+        if !h.doing[i].started || !(h.doing[i].waiting is .No) && (h.doing[i].until == 0 || now < h.doing[i].until) { i += 1; continue }
+        let d = h.doing[i].clone()
+        let go = true
+        match d.waiting.clone() {
+            .No | .Delay => (),
+            .Triggers { go_on, .. } => { go = go_on; d.assign("wait", .Dict([Member { key: "remaining", value: .Float(0.0) }, Member { key: "trigger", value: .None }])) },
+            .Template { go_on, .. } => { go = go_on; d.assign("wait", .Dict([Member { key: "remaining", value: .Float(0.0) }, Member { key: "completed", value: .Bool(false) }])) },
+        }
+        d.waiting = .No
+        d.until = 0
+        let over = !go || h.advance(mut d, now)
+        // Running may have started or stopped other runs: find this one again.
+        let at: Option<u64> = .None
+        for k in 0..h.doing.len() { if h.doing[k].context == d.context && h.doing[k].entity == d.entity { at = .Some(k) } }
+        let .Some(k) = at else { continue }
+        if !over { h.doing[k] = move d; i = k + 1; continue }
+        let _ = h.doing.remove(k) catch { NotFound { .. } => { i += 1; continue } }
+        i = k
+        let left = (h.doing.filter { x => x.entity == d.entity }).len()
+        let about: Map<str, str> = Map.new()
+        about.insert("current", "$left")
+        let auto = d.entity.starts_with("automation.")
+        if h.entity(d.entity) is .Some(e) { h.set(d.entity, if auto { e.state } else if left > 0 { "on" } else { "off" }, about, d.context, d.user) }
+        for q in 0..h.doing.len() { if h.doing[q].entity == d.entity { h.doing[q].started = true; break } }
+    }
+}
+
+/// Runs a script or automation until it waits. True when it is over.
+fn Home.advance(mut h: Home, mut d: Doing, now: i64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    for _step in 0..MAX_RUN_STEPS {
+        let n = d.frames.len()
+        if n == 0 { return true }
+        let action: Option<Val> = .None
+        match d.frames[n - 1].clone() {
+            .Steps { steps, at } => {
+                if at < steps.len() {
+                    action = .Some(steps[at].clone())
+                    d.frames[n - 1] = .Steps { steps, at: at + 1 }
+                } else { d.frames.truncate(n - 1); continue }
+            },
+            .Loop { about, items, count, index, outer } => { if !h.next_turn(mut d, about, items, count, index, outer, now) { d.assign("repeat", outer.clone()); d.frames.truncate(n - 1) }; continue },
+        }
+        let .Some(a) = action else { continue }
+        if a.member("enabled") is .Some(.Bool(on)) { if !on { continue } }
+        let after = h.act(mut d, a, now) catch { BadTemplate { why } => { h.complain(d.entity, why); .Abort } }
+        match after {
+            .Go => if !(d.waiting is .No) { return false },
+            // A condition that fails ends the steps around it, not the whole run.
+            .Stop => d.frames.truncate(d.frames.len() - 1),
+            .Abort => return true,
+        }
+    }
+    h.complain(d.entity, "stopped after $MAX_RUN_STEPS steps without a pause")
+    true
+}
+
+/// Starts the next turn of a repeat; false when it is over.
+fn Home.next_turn(mut h: Home, mut d: Doing, about: Val, items: Option<Vec<Val>>, count: Option<i64>, index: i64, outer: Val, now: i64) -> bool needs { std.sys.Clock } {
+    let next = index + 1
+    let size: Option<i64> = match items { .Some(xs) => .Some(xs.len().to_i64()), .None => count }
+    if size is .Some(n) { if next > n { return false } }
+    if index > 0 { if about.member("until") is .Some(c) { if h.all_hold(as_list(.Some(c)), d.vars, now, d.entity) { return false } } }
+    let turn: Vec<Member> = [Member { key: "first", value: .Bool(next == 1) }, Member { key: "index", value: .Int(next) }]
+    if size is .Some(n) { turn.push(Member { key: "last", value: .Bool(next == n) }) }
+    if items is .Some(xs) { turn.push(Member { key: "item", value: xs[index.to_u64()].clone() }) }
+    d.assign("repeat", .Dict(turn))
+    if about.member("while") is .Some(c) { if !h.all_hold(as_list(.Some(c)), d.vars, now, d.entity) { return false } }
+    let n = d.frames.len()
+    d.frames[n - 1] = .Loop { about: about.clone(), items: items.clone(), count, index: next, outer: outer.clone() }
+    d.frames.push(.Steps { steps: as_list(about.member("sequence")), at: 0 })
+    true
+}
+
+/// Fills every template inside a value.
+pub fn Home.fill(h: Home, v: Val, vars: Vec<Member>, now: i64) -> Val fails { BadTemplate } {
+    match v {
+        .Text(s) => if is_template(s) { typed(h.render_at(s, vars, false, now)?) } else { v.clone() },
+        .List(xs) => { let out: Vec<Val> = []; for x in xs { out.push(h.fill(x, vars, now)?) }; .List(out) },
+        .Dict(ms) => {
+            let out: Vec<Member> = []
+            for m in ms { let k = if is_template(m.key) { h.render_at(m.key, vars, false, now)? } else { m.key.clone() }; put(mut out, k, h.fill(m.value, vars, now)?) }
+            .Dict(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// "00:00:01.5", 90, {minutes: 5} -> ns
+pub fn length_of(v: Val) -> Option<i64> {
+    match v {
+        .Int(_) | .Float(_) => match v.number() { .Some(x) => seconds_to_ns(x), .None => .None },
+        .Text(s) => if parse_clock(s) is .Some(c) { .Some(c) } else if parse_float(s) is .Some(x) { seconds_to_ns(x) } else {
+            // More than a day: "36:00:00"
+            let p = s.split(":")
+            if p.len() < 2 || p.len() > 3 { return .None }
+            let .Some(hours) = parse_int(p[0]) else { return .None }
+            let .Some(minutes) = parse_int(p[1]) else { return .None }
+            let .Some(seconds) = parse_float(if p.len() == 3 { p[2].clone() } else { "0" }) else { return .None }
+            seconds_to_ns(hours.to_f64() * 3600.0 + minutes.to_f64() * 60.0 + seconds)
+        },
+        .Dict(ms) => {
+            let total: f64 = 0.0
+            for m in ms {
+                let x = match m.value { .Text(s) => parse_float(s), _ => m.value.number() }
+                let .Some(x) = x else { return .None }
+                let size: f64 = match m.key { "days" => 86400.0, "hours" => 3600.0, "minutes" => 60.0, "seconds" => 1.0, "milliseconds" => 0.001, _ => return .None }
+                total += x * size
+            }
+            seconds_to_ns(total)
+        },
+        _ => .None,
+    }
+}
+
+fn Home.act(mut h: Home, mut d: Doing, a: Val, now: i64) -> After needs { std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    if a is .Text(_) { return if h.holds(a, d.vars, now, d.entity) { .Go } else { .Stop } }
+    match action_kind(a) {
+        "condition" => return if h.holds(a, d.vars, now, d.entity) { .Go } else { .Stop },
+        "variables" => for m in as_members(a.member("variables")) { let v = h.fill(m.value, d.vars, now)?; d.assign(m.key, move v) },
+        "event" => {
+            let data = h.fill(.Dict(as_members(either(a, "event_data", "event_data_template"))), d.vars, now)?
+            h.fire_as(word_at(a, "event"), data.json(h.zone), d.context, d.user)
+        },
+        "delay" => {
+            let .Some(ns) = length_of(h.fill(a.member("delay") ?? .None, d.vars, now)?) else { fail BadTemplate { why: "Error rendering delay" } }
+            d.waiting = .Delay
+            d.until = std.num.max(now + ns, 1)
+        },
+        "wait_template" | "wait_for_trigger" => {
+            let until: i64 = 0
+            if a.member("timeout") is .Some(t) {
+                let .Some(ns) = length_of(h.fill(t, d.vars, now)?) else { fail BadTemplate { why: "Error rendering timeout" } }
+                until = now + ns
+            }
+            let go_on = !(a.member("continue_on_timeout") is .Some(.Bool(b)) && !b)
+            d.until = until
+            if action_kind(a) == "wait_template" {
+                let source = word_at(a, "wait_template")
+                if std.text.ascii_lower_str(h.render_at(source, d.vars, false, now)?) == "true" {
+                    d.assign("wait", .Dict([Member { key: "remaining", value: if until == 0 { .None } else { .Float((until - now).to_f64() / 1000000000.0) } }, Member { key: "completed", value: .Bool(true) }]))
+                    d.until = 0
+                    return .Go
+                }
+                d.waiting = .Template { source, go_on }
+            } else {
+                let triggers = as_list(a.member("wait_for_trigger"))
+                let seen = triggers.map { t => h.template_holds(t, d.vars, now) }
+                let due = triggers.map { t => next_time(h.zone, t, now) }
+                d.waiting = .Triggers { triggers, seen, due, since: h.count, go_on }
+            }
+        },
+        "if" => {
+            let list = if h.all_hold(as_list(a.member("if")), d.vars, now, d.entity) { as_list(a.member("then")) } else { as_list(a.member("else")) }
+            d.frames.push(.Steps { steps: list, at: 0 })
+        },
+        "choose" => {
+            let list = as_list(a.member("default"))
+            for c in as_list(a.member("choose")) { if h.all_hold(as_list(c.member("conditions")), d.vars, now, d.entity) { list = as_list(c.member("sequence")); break } }
+            d.frames.push(.Steps { steps: list, at: 0 })
+        },
+        "sequence" => d.frames.push(.Steps { steps: as_list(a.member("sequence")), at: 0 }),
+        "repeat" => {
+            let about = a.member("repeat") ?? .None
+            let items: Option<Vec<Val>> = .None
+            let count: Option<i64> = .None
+            if about.member("for_each") is .Some(x) {
+                match h.fill(x, d.vars, now)? { .List(xs) | .Tuple(xs) => items = .Some(xs.clone()), _ => fail BadTemplate { why: "Repeat 'for_each' must be a list of items" } }
+            }
+            if about.member("count") is .Some(x) {
+                let n = h.fill(x, d.vars, now)?
+                count = match n { .Int(i) => .Some(i), .Text(s) => parse_int(s), _ => .None }
+                if count is .None { fail BadTemplate { why: "Error rendering repeat count" } }
+            }
+            d.frames.push(.Loop { about, items, count, index: 0, outer: h.var(d.vars, "repeat") })
+        },
+        "stop" => return .Abort,
+        _ => {
+            let name = h.fill(either(a, "action", "service") ?? .None, d.vars, now)?.show(h.zone)
+            let p = std.text.split_once(name, ".") catch { NotFound { .. } => fail BadTemplate { why: "Invalid action '$name'" } }
+            let data = as_members(.Some(h.fill(.Dict(as_members(either(a, "data", "data_template"))), d.vars, now)?))
+            if a.member("entity_id") is .Some(e) { put(mut data, "entity_id", h.fill(e, d.vars, now)?) }
+            // The target joins the data; one entity is still a list.
+            for m in as_members(.Some(h.fill(a.member("target") ?? .None, d.vars, now)?)) { put(mut data, m.key, listed_names(m.value)) }
+            if !h.request(p.before, p.after, .Dict(data), d.context, d.user) {
+                // continue_on_error covers what goes wrong in an action, not an action nobody knows.
+                h.complain(d.entity, "Action $name not found")
+                return .Abort
+            }
+        },
+    }
+    .Go
+}
+
+/// "a, b" and [a, b] -> the names. "none" and "all" are words of their own.
+fn listed_names(v: Val) -> Val {
+    match v {
+        .Text(s) => { if s == "none" || s == "all" { return v.clone() }; let out: Vec<Val> = []; for p in s.split(",") { out.push(.Text(p.trim())) }; .List(out) },
+        _ => .List(as_list(.Some(v.clone()))),
+    }
+}
+
+/// Calls a service and says so, as every call is announced. False when there is none of that name.
+pub fn Home.request(mut h: Home, domain: str, service: str, data: Val, context: str, user: str) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if !h.offers(domain, service) { return false }
+    h.fire_as("call_service", "{\"domain\":${quote(domain)},\"service\":${quote(service)},\"service_data\":${data.json(h.zone)}}", context, user)
+    let v = std.json.Value.parse(data.json(h.zone)) catch { _ => return false }
+    let none: std.json.Value = .Null
+    h.call(domain, service, v, none, context, user)
+}
+
+// ---- conditions ----
+
+fn Home.all_hold(mut h: Home, cs: Vec<Val>, vars: Vec<Member>, now: i64, who: str) -> bool { for c in cs { if !h.holds(c, vars, now, who) { return false } }; true }
+
+fn Home.holds(mut h: Home, c: Val, vars: Vec<Member>, now: i64, who: str) -> bool {
+    let ok = h.check(c, vars, now) catch { BadTemplate { why } => { h.complain(who, why); false } }
+    ok
+}
+
+fn Home.check(h: Home, c: Val, vars: Vec<Member>, now: i64) -> bool fails { BadTemplate } {
+    if c is .Text(s) { return std.text.ascii_lower_str(h.render_at(s, vars, false, now)?) == "true" }
+    if c is .Bool(b) { return b }
+    if c.member("enabled") is .Some(.Bool(on)) { if !on { return true } }
+    let kind = word_at(c, "condition")
+    if is_template(kind) { return std.text.ascii_lower_str(h.render_at(kind, vars, false, now)?) == "true" }
+    let parts = as_list(c.member("conditions"))
+    for k in ["and", "or", "not"] { if c.member(k) is .Some(x) { kind = k.clone(); parts = as_list(.Some(x)) } }
+    match kind {
+        "and" => { for p in parts { if !h.check(p, vars, now)? { return false } }; true },
+        "or" => { for p in parts { if h.check(p, vars, now)? { return true } }; false },
+        "not" => { for p in parts { if h.check(p, vars, now)? { return false } }; true },
+        "template" => std.text.ascii_lower_str(h.render_at(word_at(c, "value_template"), vars, false, now)?) == "true",
+        "trigger" => { let id = word_at(h.var(vars, "trigger"), "id"); let ok = false; for x in as_list(c.member("id")) { if x.show(h.zone) == id { ok = true } }; ok },
+        "state" => {
+            let some = false
+            for id in as_list(c.member("entity_id")) {
+                let name = id.show(h.zone)
+                let .Some(e) = h.entity(name) else { fail BadTemplate { why: "unknown entity $name" } }
+                let got = if word_at(c, "attribute").is_empty() { text(e.state) } else { attr_value(h, name, word_at(c, "attribute")) }
+                let ok = allowed(c.member("state"), got)
+                if ok { some = true } else if word_at(c, "match") != "any" { return false }
+            }
+            some
+        },
+        "numeric_state" => {
+            for id in as_list(c.member("entity_id")) {
+                let name = id.show(h.zone)
+                let .Some(e) = h.entity(name) else { fail BadTemplate { why: "unknown entity $name" } }
+                let raw = if word_at(c, "attribute").is_empty() { text(e.state) } else { attr_value(h, name, word_at(c, "attribute")) }
+                let .Some(x) = parse_float(raw.show(h.zone)) else { return false }
+                for k in ["above", "below"] {
+                    let sign: f64 = if k == "above" { 1.0 } else { -1.0 }
+                    let .Some(limit) = c.member(k) else { continue }
+                    let bound = if parse_float(limit.show(h.zone)) is .Some(y) { y } else { parse_float(state_text(h, limit.show(h.zone))) ?? fail BadTemplate { why: "the value of ${limit.show(h.zone)} is not a number" } }
+                    if (x - bound) * sign <= 0.0 { return false }
+                }
+            }
+            true
+        },
+        "zone" => {
+            for id in as_list(c.member("entity_id")) {
+                let ok = false
+                for z in as_list(c.member("zone")) { if h.in_zone(id.show(h.zone), z.show(h.zone)) { ok = true } }
+                if !ok { return false }
+            }
+            true
+        },
+        "time" => {
+            let s = floor_div(now, NS) + offset_at(h.zone, now, LOCAL)
+            let day = floor_div(s, 86400)
+            let clock = (s - day * 86400) * NS + (now - floor_div(now, NS) * NS)
+            let after = parse_clock(word_at(c, "after")) ?? 0
+            let before = parse_clock(word_at(c, "before")) ?? 86400 * NS
+            let inside = if after < before { clock >= after && clock < before } else { clock >= after || clock < before }
+            if !inside { return false }
+            if c.member("weekday") is .Some(w) { return allowed(.Some(w), .Text(["mon", "tue", "wed", "thu", "fri", "sat", "sun"][((day + 3) % 7).to_u64()].clone())) }
+            true
+        },
+        k => fail BadTemplate { why: "the condition '$k' is not available on this server" },
+    }
+}
+
+fn Home.var(h: Home, vars: Vec<Member>, name: str) -> Val { for m in vars { if m.key == name { return m.value.clone() } }; .None }
+
+fn Home.in_zone(h: Home, id: str, zone: str) -> bool {
+    let .Some(z) = h.entity(zone) else { return false }
+    let (.Some(lat), .Some(lon)) = (attr_value(h, id, "latitude").number(), attr_value(h, id, "longitude").number()) else {
+        // Known only by a router or a beacon: the state names the zone.
+        let s = state_text(h, id)
+        return (zone == "zone.home" && s == "home") || s == z.name
+    }
+    let zlat = attr_value(h, zone, "latitude").number() ?? 0.0
+    let zlon = attr_value(h, zone, "longitude").number() ?? 0.0
+    let slack = attr_value(h, id, "gps_accuracy").number() ?? 0.0
+    metres(lat, lon, zlat, zlon) - (attr_value(h, zone, "radius").number() ?? 100.0) < slack
+}
+
+/// When something will need `think` again, ns; 0 for never.
+pub fn Home.next_due(h: Home) -> i64 {
+    let best: i64 = 0
+    for r in h.recipes { for t in r.due { if t > 0 && (best == 0 || t < best) { best = t } } }
+    for d in h.doing {
+        if d.until > 0 && (best == 0 || d.until < best) { best = d.until }
+        if d.waiting is .Triggers { due, .. } { for t in due { if t > 0 && (best == 0 || t < best) { best = t } } }
+    }
+    best
+}

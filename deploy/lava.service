@@ -1,0 +1,16 @@
+[Unit]
+Description=Lava, the house: what Home Assistant used to be (ports 8123, and 21064 for Apple Home)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/lava/lava serve %h/lava/house %h/lava/web %h/lava/release 8123
+Environment=MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072
+UMask=0077
+NoNewPrivileges=yes
+MemoryHigh=200M
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

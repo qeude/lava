@@ -1,0 +1,112 @@
+/// Who is where: the phones, the persons who carry them, and how many are in each zone.
+namespace lava
+
+struct Ring { entity: str, radius: f64, far: f64 }
+
+/// The zones that hold a point known within `slack` metres, the smallest and closest first.
+fn Home.rings(h: Home, lat: f64, lon: f64, slack: f64) -> Vec<Ring> {
+    let out: Vec<Ring> = []
+    for e in h.saved.entities {
+        if !e.id.starts_with("zone.") || e.state == "unavailable" { continue }
+        let (.Some(zlat), .Some(zlon)) = (attr_value(h, e.id, "latitude").number(), attr_value(h, e.id, "longitude").number()) else { continue }
+        let r = Ring { entity: e.id.clone(), radius: attr_value(h, e.id, "radius").number() ?? 100.0, far: metres(lat, lon, zlat, zlon) }
+        if r.far - slack < r.radius { out.push(r) }
+    }
+    out.sort_by_key({ r => r.radius * 1000000.0 + r.far })
+    out
+}
+
+/// What an entity in these zones shows: the first that is not passive.
+fn Home.named_by(h: Home, zones: Vec<str>) -> str {
+    for z in zones {
+        if attr_value(h, z, "passive") is .Bool(true) { continue }
+        if z == "zone.home" { return "home" }
+        if h.entity(z) is .Some(e) { return e.name.clone() }
+    }
+    "not_home"
+}
+
+fn listed(all: Vec<str>) -> str { "[${std.text.join(all.map { x => quote(x) }, ",")}]" }
+
+/// `update_location`: the zones the app names win over its position, and its position over nothing.
+fn Home.locate(mut h: Home, p: Phone, v: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    let attrs: Map<str, str> = Map.new()
+    for k in ["latitude", "longitude", "gps_accuracy", "battery_level", "altitude", "vertical_accuracy", "course", "speed"] { attrs.insert(k.clone(), "") }
+    let zones: Vec<str> = []
+    let state = ""
+    let slack = number_at(v, "gps_accuracy") ?? 0.0
+    if v.get_view("gps") is .Some(g) {
+        let pair = as_list(.Some(from_json(g)))
+        if pair.len() != 2 { return }
+        let (.Some(lat), .Some(lon)) = (pair[0].number(), pair[1].number()) else { return }
+        attrs.insert("latitude", Val.Float(lat).json(h.zone))
+        attrs.insert("longitude", Val.Float(lon).json(h.zone))
+        attrs.insert("gps_accuracy", Val.Float(slack).json(h.zone))
+        zones = h.rings(lat, lon, slack).map { r => r.entity.clone() }
+        state = h.named_by(zones)
+    }
+    if v.get_view("in_zones") is .Some(z) {
+        zones = []
+        for x in as_list(.Some(from_json(z))) { let id = x.show(h.zone); if h.entity(id) is .Some(_) { zones.push(id) } }
+        state = h.named_by(zones)
+    } else {
+        let name = text_at(v, "location_name")
+        if !name.is_empty() { state = if name == "home" { "home" } else if h.entity("zone.$name") is .Some(e) { e.name.clone() } else { name } }
+    }
+    attrs.insert("in_zones", listed(zones))
+    attrs.insert("source_type", "\"gps\"")
+    attrs.insert("tracking_type", "\"position\"")
+    if number_at(v, "battery") is .Some(b) { attrs.insert("battery_level", "${b.to_i64()}") }
+    for k in ["course", "speed"] { if number_at(v, k) is .Some(x) { attrs.insert(k.clone(), "${x.to_i64()}") } }
+    for k in ["altitude", "vertical_accuracy"] { if number_at(v, k) is .Some(x) { attrs.insert(k.clone(), if k == "altitude" { Val.Float(x).json(h.zone) } else { "${x.to_i64()}" }) } }
+    h.set(p.tracker(), if state.is_empty() { "unknown" } else { state }, attrs, context_id(), "")
+}
+
+pub fn Home.trackers(h: Home, user: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in h.saved.phones { if p.user == user { out.push(p.tracker()) } }
+    out
+}
+
+/// A person is where the phone that spoke last is.
+pub fn Home.follow_persons(mut h: Home, moved: str, context: str, user: str) needs { std.sys.Clock } {
+    for u in h.saved.users.clone() {
+        let mine = h.trackers(u.id)
+        if !moved.is_empty() && !mine.contains(moved) { continue }
+        let last: i64 = 0
+        let state = "unknown"
+        let more: Map<str, str> = Map.new()
+        for k in ["latitude", "longitude", "gps_accuracy", "source"] { more.insert(k.clone(), "") }
+        more.insert("in_zones", "[]")
+        for t in mine {
+            let .Some(e) = h.entity(t) else { continue }
+            if e.state == "unknown" || e.state == "unavailable" || e.updated < last { continue }
+            last = e.updated
+            state = e.state.clone()
+            for k in ["latitude", "longitude", "gps_accuracy", "in_zones"] { more.insert(k.clone(), e.attrs.lookup(k) ?? if k == "in_zones" { "[]" } else { "" }) }
+            more.insert("source", quote(t))
+        }
+        more.insert("device_trackers", listed(mine))
+        h.set("person.${slug(u.name)}", state, more, context, user)
+    }
+}
+
+/// How many persons each zone holds.
+pub fn Home.count_zones(mut h: Home, context: str, user: str) needs { std.sys.Clock } {
+    let zones: Vec<str> = []
+    for e in h.saved.entities { if e.id.starts_with("zone.") { zones.push(e.id.clone()) } }
+    for z in zones {
+        let persons: Vec<str> = []
+        let trackers: Vec<str> = []
+        for e in h.saved.entities {
+            if !(e.attrs.lookup("in_zones") ?? "").contains("\"$z\"") { continue }
+            if e.id.starts_with("person.") { persons.push(e.id.clone()) } else if e.id.starts_with("device_tracker.") { trackers.push(e.id.clone()) }
+        }
+        persons.sort()
+        trackers.sort()
+        let more: Map<str, str> = Map.new()
+        more.insert("persons", listed(persons))
+        more.insert("device_trackers", listed(trackers))
+        h.set(z, "${persons.len()}", more, context, user)
+    }
+}

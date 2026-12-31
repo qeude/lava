@@ -1,0 +1,652 @@
+/// The house: its entities, who may sign in, the phones, and what happened since clients were last told.
+namespace lava
+
+@derive(std.Json)
+pub struct User { id: str, name: str, username: str, salt: str, hash: str, rounds: u64, admin: bool = true, picture: str = "", unseen: bool = false }
+
+/// `id` and `key`: the access tokens Home Assistant signed for it are still good. A token meant to last has no `token` of its own.
+@derive(std.Json)
+pub struct Refresh { token: str, client: str, user: str, id: str = "", key: str = "" }
+
+@derive(std.Json)
+pub struct Sensor { unique: str, entity: str, off: bool = false }
+
+/// A phone, tablet or watch running the official app.
+@derive(std.Json)
+pub struct Phone {
+    webhook: str,
+    secret: str,          // hex, "" when the app doesn't encrypt
+    user: str,
+    device: str,          // the app's own identifier
+    id: str,              // ours, in the device list
+    name: str,
+    app_id: str, app_name: str, app_version: str,
+    manufacturer: str, model: str, os_name: str, os_version: str,
+    push_url: str, push_token: str,
+    sensors: Vec<Sensor>,
+    place: str = "",      // its tracker, when its name does not say it
+    service: str = "",    // the name it is notified by, when its name does not say it
+}
+
+/// `attrs` maps a name to its value, already in JSON.
+@derive(std.Json)
+pub struct Entity {
+    id: str, name: str, platform: str, device: str,
+    state: str, attrs: Map<str, str>,
+    changed: i64, updated: i64,  // ns since 1970
+    context: str, by: str,
+}
+
+@derive(std.Json)
+pub struct Place { name: str, latitude: f64, longitude: f64, elevation: i64, radius: f64 }
+
+/// data/state.json: everything that must survive a restart. Holds secrets. `off`: the automations and scripts the house put aside. `names`: those given here.
+@derive(std.Json)
+pub struct Saved { instance: str, users: Vec<User>, refresh: Vec<Refresh>, phones: Vec<Phone>, entities: Vec<Entity>, data: Map<str, str>, off: Vec<str> = [], names: Map<str, str> = Map.new(), matter: Settlers = Settlers {} }
+
+pub struct Access { user: str, refresh: str, until: u64 }
+pub struct Wrong { from: str, count: u64, until: u64 }
+pub struct Flow { client: str, redirect: str, challenge: str, until: u64 }
+pub struct Code { client: str, user: str, challenge: str, until: u64 }
+pub struct Notice { id: str, title: str, message: str, at: i64 }
+
+/// What clients who subscribed must hear.
+pub enum News {
+    State { delta: str, event: str, entity: str, line: Line },
+    Bus { kind: str, event: str, line: Line },
+    Notices { kind: str, body: str },
+    Push { webhook: str, body: str },
+    Data { key: str, value: str },
+    Forecast { entity: str },
+    /// The answer to what one client asked of another program.
+    Reply { ticket: str, code: str, body: str },
+}
+
+/// What the loop does at a given time.
+pub enum Job { TestPush, Fallback { confirm: str, webhook: str, body: str } }
+pub struct Timer { at: u64, job: Job }
+
+/// A notification on its way to Apple or Google through the app's relay.
+pub struct Post { url: str, body: str, phone: str }
+
+/// What a service asks of one device, for whoever talks to it.
+pub struct Command { entity: str, service: str, data: Val, context: str, user: str }
+
+/// `webhook`'s phone listens on connection `fd`: notifications reach it without leaving the network.
+pub struct Listening { fd: i32, id: u64, confirm: bool }
+
+pub struct Home {
+    dir: str,
+    listen: str = "127.0.0.1", announce: bool = false, trial: bool = false,
+    mute: bool = false,  // beside the real server: it hears the devices, and gives them no order
+    fixed: Map<str, Vec<str>> = Map.new(),  // what stays of an entity whose device is silent
+    release: str,
+    version: str,
+    place: Place,
+    zone: time.TimeZone,
+    time_zone: str,
+    saved: Saved,
+    index: Map<str, u64>,
+    access: Map<str, Access>,
+    flows: Map<str, Flow>,
+    codes: Map<str, Code>,
+    notices: Vec<Notice>,
+    listening: Map<str, Listening>,
+    news: Vec<News>,
+    timers: Vec<Timer>,
+    posts: Vec<Post>,
+    wrong: Vec<Wrong> = [],     // the addresses that gave wrong passwords lately
+    revoked: Vec<str> = [],     // refresh tokens whose connections must close
+    recipes: Vec<Recipe> = [],          // automations and scripts
+    doing: Vec<Doing> = [],             // their runs
+    happenings: Vec<Happening> = [], count: u64 = 0, minute: i64 = 0,
+    commands: Vec<Command> = [],        // for the devices
+    mirrors: Vec<Mirror> = [], groups: Vec<Group> = [], scripted: Vec<Scripted> = [],
+    lowered: Vec<str> = [],             // the covers whose last move was down: toggle then opens them
+    errands: Vec<Errand> = [],          // for the internet
+    keys: Vec<str> = [], keyed: u64 = 0,  // what opens the maps and the logos
+    weather: str = "", outlooks: Vec<Outlook> = [], weather_due: i64 = 0, weather_hour: i64 = 0,
+    readings: Vec<Reading> = [], reading_due: Map<str, i64> = Map.new(), browse_due: i64 = 0,
+    sky_due: i64 = 0,                   // when to look at the sun again
+    matter: bool = false,               // there is a Matter server
+    complaints: Vec<str> = [],          // what the log must say
+    // The history: what is not written yet, and how far its upkeep got.
+    recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0,
+    origins: Vec<Line> = [],            // the first line of each recent context
+    dirty: u64,     // when unsaved changes appeared, 0 when there are none
+}
+
+// ---- small things ----
+
+pub fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
+pub fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => { assert false; return "" } }
+    std.enc.hex_str(bytes)
+}
+
+/// A context identifier: 26 characters, like Home Assistant's ULIDs.
+pub fn context_id() -> str needs { std.sys.Random } {
+    "01${std.text.ascii_upper_str(random_hex(12))}"
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+/// 1798717397.361197
+pub fn stamp(ns: i64) -> str {
+    let micros = (ns / 1000 % 1000000).to_u64()
+    let digits = "${1000000 + micros}"
+    "${ns / 1000000000}.${digits[1..].clone()}"
+}
+
+/// 2026-12-31T11:43:17.361197+00:00
+pub fn iso(ns: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns })
+    let digits = "${1000000 + (ns / 1000 % 1000000).to_u64()}"
+    "${std.time.format_date(t.date)}T${two(ns / 3600000000000 % 24)}:${two(ns / 60000000000 % 60)}:${two(ns / 1000000000 % 60)}.${digits[1..].clone()}+00:00"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "iPhone de Zoé" -> "iphone_de_zoe", as Home Assistant names entities.
+pub fn slug(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in name.chars() {
+        let plain: str = match c {
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xc0 | 0xc2 | 0xc4 => "a",
+            0xe7 | 0xc7 => "c",
+            0xe8 | 0xe9 | 0xea | 0xeb | 0xc8 | 0xc9 | 0xca | 0xcb => "e",
+            0xec | 0xed | 0xee | 0xef | 0xce | 0xcf => "i",
+            0xf1 => "n",
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xd4 | 0xd6 => "o",
+            0xf9 | 0xfa | 0xfb | 0xfc | 0xd9 | 0xdb | 0xdc => "u",
+            0x153 => "oe",
+            // A typographic apostrophe disappears: "Alice’s" is "alices". A straight one separates.
+            0x2019 => continue,
+            _ => if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { let s: str = ""; s.push_byte(c.to_u8()); std.text.ascii_lower_str(s) } else { "" },
+        }
+        if plain.is_empty() { gap = !out.is_empty(); continue }
+        if gap { out.push("_"); gap = false }
+        out.push(plain)
+    }
+    if out.is_empty() { "unknown" } else { out }
+}
+
+/// A JSON object from names and values already in JSON.
+pub fn object(attrs: Map<str, str>) -> str {
+    let out: str = "{"
+    attrs.for_each({ k, v =>
+        if out.len() > 1 { out.push(",") }
+        out.push(quote(k))
+        out.push(":")
+        out.push(v)
+    })
+    out.push("}")
+    out
+}
+
+/// Text at `key`, "" when absent or not text.
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+pub fn raw_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.encode(), .None => "null" }
+}
+
+pub fn number_at(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+/// Metres between two points, near enough at the scale of a town.
+pub fn metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let rad = 0.017453292519943295
+    let x = (lon2 - lon1) * rad * ((lat1 + lat2) / 2.0 * rad).cos()
+    let y = (lat2 - lat1) * rad
+    (x * x + y * y).sqrt() * 6371000.0
+}
+
+// ---- entities ----
+
+pub fn full_state(e: Entity) -> str {
+    "{\"entity_id\":${quote(e.id)},\"state\":${quote(e.state)},\"attributes\":${object(e.attrs)},\"last_changed\":\"${iso(e.changed)}\",\"last_reported\":\"${iso(e.updated)}\",\"last_updated\":\"${iso(e.updated)}\",\"context\":${context_json(e.context, e.by)}}"
+}
+
+pub fn context_json(context: str, user: str) -> str {
+    let c = split_context(context)
+    "{\"id\":\"${c.0}\",\"parent_id\":${if c.1.is_empty() { "null" } else { quote(c.1) }},\"user_id\":${if user.is_empty() { "null" } else { quote(user) }}}"
+}
+
+/// The short form subscribe_entities uses.
+pub fn short_state(e: Entity) -> str {
+    let updated = if e.updated == e.changed { "" } else { ",\"lu\":${stamp(e.updated)}" }
+    let context = if e.by.is_empty() && !e.context.contains("/") { quote(e.context) } else { context_json(e.context, e.by) }
+    "{\"s\":${quote(e.state)},\"a\":${object(e.attrs)},\"c\":$context,\"lc\":${stamp(e.changed)}$updated}"
+}
+
+pub fn Home.entity(h: Home, id: str) -> Option<Entity> {
+    match h.index.lookup(id) { .Some(i) => .Some(h.saved.entities[i].clone()), .None => .None }
+}
+
+/// Adds an entity, or gives it back the state it had before a restart.
+pub fn Home.add(mut h: Home, id: str, name: str, platform: str, device: str, state: str, move attrs: Map<str, str>) needs { std.sys.Clock, std.sys.Random } {
+    let name = h.saved.names.lookup(id) ?? name.clone()
+    attrs.insert("friendly_name", quote(name))
+    if h.index.lookup(id) is .Some(i) {
+        h.saved.entities[i].name = name.clone()
+        h.saved.entities[i].device = device.clone()
+        h.saved.entities[i].platform = platform.clone()
+        // What a new version knows and the last run did not.
+        attrs.for_each({ k, v => if h.saved.entities[i].attrs.lookup(k) is .None { h.saved.entities[i].attrs.insert(k.clone(), v.clone()) } })
+        return
+    }
+    let now = wall()
+    h.index.insert(id.clone(), h.saved.entities.len())
+    let e = Entity { id: id.clone(), name: name.clone(), platform: platform.clone(), device: device.clone(), state: state.clone(), attrs, changed: now, updated: now, context: context_id(), by: "" }
+    let full = full_state(e)
+    h.news.push(.State {
+        delta: "{\"a\":{${quote(id)}:${short_state(e)}}}",
+        event: event_json("state_changed", "{\"entity_id\":${quote(id)},\"old_state\":null,\"new_state\":$full}", now, e.context, ""),
+        entity: id.clone(), line: line_of_state(e, .None),
+    })
+    h.note(line_of_state(e, .None))
+    h.saved.entities.push(move e)
+    h.touch()
+}
+
+pub fn event_json(kind: str, data: str, at: i64, context: str, user: str) -> str {
+    "{\"event_type\":${quote(kind)},\"data\":$data,\"origin\":\"LOCAL\",\"time_fired\":\"${iso(at)}\",\"context\":${context_json(context, user)}}"
+}
+
+/// The entity leaves.
+pub fn Home.drop(mut h: Home, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = h.index.lookup(id) else { return }
+    let old = h.saved.entities[i].clone()
+    let _ = h.saved.entities.remove(i) ?? old.clone()
+    let index: Map<str, u64> = Map.new()
+    for k in 0..h.saved.entities.len() { index.insert(h.saved.entities[k].id.clone(), k) }
+    h.index = move index
+    let e = old.clone()
+    e.state = ""
+    h.news.push(.State {
+        delta: "{\"r\":[${quote(id)}]}",
+        event: event_json("state_changed", "{\"entity_id\":${quote(id)},\"old_state\":${full_state(old)},\"new_state\":null}", wall(), context_id(), ""),
+        entity: id.clone(), line: line_of_state(e, .Some(old.state.clone())),
+    })
+    h.touch()
+}
+
+/// Sets a state and the attributes in `more` ("" takes one away); tells the clients when something changed.
+pub fn Home.set(mut h: Home, id: str, state: str, more: Map<str, str>, context: str, user: str) needs { std.sys.Clock } {
+    let .Some(i) = h.index.lookup(id) else { return }
+    let old = h.saved.entities[i].clone()
+    let fresh: Map<str, str> = Map.new()
+    let gone: Vec<str> = []
+    more.for_each({ k, v => if v.is_empty() { if old.attrs.lookup(k) is .Some(_) { gone.push(quote(k)) } } else if old.attrs.lookup(k) != .Some(v.clone()) { fresh.insert(k.clone(), v.clone()) } })
+    if old.state == state && fresh.len() == 0 && gone.is_empty() { return }
+    let now = wall()
+    let e = old.clone()
+    fresh.for_each({ k, v => e.attrs.insert(k.clone(), v.clone()) })
+    more.for_each({ k, v => if v.is_empty() { let _ = e.attrs.remove(k) } })
+    if old.state != state { e.changed = now }
+    e.updated = now
+    e.state = state.clone()
+    e.context = context.clone()
+    e.by = user.clone()
+    let parts: Vec<str> = []
+    if old.state != state { parts.push("\"s\":${quote(state)}") }
+    if fresh.len() > 0 { parts.push("\"a\":${object(fresh)}") }
+    parts.push(if user.is_empty() && !context.contains("/") { "\"c\":${quote(context)}" } else { "\"c\":${context_json(context, user)}" })
+    parts.push(if old.state != state { "\"lc\":${stamp(now)}" } else { "\"lu\":${stamp(now)}" })
+    let change = "{\"entity_id\":${quote(id)},\"old_state\":${full_state(old)},\"new_state\":${full_state(e)}}"
+    h.happened("state_changed", change, now, context, user)
+    h.news.push(.State {
+        delta: "{\"c\":{${quote(id)}:{\"+\":{${std.text.join(parts, ",")}}${if gone.is_empty() { "" } else { ",\"-\":{\"a\":[${std.text.join(gone, ",")}]}" }}}}}",
+        event: event_json("state_changed", change, now, context, user),
+        entity: id.clone(), line: line_of_state(e, .Some(old.state.clone())),
+    })
+    let line = line_of_state(e, .Some(old.state.clone()))
+    h.begins(line)
+    h.note(move line)
+    h.saved.entities[i] = move e
+    h.follow_on(id, context, user)
+    h.touch()
+}
+
+pub fn Home.fire(mut h: Home, kind: str, data: str, user: str) needs { std.sys.Clock, std.sys.Random } { h.fire_as(kind, data, context_id(), user) }
+
+pub fn Home.fire_as(mut h: Home, kind: str, data: str, context: str, user: str) needs { std.sys.Clock } {
+    let now = wall()
+    let c = split_context(context)
+    let line = Line { kind: kind.clone(), data: data.clone(), at: now, context: c.0, parent: c.1, user: user.clone() }
+    h.begins(line)
+    h.news.push(.Bus { kind: kind.clone(), event: event_json(kind, data, now, context, user), line: line.clone() })
+    h.note(move line)
+    h.happened(kind, data, now, context, user)
+}
+
+/// Remembers what a context began with, for those who follow the logbook live.
+fn Home.begins(mut h: Home, l: Line) {
+    if !l.kind.is_empty() && !told_kinds(false).contains(l.kind) { return }
+    for o in h.origins { if o.context == l.context { return } }
+    if h.origins.len() >= 64 { let _ = h.origins.remove(0) catch { _ => return } }
+    h.origins.push(l.clone())
+}
+
+// ---- what is kept ----
+
+pub fn Home.touch(mut h: Home) needs { std.sys.Clock } { if h.dirty == 0 { h.dirty = seconds() + 1 } }
+
+pub fn Home.save(mut h: Home) needs { std.sys.Fs, std.sys.Stdio } {
+    h.dirty = 0
+    std.sys.Fs.write_durable("${h.dir}/state.json", std.bytes.of_str(std.json.encode(h.saved)), .Stable) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: can't write ${h.dir}/state.json"),
+    }
+}
+
+// ---- notices and pushes ----
+
+pub fn notice_json(n: Notice) -> str {
+    "{\"message\":${quote(n.message)},\"notification_id\":${quote(n.id)},\"title\":${if n.title.is_empty() { "null" } else { quote(n.title) }},\"created_at\":\"${iso(n.at)}\"}"
+}
+
+pub fn Home.notify(mut h: Home, id: str, title: str, message: str) needs { std.sys.Clock, std.sys.Random } {
+    let n = Notice { id: if id.is_empty() { random_hex(16) } else { id.clone() }, title: title.clone(), message: message.clone(), at: wall() }
+    let known = false
+    for i in 0..h.notices.len() { if h.notices[i].id == n.id { h.notices[i] = Notice { id: n.id.clone(), title: n.title.clone(), message: n.message.clone(), at: n.at }; known = true } }
+    h.news.push(.Notices { kind: if known { "updated" } else { "added" }, body: "{${quote(n.id)}:${notice_json(n)}}" })
+    if !known { h.notices.push(move n) }
+}
+
+pub fn Home.dismiss(mut h: Home, id: str) {
+    for i in 0..h.notices.len() {
+        if h.notices[i].id == id {
+            h.news.push(.Notices { kind: "removed", body: "{${quote(id)}:${notice_json(h.notices[i])}}" })
+            let _ = h.notices.remove(i) catch { NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+/// `body` is the notification as an object in JSON: message, title, data. Straight to the phone when it
+/// listens on the network, else through the relay the app gave us.
+pub fn Home.push(mut h: Home, webhook: str, body: str) needs { std.sys.Clock, std.sys.Random } {
+    if h.listening.contains(webhook) {
+        let l = h.listening.get_view(webhook)
+        let .Some(l) = l else { return }
+        if !l.confirm { h.news.push(.Push { webhook: webhook.clone(), body: body.clone() }); return }
+        let confirm = random_hex(16)
+        h.news.push(.Push { webhook: webhook.clone(), body: with_member(body, "hass_confirm_id", quote(confirm)) })
+        h.timers.push(Timer { at: seconds() + 10, job: .Fallback { confirm, webhook: webhook.clone(), body: body.clone() } })
+        return
+    }
+    h.relay(webhook, body)
+}
+
+/// `{..}` with one more member.
+pub fn with_member(object: str, name: str, value: str) -> str {
+    let inner = object[1..object.len() - 1].clone()
+    "{$inner${if inner.is_empty() { "" } else { "," }}${quote(name)}:$value}"
+}
+
+pub fn Home.relay(mut h: Home, webhook: str, body: str) {
+    for p in h.saved.phones {
+        if p.webhook != webhook || p.push_url.is_empty() { continue }
+        let info = "{\"app_id\":${quote(p.app_id)},\"app_version\":${quote(p.app_version)},\"webhook_id\":${quote(p.webhook)},\"os_version\":${quote(p.os_version)}}"
+        h.posts.push(Post { url: p.push_url.clone(), body: with_member(with_member(body, "push_token", quote(p.push_token)), "registration_info", info), phone: p.name.clone() })
+    }
+}
+
+pub fn Home.run_due(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
+    let now = seconds()
+    let later: Vec<Timer> = []
+    let due: Vec<Timer> = []
+    for t in move std.mem.take(mut h.timers) { if t.at <= now { due.push(move t) } else { later.push(move t) } }
+    h.timers = move later
+    for t in move due {
+        match t.job {
+            .TestPush => {
+                let hooks = h.saved.phones.map { p => p.webhook.clone() }
+                for w in hooks { h.push(w, "{\"title\":\"Lava\",\"message\":\"Notification de test envoyée par le serveur Blood.\"}") }
+            },
+            // Still there: the phone didn't confirm it.
+            .Fallback { webhook, body, .. } => { let _ = h.listening.remove(webhook.clone()); h.relay(webhook, body) },
+        }
+    }
+}
+
+// ---- services ----
+
+/// The entities a call names, in `target` or in its data, by themselves or by their device.
+fn Home.targets(h: Home, data: std.json.Value, target: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in [data.get_view("entity_id"), target.get_view("entity_id")] {
+        let .Some(x) = v else { continue }
+        if x.as_str() is .Some(s) { for p in s.split(",") { out.push(p.trim()) } }
+        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { out.push(s) } } }
+    }
+    for v in [data.get_view("device_id"), target.get_view("device_id")] {
+        let .Some(x) = v else { continue }
+        for d in as_list(.Some(from_json(x))) { for e in h.saved.entities { if !e.device.is_empty() && equals(d, text(e.device)) { out.push(e.id.clone()) } } }
+    }
+    out
+}
+
+/// The services of entities: each goes to the devices named, through the groups that hold them.
+const DEVICE_SERVICES: [(str, str); 13] = [
+    ("switch", " turn_on turn_off toggle "),
+    ("cover", " open_cover close_cover stop_cover set_cover_position toggle open_cover_tilt close_cover_tilt stop_cover_tilt set_cover_tilt_position "),
+    ("lock", " lock unlock open "),
+    ("fan", " turn_on turn_off toggle oscillate set_percentage increase_speed decrease_speed set_preset_mode set_direction "),
+    ("vacuum", " start pause stop return_to_base locate send_command clean_spot set_fan_speed "),
+    ("media_player", " media_play media_pause media_play_pause media_stop media_next_track media_previous_track media_seek volume_set volume_up volume_down volume_mute shuffle_set repeat_set select_source clear_playlist play_media join unjoin "),
+    ("select", " select_option select_first select_last select_next select_previous "),
+    ("number", " set_value "),
+    ("text", " set_value "),
+    ("time", " set_value "),
+    ("climate", " set_temperature set_hvac_mode set_fan_mode set_preset_mode set_swing_mode set_humidity turn_on turn_off toggle "),
+    ("humidifier", " turn_on turn_off toggle set_humidity set_mode "),
+    ("update", " install skip clear_skipped "),
+]
+fn serves(domain: str, service: str) -> bool { for d in DEVICE_SERVICES { if d.0 == domain { return d.1.contains(" $service ") } }; false }
+
+/// What touches the history or the backups is not for everyone.
+pub fn for_admins(domain: str) -> bool { domain == "recorder" || domain == "backup" }
+
+pub fn Home.offers(h: Home, domain: str, service: str) -> bool {
+    let name = "$domain.$service"
+    if serves(domain, service) { return true }
+    match domain {
+        "notify" => { if service == "notify" || service == "send_message" { return true }; for p in h.saved.phones { if service == "${p.called()}" { return true } }; false },
+        "persistent_notification" => among(service, ["create", "dismiss", "dismiss_all"]),
+        "weather" => service == "get_forecasts",
+        "backup" => service == "create_automatic",
+        "button" => service == "press",
+        "logbook" => service == "log",
+        "recorder" => service == "purge",
+        "light" => among(service, ["turn_on", "turn_off", "toggle"]),
+        "homeassistant" => among(service, ["turn_on", "turn_off", "toggle", "update_entity"]),
+        "automation" => among(service, ["turn_on", "turn_off", "toggle", "trigger"]),
+        "script" => { if among(service, ["turn_on", "turn_off", "toggle"]) { return true }; for r in h.recipes { if r.entity == name { return true } }; false },
+        _ => false,
+    }
+}
+
+/// What a service answers, in JSON, when it is one that answers.
+pub fn Home.response(h: Home, domain: str, service: str, data: Val) -> Option<str> needs { std.sys.Clock } {
+    if domain != "weather" || service != "get_forecasts" { return .None }
+    let all: Vec<str> = []
+    for id in as_list(data.member("entity_id")) {
+        let name = id.show(h.zone)
+        if !name.is_empty() && name == h.weather { all.push("${quote(name)}:{\"forecast\":${h.forecast(word_at(data, "type") == "hourly", wall())}}") }
+    }
+    .Some("{${std.text.join(all, ",")}}")
+}
+
+/// Runs a service; false when there is none of that name.
+pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, target: std.json.Value, context: str, user: str) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if domain == "notify" {
+        let phones = h.saved.phones.clone()
+        let sent = service == "notify" || service == "send_message"
+        for p in phones {
+            if service == "send_message" { if !h.targets(data, target).contains(p.pager()) { continue } } else if service != "notify" && service != "${p.called()}" { continue }
+            let body: str = "{\"message\":${quote(text_at(data, "message"))}}"
+            if !text_at(data, "title").is_empty() { body = with_member(body, "title", quote(text_at(data, "title"))) }
+            if data.get_view("data") is .Some(d) { if d.is_object() { body = with_member(body, "data", d.encode()) } }
+            h.push(p.webhook, body)
+            h.set(p.pager(), iso(wall()), Map.new(), context, user)
+            sent = true
+        }
+        return sent
+    }
+    if domain == "persistent_notification" {
+        if service == "create" && text_at(data, "message").is_empty() { return false }
+        if service == "dismiss_all" { for n in h.notices.clone() { h.dismiss(n.id) }; return true }
+        if service == "create" { h.notify(text_at(data, "notification_id"), text_at(data, "title"), text_at(data, "message")); return true }
+        if service == "dismiss" { h.dismiss(text_at(data, "notification_id")); return true }
+        return false
+    }
+    if serves(domain, service) {
+        let v = from_json(data)
+        for id in h.targets(data, target) {
+            let .Some(e) = h.entity(id) else { continue }
+            // As in Home Assistant, what is not there gets no order.
+            if !id.starts_with("$domain.") || e.state == "unavailable" { continue }
+            let asked = service.clone()
+            if domain == "cover" && service == "toggle" {
+                asked = if e.state == "opening" || e.state == "closing" { "stop_cover" } else if e.state == "closed" || h.lowered.contains(id) { "open_cover" } else { "close_cover" }
+            }
+            // One step up or down, from where it is.
+            if service == "increase_speed" || service == "decrease_speed" {
+                let step = number_at(data, "percentage_step") ?? read_json(e.attrs.lookup("percentage_step") ?? "1").number() ?? 1.0
+                let from = read_json(e.attrs.lookup("percentage") ?? "0").number() ?? 0.0
+                let to = std.f64.clamp(if service == "increase_speed" { from + step } else { from - step }, 0.0, 100.0)
+                let _ = h.request("fan", "set_percentage", .Dict([Member { key: "entity_id", value: .List([text(id)]) }, Member { key: "percentage", value: .Int(to.to_i64()) }]), context, user)
+                continue
+            }
+            if e.platform == "template" {
+                // A switch made of two scripts.
+                let on = service == "turn_on" || service == "toggle" && e.state != "on"
+                for x in h.scripted.clone() { if x.entity == id { let _ = h.request("script", if on { x.on } else { x.off }, .Dict([]), context, user) } }
+                continue
+            }
+            if e.platform == "group" {
+                // A group passes the call on to its members, as a call of its own.
+                let onward = as_members(.Some(v.clone()))
+                put(mut onward, "entity_id", read_json(e.attrs.lookup("entity_id") ?? "[]"))
+                let _ = h.request(domain, asked, .Dict(onward), context, user)
+            } else { h.commands.push(Command { entity: id.clone(), service: if asked != "toggle" { asked.clone() } else if e.state == "on" || domain == "climate" && e.state != "off" { "turn_off" } else { "turn_on" }, data: v.clone(), context: context.clone(), user: user.clone() }) }
+        }
+        return true
+    }
+    if domain == "recorder" && service == "purge" {
+        let days = number_at(data, "keep_days") ?? KEEP_DAYS.to_f64()
+        h.purge_before = wall() - (std.num.clamp(days, 0.0, 36500.0) * 86400.0).to_i64() * 1000000000
+        h.purging = true
+        return true
+    }
+    if domain == "logbook" && service == "log" {
+        let about: Vec<Member> = []
+        for m in as_members(.Some(from_json(data))) { if !(m.value is .None) { put(mut about, m.key, if m.key == "message" { .Text(m.value.show(h.zone)) } else { m.value.clone() }) } }
+        h.fire_as("logbook_entry", Val.Dict(about).json(h.zone), context, user)
+        return true
+    }
+    if domain == "automation" || domain == "script" {
+        let names = h.targets(data, target)
+        let direct = domain == "script" && !among(service, ["turn_on", "turn_off", "toggle"])
+        if direct { names = ["script.$service"] }
+        for id in names {
+            for i in 0..h.recipes.len() {
+                if h.recipes[i].entity != id { continue }
+                let on = h.entity(id) is .Some(e) && e.state == "on"
+                let begin = service == "trigger" || direct || (domain == "script" && (service == "turn_on" || (service == "toggle" && !on)))
+                if begin {
+                    let own: Vec<Member> = [Member { key: "context", value: context_val(context, user) }, Member { key: "trigger", value: .Dict([Member { key: "platform", value: .None }]) }]
+                    let given = if direct { from_json(data) } else { from_json(data).member("variables") ?? .None }
+                    for m in h.recipes[i].variables { put(mut own, m.key, h.fill(m.value, own, wall()) catch { BadTemplate { .. } => .None }) }
+                    for m in as_members(.Some(given)) { put(mut own, m.key, m.value.clone()) }
+                    h.start(i, own, context, user, "", wall())
+                } else if domain == "automation" {
+                    h.set(id, if service == "turn_on" || (service == "toggle" && !on) { "on" } else { "off" }, Map.new(), context, user)
+                    if service != "turn_on" && on { h.doing.retain({ d => d.entity != id }) }
+                } else {
+                    h.doing.retain({ d => d.entity != id })
+                    let none: Map<str, str> = Map.new()
+                    none.insert("current", "0")
+                    h.set(id, "off", none, context, user)
+                }
+            }
+        }
+        return true
+    }
+    if domain == "button" && service == "press" {
+        for id in h.targets(data, target) {
+            if h.entity(id) is .Some(e) { if !e.device.is_empty() && e.device != "essai" {
+                if (e.platform == "zha" || e.platform == "matter") && e.state == "unavailable" { continue }
+                h.commands.push(Command { entity: id.clone(), service: service.clone(), data: .None, context: context.clone(), user: user.clone() })
+                h.set(id, iso(wall()), Map.new(), context, user)
+                continue
+            } }
+            if id != "button.notification_de_test" { continue }
+            h.set(id, iso(wall()), Map.new(), context, user)
+            h.timers.push(Timer { at: seconds() + 10, job: .TestPush })
+        }
+        return true
+    }
+    if domain == "weather" { return true }
+    if domain == "backup" { h.commands.push(Command { entity: "backup", service: service.clone(), data: .None, context: context.clone(), user: user.clone() }); return true }
+    // Every device already says by itself what is new.
+    if domain == "homeassistant" && service == "update_entity" { return true }
+    if domain == "homeassistant" {
+        // Each entity gets the service of its own kind.
+        for id in h.targets(data, target) {
+            let p = std.text.split_once(id, ".") catch { NotFound { .. } => continue }
+            let _ = h.request(p.before, service, .Dict([Member { key: "entity_id", value: .List([text(id)]) }]), context, user)
+        }
+        return true
+    }
+    if domain == "light" {
+        for id in h.targets(data, target) {
+            if !id.starts_with("light.") { continue }
+            let .Some(e) = h.entity(id) else { continue }
+            if e.platform == "group" {
+                let onward = as_members(.Some(from_json(data)))
+                put(mut onward, "entity_id", read_json(e.attrs.lookup("entity_id") ?? "[]"))
+                let _ = h.request(domain, service, .Dict(onward), context, user)
+                continue
+            }
+            let to = if service != "toggle" { service.clone() } else if e.state == "on" { "turn_off" } else { "turn_on" }
+            if e.platform == "switch_as_x" {
+                for m in h.mirrors.clone() { if m.entity == id { let _ = h.request("switch", to, .Dict([Member { key: "entity_id", value: text(m.source) }]), context, user) } }
+                continue
+            }
+            // What the lamp becomes is for its driver to say. One that is out of reach gets no order.
+            if e.platform == "zha" || e.platform == "matter" { if e.state != "unavailable" { h.commands.push(Command { entity: id.clone(), service: to, data: from_json(data), context: context.clone(), user: user.clone() }) }; continue }
+            if e.platform == "meross_lan" { h.commands.push(Command { entity: id.clone(), service: to, data: .None, context: context.clone(), user: user.clone() }); continue }
+            let on = if service == "toggle" { e.state != "on" } else { service == "turn_on" }
+            h.set(id, if on { "on" } else { "off" }, light_attributes(e, on, data), context, user)
+        }
+        return true
+    }
+    false
+}
+
+/// What a lamp shows once `data` is applied to it. An unlit lamp has no brightness nor colour.
+fn light_attributes(e: Entity, on: bool, data: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if !on {
+        for k in ["brightness", "color_mode", "color_temp_kelvin"] { out.insert(k.clone(), "null") }
+        return out
+    }
+    let level = number_at(data, "brightness")
+    if number_at(data, "brightness_pct") is .Some(p) { level = .Some(p * 255.0 / 100.0) }
+    let was = e.attrs.lookup("brightness") ?? "null"
+    out.insert("brightness", if level is .Some(l) { "${std.f64.clamp(l + 0.5, 1.0, 255.0).to_u64()}" } else if was == "null" { "255" } else { was })
+    let warm = e.attrs.lookup("color_temp_kelvin") ?? "null"
+    let kelvin = number_at(data, "color_temp_kelvin")
+    out.insert("color_temp_kelvin", if kelvin is .Some(k) { "${std.f64.clamp(k, 2200.0, 6500.0).to_u64()}" } else if warm == "null" { "2700" } else { warm })
+    out.insert("color_mode", "\"color_temp\"")
+    out
+}

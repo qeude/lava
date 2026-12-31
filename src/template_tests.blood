@@ -1,0 +1,103 @@
+namespace lava
+
+/// A house with these entities and nobody in it.
+fn house(states: std.json.Value) -> Home needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { time.TzError, std.sys.IoError } {
+    let h = Home {
+        dir: "", release: "", version: "", place: Place { name: "", latitude: 48.0, longitude: 2.0, elevation: 0, radius: 100.0 }, zone: time.load_system("Europe/Paris")?, time_zone: "Europe/Paris",
+        saved: Saved { instance: "", users: [], refresh: [], phones: [], entities: [], data: Map.new() }, index: Map.new(),
+        access: Map.new(), flows: Map.new(), codes: Map.new(), notices: [], listening: Map.new(),
+        news: [], timers: [], posts: [], dirty: 0,
+    }
+    for i in 0..states.len() {
+        let .Some(s) = states.at_view(i) else { continue }
+        let attrs: Map<str, str> = Map.new()
+        let friendly: str = ""
+        if from_json(s).member("attributes") is .Some(.Dict(ms)) { for m in ms { attrs.insert(m.key.clone(), m.value.json(h.zone)) } }
+        h.index.insert(text_at(s, "entity_id"), i)
+        h.saved.entities.push(Entity { id: text_at(s, "entity_id"), name: move friendly, platform: "", device: "", state: text_at(s, "state"), attrs, changed: wall(), updated: wall(), context: "c", by: "" })
+    }
+    h
+}
+
+/// ref/templates/gold.json holds what Home Assistant answered to each template (ref/templates.mjs).
+test "templates give what Home Assistant gives" {
+    provide { std.sys.Host } {
+        let gold = std.json.Value.parse(std.sys.Fs.read_text("ref/templates/gold.json")?)?
+        let none: std.json.Value = .Null
+        let h = house(gold.get("states")?)?
+        let all = gold.get("gold")?
+        let common: Vec<Member> = match from_json(gold.get("variables")?) { .Dict(ms) => ms, _ => [] }
+        let wrong_ones: u64 = 0
+        for i in 0..all.len() {
+            let one = all.at(i)?
+            let vars = common.clone()
+            if from_json(one.get("variables") catch { NotFound { .. } => none.clone() }) is .Dict(ms) { for m in ms { put(mut vars, m.key, m.value.clone()) } }
+            let source = text_at(one, "template")
+            let error = text_at(one, "error")
+            let got = try h.value(source, vars, true)
+            let line: str = match got {
+                .Ok(v) => if error.is_empty() && equals(read_json(v.json(h.zone)), from_json(one.get("result")?)) { "" } else { "gave ${v.json(h.zone)}" },
+                .Err(e) => if error.is_empty() { "refused: ${e.why}" } else if e.why[..std.num.min(e.why.len(), 12)] == error[..std.num.min(error.len(), 12)] { "" } else { "refused: ${e.why}" },
+            }
+            if line.is_empty() { continue }
+            wrong_ones += 1
+            std.sys.Stdio.eprintln("${quote(source)}\n   $line\n   wanted ${if error.is_empty() { from_json(one.get("result")?).json(h.zone) } else { "error $error" }}")
+        }
+        assert all.len() > 340
+        assert wrong_ones == 0
+    }
+}
+
+/// Whatever is written, the server answers or refuses: a crash here would stop the whole house.
+test "damaged templates never stop the server" {
+    provide { std.sys.Host } {
+        let gold = std.json.Value.parse(std.sys.Fs.read_text("ref/templates/gold.json")?)?
+        let h = house(gold.get("states")?)?
+        let vars = match from_json(gold.get("variables")?) { .Dict(ms) => ms, _ => [] }
+        let sources: Vec<str> = []
+        let all = gold.get("gold")?
+        for i in 0..all.len() { sources.push(text_at(all.at(i)?, "template")) }
+        for s in ["{{ as_datetime('9999-12-31') }}", "{{ as_datetime('0001-01-01') | relative_time }}", "{{ as_timestamp('éééééééééé') }}", "{{ now().replace(microsecond=9000000000000000000) }}", "{{ -9223372036854775807 - 1 }}", "{{ (-9223372036854775807 - 1) | abs }}", "{{ 9223372036854775807 * 9223372036854775807 }}", "{{ now().date() + timedelta(days=80000) }}", "{{ 'é'[0:99999999999] }}", "{{ [1][-9223372036854775807] }}", "{{ 99999999999999999999 | int }}"] { sources.push(s.clone()) }
+        let long: str = "{{ 1"
+        for _i in 0..20000 { long.push(" + 1") }
+        long.push(" }}")
+        sources.push(move long)
+        let filters: str = "{{ 1"
+        for _i in 0..20000 { filters.push("|abs") }
+        filters.push(" }}")
+        sources.push(move filters)
+        let bits = ["{{", "}}", "{%", "%}", "(", ")", "[", "]", "|", "'", "-", "9223372036854775807", "9999", " ", "é", ":", "%", ".", "0", " in ", " if ", ",", "\\u00e9", "\\", "* 99999", "** 99"]
+        let seed: u64 = 20261231
+        let done: u64 = 0
+        for s in sources {
+            let _ = h.render(s, vars, false) catch { BadTemplate { .. } => "" }
+            if s.len() > 5000 { continue }
+            for _turn in 0..25u64 {
+                seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+                let from = s.floor_char_boundary((seed >> 20) % (s.len() + 1))
+                let to = s.floor_char_boundary(std.num.min(s.len(), from + (seed >> 40) % 4))
+                let bit = bits[(seed >> 50) % 26].clone()
+                let hurt = "${s[..from].clone()}$bit${s[std.num.max(from, to)..].clone()}"
+                let _ = h.render(hurt, vars, true) catch { BadTemplate { .. } => "" }
+                let _ = typed(hurt)
+                done += 1
+            }
+        }
+        assert done > 8000
+    }
+}
+
+test "a template can't grow without end" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        for source in [
+            "{% set ns = namespace(x='aaaaaaaa') %}{% for i in range(40) %}{% set ns.x = ns.x ~ ns.x %}{% endfor %}",
+            "{% set ns = namespace(x='aaaaaaaa') %}{% for i in range(40) %}{% set ns.x = ns.x + ns.x %}{% endfor %}",
+            "{% set ns = namespace(x=[1, 2]) %}{% for i in range(40) %}{% set ns.x = ns.x + ns.x %}{% endfor %}",
+            "{% set ns = namespace(x='aa') %}{% for i in range(40) %}{% set ns.x = ns.x.replace('a', 'aaaa') %}{% endfor %}",
+            "{% set ns = namespace(x='aa') %}{% for i in range(40) %}{% set ns.x = ns.x | replace('a', 'aaaa') %}{% endfor %}",
+            "{{ range(1000) | join('a' * 1000) | length }}",
+        ] { assert (try h.value(source, [], false)) is .Err(_) }
+        assert equals(h.value("{{ [1, 2, 3] | join(', ') ~ '!' }}", [], false)?, .Text("1, 2, 3!"))
+    }
+}

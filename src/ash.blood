@@ -1,0 +1,168 @@
+/// The serial line to the Zigbee dongle (ASH, Silicon Labs' UG101): frames with a checksum, each acknowledged, and sent again when it got lost.
+/// Nothing here reads a port or a clock: bytes and times come in, bytes and frames come out.
+namespace lava
+
+const ASH_FLAG: u8 = 0x7E
+const ASH_ESCAPE: u8 = 0x7D
+const ASH_CANCEL: u8 = 0x1A
+const ASH_SUBSTITUTE: u8 = 0x18
+const ASH_XON: u8 = 0x11
+const ASH_XOFF: u8 = 0x13
+/// No frame is longer: without its end by then, it is noise.
+const ASH_LONGEST: u64 = 1024
+const ASH_TRIES: u64 = 5
+/// How long an acknowledgement may take, in nanoseconds: at first, at least and at most.
+const ASH_WAIT: u64 = 1600000000
+const ASH_WAIT_LEAST: u64 = 400000000
+const ASH_WAIT_MOST: u64 = 3200000000
+
+/// `got`: the frames for the layer above. `out`: the bytes to write. `lost`: why the line no longer serves; only a reset opens it again.
+pub struct Ash {
+    got: Vec<Vec<u8>> = [], out: Vec<u8> = [], lost: str = "", open: bool = false
+    raw: Vec<u8> = [], skipping: bool = false
+    next: u8 = 0, expected: u8 = 0, refusing: bool = false
+    queue: Vec<Vec<u8>> = [], flying: bool = false, tries: u64 = 0, sent: u64 = 0, patience: u64 = ASH_WAIT
+}
+
+/// The checksum of a frame (CRC-CCITT).
+pub fn ash_check(b: [u8]) -> u16 {
+    let c: u16 = 0xFFFF
+    for i in 0..b.len() {
+        c = c ^ (b[i].to_u16() << 8)
+        for _ in 0..8u64 { c = if c & 0x8000 != 0 { ((c & 0x7FFF) << 1) ^ 0x1021 } else { c << 1 } }
+    }
+    c
+}
+
+/// The data of a frame is mixed with a fixed sequence, so that no pattern in it troubles the line. Doing it twice undoes it.
+pub fn ash_mix(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let r: u8 = 0x42
+    for i in 0..b.len() {
+        out.push(b[i] ^ r)
+        r = if r & 1 != 0 { (r >> 1) ^ 0xB8 } else { r >> 1 }
+    }
+    out
+}
+
+/// A frame as it goes on the line: its checksum, its special bytes escaped, and its end.
+pub fn ash_frame(control: u8, data: [u8]) -> Vec<u8> {
+    let whole: Vec<u8> = [control]
+    for i in 0..data.len() { whole.push(data[i]) }
+    let c = ash_check(whole)
+    whole.push((c >> 8).to_u8())
+    whole.push((c & 255).to_u8())
+    let out: Vec<u8> = []
+    for b in whole {
+        if b == ASH_FLAG || b == ASH_ESCAPE || b == ASH_CANCEL || b == ASH_SUBSTITUTE || b == ASH_XON || b == ASH_XOFF { out.push(ASH_ESCAPE); out.push(b ^ 0x20) } else { out.push(b) }
+    }
+    out.push(ASH_FLAG)
+    out
+}
+
+fn ash_plain(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let escaped = false
+    for i in 0..raw.len() {
+        if escaped { out.push(raw[i] ^ 0x20); escaped = false } else if raw[i] == ASH_ESCAPE { escaped = true } else { out.push(raw[i]) }
+    }
+    out
+}
+
+/// Asks the dongle to start afresh. What was half received there is cancelled first.
+pub fn Ash.reset(mut a: Ash) {
+    a = Ash {}
+    for _ in 0..32u64 { a.out.push(ASH_CANCEL) }
+    a.write(ash_frame(0xC0, []))
+}
+
+fn Ash.write(mut a: Ash, b: [u8]) { for i in 0..b.len() { a.out.push(b[i]) } }
+
+pub fn Ash.send(mut a: Ash, data: Vec<u8>, now: u64) { a.queue.push(data.clone()); a.launch(now) }
+
+/// One frame at a time is on its way; the next waits for its acknowledgement.
+fn Ash.launch(mut a: Ash, now: u64) {
+    if a.flying || a.queue.is_empty() || !a.open { return }
+    a.flying = true
+    a.tries = 0
+    a.fly(now)
+}
+
+fn Ash.fly(mut a: Ash, now: u64) {
+    let again: u8 = if a.tries > 0 { 8 } else { 0 }
+    a.tries += 1
+    a.sent = now
+    let frame = ash_frame((a.next << 4) | again | a.expected, ash_mix(a.queue[0]))
+    a.write(frame)
+}
+
+fn Ash.fail(mut a: Ash, why: str) { a.open = false; a.lost = why.clone() }
+
+/// Sends again what was not acknowledged in time.
+pub fn Ash.tend(mut a: Ash, now: u64) {
+    if !a.flying || !a.open || now < a.sent + a.patience { return }
+    a.patience = std.num.min(a.patience * 2, ASH_WAIT_MOST)
+    a.again(now)
+}
+fn Ash.again(mut a: Ash, now: u64) { if a.tries >= ASH_TRIES { a.fail("the dongle does not acknowledge") } else { a.fly(now) } }
+
+/// Takes in what was read from the line.
+pub fn Ash.take(mut a: Ash, b: [u8], now: u64) {
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ASH_FLAG {
+            let raw = std.mem.replace(mut a.raw, [])
+            let whole = !a.skipping
+            a.skipping = false
+            if whole && !raw.is_empty() { a.frame(ash_plain(raw), now) }
+        } else if c == ASH_CANCEL { a.raw = []; a.skipping = false } else if c == ASH_SUBSTITUTE { a.raw = []; a.skipping = true } else if c != ASH_XON && c != ASH_XOFF && !a.skipping {
+            a.raw.push(c)
+            if a.raw.len() > ASH_LONGEST { a.raw = []; a.skipping = true }
+        }
+    }
+}
+
+fn Ash.frame(mut a: Ash, f: Vec<u8>, now: u64) {
+    let n = f.len()
+    if n < 3 || ash_check(f[..n - 2]) != (f[n - 2].to_u16() << 8) | f[n - 1].to_u16() { a.refuse(); return }
+    let control = f[0]
+    if control == 0xC1 {
+        // The answer to a reset; without one asked, the dongle restarted by itself.
+        if a.open { a.fail("the dongle restarted") } else if a.lost.is_empty() { a.open = true; a.launch(now) }
+        return
+    }
+    if !a.open { return }
+    if control == 0xC2 { a.fail("the dongle reports error ${if n > 4 { f[2] } else { 0 }}"); return }
+    if control & 0x80 == 0 {
+        a.acknowledged(control & 7, now)
+        let number = (control >> 4) & 7
+        if number != a.expected {
+            // One it sent again because our acknowledgement got lost is acknowledged again.
+            if control & 8 != 0 { a.write(ash_frame(0x80 | a.expected, [])) } else { a.refuse() }
+            return
+        }
+        a.refusing = false
+        a.expected = (a.expected + 1) & 7
+        a.write(ash_frame(0x80 | a.expected, []))
+        a.got.push(ash_mix(f[1..n - 2]))
+        a.launch(now)
+    } else if control & 0xE0 == 0x80 { a.acknowledged(control & 7, now); a.launch(now) } else if control & 0xE0 == 0xA0 {
+        a.acknowledged(control & 7, now)
+        if a.flying { a.again(now) } else { a.launch(now) }
+    }
+}
+
+/// Says once that a frame is missing, until it comes.
+fn Ash.refuse(mut a: Ash) {
+    if !a.open || a.refusing { return }
+    a.refusing = true
+    a.write(ash_frame(0xA0 | a.expected, []))
+}
+
+fn Ash.acknowledged(mut a: Ash, number: u8, now: u64) {
+    if !a.flying || number != (a.next + 1) & 7 { return }
+    a.patience = std.num.clamp(a.patience / 8 * 7 + (now - a.sent) / 2, ASH_WAIT_LEAST, ASH_WAIT_MOST)
+    a.flying = false
+    a.next = number
+    let _ = a.queue.remove(0) ?? []
+}

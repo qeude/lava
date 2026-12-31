@@ -1,0 +1,178 @@
+/// The nightly backup: a file kept here and on Google Drive, three of each, and what this machine says of its power supply.
+namespace lava
+
+/// `entities`: state, next, success, attempted, size, event, used, total, power. `folder` is where the backups go; "" keeps them beside the house.
+@derive(std.Json)
+pub struct Vault { password: str = "", client: str = "", secret: str = "", refresh: str = "", folder: str = "", entities: Map<str, str> = Map.new() }
+
+const COPIES: u64 = 3
+const DRIVE: str = "https://www.googleapis.com/drive/v3/files"
+
+fn Vault.say(v: Vault, mut said: Vec<Report>, key: str, state: str, more: Vec<(str, str)>) {
+    if v.entities.lookup(key) is .Some(id) { said.push(Report { entity: id, state: state.clone(), more: more.clone() }) }
+}
+
+fn Vault.tell(v: Vault, mut said: Vec<Report>, step: str, stage: str, reason: str) needs { std.sys.Clock } {
+    v.say(mut said, "event", iso(wall() / 1000000 * 1000000), [("event_type", quote(step)), ("backup_stage", if stage.is_empty() { "null" } else { quote(stage) }), ("failed_reason", if reason.is_empty() { "null" } else { quote(reason) })])
+}
+
+/// Between 4:45 and 5:45, so that the houses of the world do not all come at once.
+fn next_night(zone: time.TimeZone, now: i64) -> i64 needs { std.sys.Random } {
+    let day = floor_div(floor_div(now, 1000000000) + offset_at(zone, now, LOCAL), 86400)
+    let slack = (std.num.parse_u64_radix(random_hex(4), 16) ?? 0) % 3600
+    let at = local_to_unix(zone, day * 86400 + 17100) * 1000000000
+    if at <= now { at = local_to_unix(zone, (day + 1) * 86400 + 17100) * 1000000000 }
+    at + slack.to_i64() * 1000000000
+}
+
+fn url_safe(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        let c = b.to_u32()
+        if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 126 { out = "$out${std.text.from_utf8_lossy([b])}" } else { out = "$out%${std.text.ascii_upper_str(std.enc.hex_str([b]))}" }
+    }
+    out
+}
+
+test "an address takes any text" { assert url_safe("a-b_c.d~e f'=/é") == "a-b_c.d~e%20f%27%3D%2F%C3%A9" }
+
+/// Runs a program, `input` on its standard input; none when it fails.
+fn run_program(argv: Vec<str>, input: str) -> Option<str> needs { std.sys.Process, std.sys.Random } {
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+        child.write_all(std.bytes.of_str(input)) ?? ()
+        child.close_stdin()
+        let done = std.sys.IoChild.close(move child)?
+        match done.status { .Code { code } => if code == 0 { .Some(done.stdout) } else { .None }, _ => .None }
+    } catch { _ => .None }
+}
+
+/// Google's access token, good for an hour.
+fn Vault.pass(v: Vault) -> str needs { std.sys.Process, std.sys.Random } {
+    if v.refresh.is_empty() { return "" }
+    let all = fetch([Errand { key: "", url: "https://oauth2.googleapis.com/token", method: "POST", body: "grant_type=refresh_token&client_id=${url_safe(v.client)}&client_secret=${url_safe(v.secret)}&refresh_token=${url_safe(v.refresh)}" }], "")
+    if all[0].status == 200 { word_at(read_json(all[0].body), "access_token") } else { "" }
+}
+
+fn drive(pass: str, method: str, url: str, body: str) -> Option<Val> needs { std.sys.Process, std.sys.Random } {
+    let heads: Vec<str> = ["Authorization: Bearer $pass"]
+    if !body.is_empty() { heads.push("Content-Type: application/json") }
+    let all = fetch([Errand { key: "", url: url.clone(), method: method.clone(), heads, body: body.clone() }], "")
+    if all[0].status / 100 == 2 { .Some(read_json(all[0].body)) } else { .None }
+}
+
+/// Only what Lava put there: it marks its files, and touches no other.
+fn drive_list(pass: str, mark: str) -> Option<Vec<Val>> needs { std.sys.Process, std.sys.Random } {
+    let q = url_safe("appProperties has { key='lava' and value='$mark' } and trashed=false")
+    let .Some(v) = drive(pass, "GET", "$DRIVE?q=$q&orderBy=createdTime%20desc&fields=files(id,name)&pageSize=100", "") else { return .None }
+    .Some(as_list(v.member("files")))
+}
+
+/// Sends `file` to Drive, then keeps the last three. What went wrong, or "".
+fn Vault.send(v: Vault, file: str, name: str) -> str needs { std.sys.Process, std.sys.Random } {
+    let pass = v.pass()
+    if pass.is_empty() { return "Google refused the sign-in" }
+    let .Some(folders) = drive_list(pass, "folder") else { return "Google Drive did not answer" }
+    let folder = if folders.is_empty() { "" } else { word_at(folders[0], "id") }
+    if folder.is_empty() {
+        let .Some(made) = drive(pass, "POST", "$DRIVE?fields=id", "{\"name\":\"Lava\",\"mimeType\":\"application/vnd.google-apps.folder\",\"appProperties\":{\"lava\":\"folder\"}}") else { return "Google Drive refused the folder" }
+        folder = word_at(made, "id")
+    }
+    // Google gives an address to send to, then takes the file there.
+    let about = "{\"name\":${quote(name)},\"parents\":[${quote(folder)}],\"appProperties\":{\"lava\":\"backup\"}}"
+    let ask = "${setting("url", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")}${setting("request", "POST")}${setting("header", "Authorization: Bearer $pass")}${setting("header", "Content-Type: application/json")}${setting("data-binary", about)}${setting("proto", "=https")}${setting("dump-header", "-")}max-time = 30\nsilent\nfail\n"
+    let heads = run_program(["curl", "-K", "-"], ask) ?? ""
+    let to = ""
+    for l in heads.lines() { if std.text.ascii_lower_str(l).starts_with("location: ") { to = l[10..].trim() } }
+    if !to.starts_with("https://www.googleapis.com/") { return "Google Drive refused the backup" }
+    let send = "${setting("url", to)}${setting("upload-file", file)}${setting("proto", "=https")}${setting("write-out", "\n%{http_code}")}max-time = 1800\nsilent\nfail\nretry = 3\n"
+    if run_program(["curl", "-K", "-"], send) is .None { return "the backup did not reach Google Drive" }
+    let .Some(kept) = drive_list(pass, "backup") else { return "" }
+    for i in COPIES..std.num.max(COPIES, kept.len()) { let _ = drive(pass, "DELETE", "$DRIVE/${word_at(kept[i], "id")}", "") }
+    ""
+}
+
+fn Vault.quota(v: Vault, mut said: Vec<Report>) needs { std.sys.Process, std.sys.Random } {
+    let pass = v.pass()
+    let found = if pass.is_empty() { Option<Val>.None } else { drive(pass, "GET", "https://www.googleapis.com/drive/v3/about?fields=storageQuota", "") }
+    for (key, field) in [("used", "usage"), ("total", "limit")] {
+        let n = parse_float(word_at(deep(found ?? .None, ["storageQuota"]), field))
+        v.say(mut said, key, if n is .Some(x) { show_float(x / 1073741824.0) } else { "unavailable" }, [])
+    }
+}
+
+fn Vault.power(v: Vault, mut said: Vec<Report>) needs { std.sys.Fs } {
+    for i in 0..16u64 {
+        let at = "/sys/class/hwmon/hwmon$i"
+        if (std.sys.Fs.read_text("$at/name") catch { _ => continue }).trim() != "rpi_volt" { continue }
+        let low = std.sys.Fs.read_text("$at/in0_lcrit_alarm") catch { _ => return }
+        v.say(mut said, "power", if low.trim() == "1" { "on" } else { "off" }, [])
+        if low.trim() == "1" { said.push(Report { entity: "notice", state: "under_voltage", more: [("title", "Raspberry Pi"), ("message", "Son alimentation est trop faible : il peut perdre des données ou s'arrêter.")] }) }
+        return
+    }
+}
+
+/// The copy, here then there. Its own reports go out as it advances.
+fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Report> = []
+    v.say(mut out, "state", "create_backup", [])
+    v.say(mut out, "attempted", iso_plain(wall() / 1000000000 * 1000000000), [])
+    v.tell(mut out, "in_progress", "", "")
+    for r in move std.mem.take(mut out) { let _ = reports.try_send(move r) }
+    bell.wake()
+    let now = wall()
+    let moment = show_time(zone, now, offset_at(zone, now, LOCAL), "_")
+    let name = "Lava_${moment[..16].clone().replace(":", ".")}.tar.gz.enc"
+    let folder = if v.folder.is_empty() { "$dir/backups" } else { v.folder.clone() }
+    let wrong = ""
+    let size: f64 = 0.0
+    if v.password.is_empty() { wrong = "there is no password for the backups" }
+    else if run_program(["bash", "$tools/backup.sh", dir.clone(), "$folder/$name"], v.password) is .Some(s) {
+        size = parse_float(s.trim()) ?? 0.0
+        let old: Vec<str> = []
+        for e in std.sys.Fs.list(folder) ?? [] { if e.name.starts_with("Lava_") && e.name.ends_with(".tar.gz.enc") { old.push(e.name.clone()) } }
+        old.sort()
+        for i in 0..old.len() { if i + COPIES < old.len() { std.sys.Fs.remove("$folder/${old[i]}") ?? () } }
+        if !v.refresh.is_empty() { wrong = v.send("$folder/$name", name) }
+    } else { wrong = "the backup could not be written" }
+    if wrong.is_empty() {
+        v.say(mut out, "success", iso_plain(wall() / 1000000000 * 1000000000), [])
+        v.say(mut out, "size", show_float(size / 1048576.0), [])
+        v.tell(mut out, "completed", "", "")
+        out.push(Report { entity: "notice", state: "lava_backup", more: [("title", ""), ("message", "")] })
+    } else {
+        v.tell(mut out, "failed", "", "unknown_error")
+        out.push(Report { entity: "notice", state: "lava_backup", more: [("title", "Sauvegarde manquée"), ("message", "La sauvegarde de la nuit a échoué : $wrong.")] })
+    }
+    v.say(mut out, "state", "idle", [])
+    for r in move out { let _ = reports.try_send(move r) }
+    bell.wake()
+}
+
+/// `mute`: beside the real server, it copies nothing.
+pub fn work_vault(v: Vault, dir: str, tools: str, zone: time.TimeZone, mute: bool, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, Hands } {
+    if v.entities.is_empty() { while true { let _ = orders.recv() catch { std.sync.ChannelClosed {} => return } } }
+    let night = next_night(zone, wall())
+    let quota: i64 = 0
+    let power: i64 = 0
+    let said: Vec<Report> = []
+    v.say(mut said, "state", "idle", [])
+    v.say(mut said, "next", iso_plain(night), [])
+    while true {
+        let now = wall()
+        if now >= power { power = now + 60000000000; v.power(mut said) }
+        if now >= quota { quota = now + 6 * ONE_HOUR; v.quota(mut said) }
+        if now >= night {
+            if !mute { v.keep(dir, tools, zone, reports, bell) }
+            night = next_night(zone, wall())
+            v.say(mut said, "next", iso_plain(night), [])
+        }
+        if !said.is_empty() { for r in move std.mem.take(mut said) { let _ = reports.try_send(move r) }; bell.wake() }
+        let next = std.num.min(power, std.num.min(quota, night))
+        match move orders.recv_timeout(std.num.max(next - wall(), 1000000).to_u64()) {
+            .Ok(o) => if o.entity == "backup" { v.keep(dir, tools, zone, reports, bell) },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => return,
+        }
+    }
+}

@@ -1,0 +1,448 @@
+/// The functions, filters and tests of templates.
+namespace lava
+
+pub fn is_function(name: str) -> bool {
+    among(name, ["namespace", "dict", "range", "now", "utcnow", "today_at", "timedelta", "expand", "is_state", "is_state_attr", "states"]) || is_shared(name)
+}
+
+/// What can be written both `f(x)` and `x | f`.
+fn is_shared(name: str) -> bool {
+    among(name, ["state_attr", "has_value", "as_timestamp", "as_datetime", "as_local", "as_timedelta", "timestamp_custom", "relative_time", "time_since", "time_until", "float", "int", "bool", "iif", "min", "max", "slugify", "to_json", "from_json", "is_number", "contains", "median", "average", "flatten", "sqrt", "log", "zip"])
+}
+
+pub fn is_filter(name: str) -> bool {
+    is_shared(name) || among(name, ["default", "d", "abs", "round", "string", "list", "join", "select", "reject", "selectattr", "rejectattr", "map", "unique", "count", "length", "first", "last", "sort", "reverse", "sum", "lower", "upper", "title", "capitalize", "trim", "replace", "tojson", "timestamp_local", "timestamp_utc", "states", "items", "dictsort", "multiply", "add", "random", "regex_match", "regex_search", "regex_replace", "regex_findall", "expand", "batch", "slice", "is_defined", "ordinal", "e", "escape", "safe"])
+}
+
+pub fn is_test(name: str) -> bool {
+    among(name, ["defined", "undefined", "none", "string", "number", "integer", "float", "boolean", "true", "false", "mapping", "iterable", "sequence", "list", "odd", "even", "divisibleby", "in", "eq", "equalto", "ne", "gt", "greaterthan", "ge", "lt", "lessthan", "le", "match", "search", "contains", "is_state", "is_state_attr", "has_value", "is_number", "datetime", "lower", "upper"])
+}
+
+fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
+    match name {
+        "now" => .Time { ns: r.now, offset: LOCAL },
+        "utcnow" => .Time { ns: r.now, offset: 0 },
+        "today_at" => {
+            let clock: Option<i64> = match arg(args, named, 0, "time_str") { .Some(v) => parse_clock(v.show(h.zone)), .None => .Some(0) }
+            let .Some(c) = clock else { fail wrong("ValueError: could not convert ${args[0].repr(h.zone)} to datetime") }
+            let day = floor_div(floor_div(r.now, 1000000000) + offset_at(h.zone, r.now, LOCAL), 86400)
+            .Time { ns: local_to_unix(h.zone, day * 86400 + floor_div(c, 1000000000)) * 1000000000 + c % 1000000000, offset: LOCAL }
+        },
+        "timedelta" => {
+            let total: f64 = 0.0
+            let units: Vec<(str, f64)> = [("days", 86400.0), ("seconds", 1.0), ("microseconds", 0.000001), ("milliseconds", 0.001), ("minutes", 60.0), ("hours", 3600.0), ("weeks", 604800.0)]
+            for i in 0..units.len() {
+                let unit = units[i].0.clone()
+                let size = units[i].1
+                let .Some(v) = arg(args, named, i, unit) else { continue }
+                let .Some(x) = v.number() else { fail wrong("TypeError: unsupported type for timedelta $unit component: ${type_name(v)}") }
+                total += x * size
+            }
+            if std.f64.abs(total) > 7.0e9 { fail wrong("OverflowError: date value out of range") }
+            .Span(std.f64.round(total * 1000000.0).to_i64() * 1000)
+        },
+        "range" => {
+            let xs: Vec<i64> = []
+            for a in args { let .Int(i) = a else { fail wrong("TypeError: '${type_name(a)}' object cannot be interpreted as an integer") }; xs.push(i) }
+            if xs.is_empty() || xs.len() > 3 { fail wrong("TypeError: range expected 1 to 3 arguments, got ${xs.len()}") }
+            let from = if xs.len() == 1 { 0 } else { xs[0] }
+            let to = if xs.len() == 1 { xs[0] } else { xs[1] }
+            let step = if xs.len() == 3 { xs[2] } else { 1 }
+            if step == 0 { fail wrong("ValueError: range() arg 3 must not be zero") }
+            let out: Vec<Val> = []
+            let i = from
+            for x in [from, to, step] { if std.f64.abs(x.to_f64()) > 1.0e15 { fail wrong("OverflowError: Range too big") } }
+            while if step > 0 { i < to } else { i > to } {
+                out.push(.Int(i))
+                i += step
+                if out.len() > 100000 { fail wrong("OverflowError: Range too big. The sandbox blocks ranges larger than MAX_RANGE (100000).") }
+            }
+            .List(out)
+        },
+        "expand" => r.expand(h, args)?,
+        "is_state" | "is_state_attr" => .Bool(r.test(h, name, args, named)?),
+        "states" => if args.is_empty() { .States } else { r.filter(h, name, args, named)? },
+        "min" | "max" => if args.len() > 1 { r.filter(h, name, [.List(args.clone())], named)? } else { r.filter(h, name, args, named)? },
+        "zip" => {
+            let all: Vec<Vec<Val>> = []
+            let size: u64 = 100000
+            for a in args { let xs = r.listed_in(h, a)?; size = std.num.min(size, xs.len()); all.push(move xs) }
+            let out: Vec<Val> = []
+            if !all.is_empty() { for i in 0..size { let row: Vec<Val> = []; for xs in all { row.push(xs[i].clone()) }; out.push(.Tuple(row)) } }
+            .List(out)
+        },
+        _ => { let _ = need(args, named, 0, "value")?; r.filter(h, name, args, named)? },
+    }
+}
+
+/// Entities and the members of groups, each once, by name.
+fn Run.expand(r: Run, h: Home, args: Vec<Val>) -> Val fails { BadTemplate } {
+    let left: Vec<str> = []
+    for a in args {
+        match a {
+            .Text(s) => for p in s.split(",") { left.push(p.trim()) },
+            .Entity(s) => left.push(s.clone()),
+            _ => for x in r.listed_in(h, a)? { match x { .Text(s) => left.push(s.clone()), .Entity(s) => left.push(s.clone()), _ => () } },
+        }
+    }
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while !left.is_empty() {
+        let id = left.pop() catch { NotFound { .. } => break }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(e) = h.entity(id) else { continue }
+        let group = e.attrs.lookup("entity_id")
+        if group is .Some(raw) && (id.starts_with("group.") || e.platform == "group") {
+            if read_json(raw) is .List(xs) { for x in xs { if x is .Text(s) { left.push(s.clone()) } } }
+        } else { ids.push(move id) }
+    }
+    ids.sort_by { a, b => std.text.cmp(a, b) }
+    .List(ids.map { id => text_entity(id) })
+}
+
+/// The state shown for `id`, "unknown" when there is no such entity.
+fn state_text(h: Home, id: str) -> str { match h.entity(id) { .Some(e) => e.state, .None => "unknown" } }
+fn attr_value(h: Home, id: str, name: str) -> Val { match h.entity(id) { .Some(e) => read_json(e.attrs.lookup(name) ?? "null"), .None => .None } }
+
+fn is_number_like(v: Val) -> bool { match v { .Int(_) | .Float(_) | .Bool(_) => true, .Text(s) => parse_float(s) is .Some(_), _ => false } }
+
+fn Run.test(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> bool fails { BadTemplate } {
+    let v = args[0].clone()
+    match name {
+        "defined" => return !(v is .Undef(_)),
+        "undefined" => return v is .Undef(_),
+        _ => (),
+    }
+    match name {
+        "none" => v is .None,
+        "string" => v is .Text(_),
+        "number" => v is .Int(_) || v is .Float(_) || v is .Bool(_),
+        "integer" => v is .Int(_),
+        "float" => v is .Float(_),
+        "boolean" => v is .Bool(_),
+        "true" => v is .Bool(b) && b,
+        "false" => v is .Bool(b) && !b,
+        "mapping" => v is .Dict(_),
+        "list" => v is .List(_),
+        "iterable" => v is .List(_) || v is .Tuple(_) || v is .Text(_) || v is .Dict(_) || v is .Domain(_) || v is .States || v is .Undef(_),
+        "sequence" => v is .List(_) || v is .Tuple(_) || v is .Text(_) || v is .Dict(_),
+        "datetime" => v is .Time { .. },
+        "lower" => v is .Text(s) && std.text.lower(s) == s && std.text.upper(s) != s,
+        "upper" => v is .Text(s) && std.text.upper(s) == s && std.text.lower(s) != s,
+        "odd" | "even" => { let .Int(i) = v else { fail wrong("TypeError: not a whole number: ${type_name(v)}") }; (i % 2 != 0) == (name == "odd") },
+        "divisibleby" => { let .Int(d) = need(args, named, 1, "num")? else { fail wrong("TypeError: not a whole number") }; if d == 0 { fail wrong("ZeroDivisionError: integer modulo by zero") }; if d == -1 { return true }; let .Int(i) = v else { fail wrong("TypeError: not a whole number: ${type_name(v)}") }; i % d == 0 },
+        "in" => r.has(need(args, named, 1, "seq")?, v)?,
+        "contains" => r.has(v, need(args, named, 1, "value")?)?,
+        "eq" | "equalto" => equals(v, need(args, named, 1, "other")?),
+        "ne" => !equals(v, need(args, named, 1, "other")?),
+        "gt" | "greaterthan" => r.compare(">", v, need(args, named, 1, "other")?)?,
+        "ge" => r.compare(">=", v, need(args, named, 1, "other")?)?,
+        "lt" | "lessthan" => r.compare("<", v, need(args, named, 1, "other")?)?,
+        "le" => r.compare("<=", v, need(args, named, 1, "other")?)?,
+        "match" | "search" => finds(v.show(h.zone), need_text(args, named, 1, "find")?, name == "match", args, named)?,
+        "is_number" => is_number_like(v),
+        "has_value" => { let s = state_text(h, need_text(args, named, 0, "entity_id")?); s != "unknown" && s != "unavailable" },
+        "is_state" => {
+            let .Some(e) = h.entity(need_text(args, named, 0, "entity_id")?) else { return false }
+            match need(args, named, 1, "state")? { .Text(s) => e.state == s, .List(xs) => { for x in xs { if equals(x, .Text(e.state.clone())) { return true } }; false }, _ => false }
+        },
+        "is_state_attr" => {
+            let got = attr_value(h, need_text(args, named, 0, "entity_id")?, need_text(args, named, 1, "name")?)
+            !(got is .None) && equals(got, need(args, named, 2, "value")?)
+        },
+        _ => fail wrong("TemplateAssertionError: No test named '$name'."),
+    }
+}
+
+fn matcher(pattern: str, fold: bool) -> regex.Matcher fails { BadTemplate } {
+    regex.Matcher.compile(if fold { "(?i)$pattern" } else { pattern.clone() }, regex.CompileOptions {}) catch { _ => fail wrong("re.error: can't use the pattern '$pattern' on this server") }
+}
+
+fn finds(s: str, pattern: str, start: bool, args: Vec<Val>, named: Vec<Member>) -> bool fails { BadTemplate } {
+    let fold = match arg(args, named, 2, "ignorecase") { .Some(v) => v.truth(), .None => false }
+    regex.is_match(matcher(if start { "^(?:$pattern)" } else { pattern.clone() }, fold)?, s)
+}
+
+/// `v.a.b` for "a.b", as filters name attributes.
+fn Run.path(r: Run, h: Home, v: Val, path: Val) -> Val fails { BadTemplate } {
+    let at = v.clone()
+    if path is .Int(_) { return r.item(h, v, path)? }
+    for part in path.show(h.zone).split(".") {
+        at = if at is .Undef(_) || at is .None { .Undef("") } else if parse_int(part) is .Some(i) { r.item(h, at, .Int(i))? } else { r.attr(h, at, part)? }
+    }
+    at
+}
+
+/// How sort, unique, min and max look at a value: text without its case, unless asked.
+fn folded(v: Val, exact: bool) -> Val { if v is .Text(s) && !exact { .Text(std.text.lower(s)) } else { v.clone() } }
+
+fn flag(args: Vec<Val>, named: Vec<Member>, i: u64, name: str) -> bool { match arg(args, named, i, name) { .Some(v) => v.truth(), .None => false } }
+
+fn stamp_of(h: Home, v: Val) -> Option<i64> {
+    match v {
+        .Time { ns, .. } => .Some(ns),
+        .Text(s) => match parse_time(h.zone, s) { .Some(.Time { ns, .. }) => .Some(ns), _ => .None },
+        _ => .None,
+    }
+}
+
+fn seconds_to_ns(x: f64) -> Option<i64> { if std.f64.abs(x) < 7.0e9 { .Some(std.f64.round(x * 1000000.0).to_i64() * 1000) } else { .None } }
+
+/// "3 hours", as relative_time says it.
+fn age(ns: i64, precision: i64) -> str {
+    let left = floor_div(ns, 1000000000)
+    let out: Vec<str> = []
+    let units: Vec<(str, i64)> = [("year", 31536000), ("month", 2592000), ("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1)]
+    for u in units {
+        let unit = u.0.clone()
+        let size = u.1
+        let n: i64 = left / size
+        if n == 0 && !(unit == "second" && out.is_empty()) { continue }
+        left -= n * size
+        out.push("$n $unit${if n == 1 { "" } else { "s" }}")
+        if precision > 0 && out.len().to_i64() >= precision { break }
+    }
+    std.text.join(out, " ")
+}
+
+/// The default of a conversion that can't be done, else the error Home Assistant gives.
+fn fallback(h: Home, what: str, v: Val, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
+    let .Some(d) = arg(args, named, 1, "default") else { fail wrong("ValueError: Template error: $what got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
+    d
+}
+
+fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
+    let v = args[0].clone()
+    if name == "default" || name == "d" {
+        let other = arg(args, named, 1, "default_value") ?? .Text("")
+        return if v is .Undef(_) || (flag(args, named, 2, "boolean") && !v.truth()) { other } else { v }
+    }
+    if name == "is_defined" { if v is .Undef(s) { fail undefined(s) }; return v }
+    if name == "float" || name == "int" || name == "bool" {
+        let got: Option<Val> = match (name, v) {
+            ("float", .Text(s)) => match parse_float(s) { .Some(x) => .Some(.Float(x)), .None => .None },
+            ("float", _) => match v.number() { .Some(x) => .Some(.Float(x)), .None => .None },
+            ("int", .Text(s)) => match parse_int(s) { .Some(i) => .Some(.Int(i)), .None => match parse_float(s) { .Some(x) => if std.f64.abs(x) < 9.0e18 { .Some(.Int(x.to_i64())) } else { .None }, .None => .None } },
+            ("int", .Int(i)) => .Some(.Int(i)),
+            ("int", _) => match v.number() { .Some(x) => if std.f64.abs(x) < 9.0e18 { .Some(.Int(x.to_i64())) } else { .None }, .None => .None },
+            ("bool", .Text(s)) => match std.text.ascii_lower_str(s.trim()) { "1" | "true" | "yes" | "on" | "enable" => .Some(.Bool(true)), "0" | "false" | "no" | "off" | "disable" => .Some(.Bool(false)), _ => .None },
+            ("bool", _) => match v.number() { .Some(x) => .Some(.Bool(x != 0.0)), .None => .None },
+            _ => .None,
+        }
+        return got ?? fallback(h, name, v, args, named)?
+    }
+    if v is .Undef(s) { if r.strict && !s.is_empty() && !among(name, ["list", "select", "reject", "map", "string", "join"]) { fail undefined(s) } }
+    match name {
+        "iif" => { let yes = arg(args, named, 1, "if_true") ?? .Bool(true); let no = arg(args, named, 2, "if_false") ?? .Bool(false); if v is .None { arg(args, named, 3, "if_none") ?? no } else if v.truth() { yes } else { no } },
+        "abs" => match v { .Int(i) => .Int(if i < 0 { 0 - std.num.max(i, 0 - std.i64.MAX) } else { i }), .Float(f) => .Float(std.f64.abs(f)), .Span(n) => .Span(if n < 0 { 0 - n } else { n }), _ => fail wrong("TypeError: bad operand type for abs(): '${type_name(v)}'") },
+        "round" => {
+            let n = match v { .Text(s) => parse_float(s), _ => v.number() }
+            let .Some(x) = n else { return arg(args, named, 3, "default") ?? fail wrong("ValueError: Template error: round got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
+            let .Int(digits) = arg(args, named, 1, "precision") ?? .Int(0) else { fail wrong("TypeError: precision must be a whole number") }
+            if digits < 0 || digits > 15 { fail wrong("ValueError: precision must be between 0 and 15 on this server") }
+            let scale = std.f64.pow(10.0, digits.to_f64())
+            let y = match (arg(args, named, 2, "method") ?? .Text("common")).show(h.zone) {
+                "ceil" => std.f64.ceil(x * scale) / scale,
+                "floor" => std.f64.floor(x * scale) / scale,
+                "half" => std.f64.round_ties_even(x * 2.0) / 2.0,
+                _ => if std.f64.abs(x) > 1.0e15 { x } else { parse_float(std.text.fmt_f64_fixed_ties_even(x, digits.to_u64())) ?? x },
+            }
+            if digits == 0 { whole(y)? } else { .Float(y) }
+        },
+        "string" => .Text(v.show(h.zone)),
+        "e" | "escape" | "safe" => .Text(v.show(h.zone)),
+        "lower" => .Text(std.text.lower(v.show(h.zone))),
+        "upper" => .Text(std.text.upper(v.show(h.zone))),
+        "capitalize" | "title" => {
+            let out: str = ""
+            let start = true
+            for c in v.show(h.zone).chars() {
+                let one = std.text.from_scalar(c)
+                out.push(if start { std.text.upper(one) } else { std.text.lower(one) })
+                start = name == "title" && (c == 0x20 || c == 0x2d || c == 0x28 || c == 0x5b || c == 0x7b || c == 0x3c || c == 0x09 || c == 0x0a)
+            }
+            .Text(out)
+        },
+        "trim" => { let s = v.show(h.zone); .Text(match arg(args, named, 1, "chars") { .Some(.Text(cut)) => std.text.trim_matches(s, cut), _ => s.trim() }) },
+        "replace" => { let from = need_text(args, named, 1, "old")?; if from.is_empty() { fail wrong("ValueError: nothing to replace") }; swapped(v.show(h.zone), from, need(args, named, 2, "new")?.show(h.zone))? },
+        "slugify" => swapped(slug(v.show(h.zone)), "_", (arg(args, named, 1, "separator") ?? .Text("_")).show(h.zone))?,
+        "list" => .List(r.listed_in(h, v)?),
+        "count" | "length" => match v { .Text(s) => .Int(std.text.char_count(s).to_i64()), .None | .Int(_) | .Float(_) | .Bool(_) => fail wrong("TypeError: object of type '${type_name(v)}' has no len()"), _ => .Int(r.listed_in(h, v)?.len().to_i64()) },
+        "first" => { let xs = r.listed_in(h, v)?; if xs.is_empty() { .Undef("") } else { xs[0].clone() } },
+        "last" => { let xs = r.listed_in(h, v)?; if xs.is_empty() { .Undef("") } else { xs[xs.len() - 1].clone() } },
+        "random" => { let xs = r.listed_in(h, v)?; if xs.is_empty() { .Undef("") } else { xs[(r.now / 1000).to_u64() % xs.len()].clone() } },
+        "reverse" => {
+            let xs = r.listed_in(h, v)?
+            let out: Vec<Val> = []
+            for i in 0..xs.len() { out.push(xs[xs.len() - 1 - i].clone()) }
+            if v is .Text(_) { r.filter(h, "join", [.List(out)], [])? } else { .List(out) }
+        },
+        "join" => {
+            let parts: Vec<str> = []
+            let between = (arg(args, named, 1, "d") ?? .Text("")).show(h.zone)
+            let size: u64 = 0
+            for x in r.listed_in(h, v)? { let y = match arg(args, named, 2, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x }; parts.push(y.show(h.zone)); size += between.len() + parts[parts.len() - 1].len(); if size > MAX_TEXT + between.len() { fail wrong("Template output exceeded maximum size of 262144 characters") } }
+            .Text(std.text.join(parts, between))
+        },
+        "select" | "reject" | "selectattr" | "rejectattr" => {
+            let by_attr = name.ends_with("attr")
+            let at: u64 = if by_attr { 2 } else { 1 }
+            let path: Val = if by_attr { need(args, named, 1, "attribute")? } else { .None }
+            let out: Vec<Val> = []
+            for x in r.listed_in(h, v)? {
+                let y = if by_attr { r.path(h, x, path)? } else { x.clone() }
+                let yes = if args.len() > at {
+                    let kind = args[at].show(h.zone)
+                    if kind == "==" { kind = "eq" }
+                    if !is_test(kind) { fail wrong("TemplateAssertionError: No test named '$kind'.") }
+                    let rest: Vec<Val> = [move y]
+                    for i in at + 1..args.len() { rest.push(args[i].clone()) }
+                    r.test(h, kind, rest, named)?
+                } else { y.truth() }
+                if yes == name.starts_with("select") { out.push(x.clone()) }
+            }
+            .List(out)
+        },
+        "map" => {
+            let out: Vec<Val> = []
+            for x in r.listed_in(h, v)? {
+                r.step()?
+                if arg([], named, 0, "attribute") is .Some(p) {
+                    let y = r.path(h, x, p)?
+                    out.push(if y is .Undef(_) { arg([], named, 0, "default") ?? y } else { y })
+                    continue
+                }
+                let f = need_text(args, [], 1, "filter")?
+                if !is_filter(f) { fail wrong("TemplateAssertionError: No filter named '$f'.") }
+                let rest: Vec<Val> = [x.clone()]
+                for i in 2..args.len() { rest.push(args[i].clone()) }
+                out.push(r.filter(h, f, rest, named)?)
+            }
+            .List(out)
+        },
+        "unique" => {
+            let out: Vec<Val> = []
+            let seen: Vec<Val> = []
+            for x in r.listed_in(h, v)? {
+                r.step()?
+                let y = folded(match arg(args, named, 2, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }, flag(args, named, 1, "case_sensitive"))
+                let known = false
+                for s in seen { if equals(s, y) { known = true } }
+                if !known { seen.push(move y); out.push(x.clone()) }
+            }
+            .List(out)
+        },
+        "sort" | "min" | "max" => {
+            let xs = r.listed_in(h, v)?
+            let keyed: Vec<(Val, Val)> = []
+            let sorted = name == "sort"
+            for x in move xs {
+                let key = match arg(args, named, if sorted { 3 } else { 2 }, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
+                keyed.push((folded(key, flag(args, named, if sorted { 2 } else { 1 }, "case_sensitive")), x.clone()))
+            }
+            let odd = false
+            for i in 1..keyed.len() { if order(keyed[0].0, keyed[i].0) is .None { odd = true } }
+            if odd { fail wrong("TypeError: '<' not supported between these values") }
+            let down = sorted && flag(args, named, 1, "reverse")
+            keyed.sort_by { a, b => { let o = if down { order(b.0, a.0) } else { order(a.0, b.0) }; o ?? .Equal } }
+            if sorted { return .List(keyed.map { k => k.1.clone() }) }
+            if keyed.is_empty() { return arg(args, named, 3, "default") ?? fail wrong("ValueError: ${name}() iterable argument is empty") }
+            if name == "min" { keyed[0].1.clone() } else { keyed[keyed.len() - 1].1.clone() }
+        },
+        "sum" | "average" | "median" => {
+            let xs = r.listed_in(h, v)?
+            let total = arg(args, named, 2, "start") ?? .Int(0)
+            let ns: Vec<f64> = []
+            for x in xs {
+                let y = match arg([], named, 0, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
+                total = r.compute(h, "+", total, y)?
+                ns.push(y.number() ?? 0.0)
+            }
+            if name == "sum" { return total }
+            if ns.is_empty() { return arg(args, named, 1, "default") ?? fail wrong("ValueError: Template error: $name got no numbers") }
+            if name == "average" { return .Float((total.number() ?? 0.0) / ns.len().to_f64()) }
+            ns.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let mid = ns.len() / 2
+            .Float(if ns.len() % 2 == 1 { ns[mid] } else { (ns[mid - 1] + ns[mid]) / 2.0 })
+        },
+        "flatten" => { let out: Vec<Val> = []; r.flatten(v, 0, mut out)?; .List(out) },
+        "contains" => .Bool(r.has(v, need(args, named, 1, "value")?)?),
+        "items" => match v { .Dict(ms) => .List(ms.map { m => pair_of(m) }), .Undef(_) => .List([]), _ => fail wrong("TypeError: Can only get item pairs from a mapping.") },
+        "dictsort" => { let .Dict(ms) = v else { fail wrong("TypeError: dictsort needs a mapping") }; r.filter(h, "sort", [.List(ms.map { m => pair_of(m) })], [])? },
+        "batch" | "slice" => fail wrong("The filter '$name' is not available on this server"),
+        "multiply" | "add" => {
+            let n = match v { .Text(s) => parse_float(s), _ => v.number() }
+            if n is .None { return arg(args, named, 2, "default") ?? fail wrong("ValueError: Template error: $name got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
+            let amount = need(args, named, 1, "amount")?
+            if amount.number() is .None { return arg(args, named, 2, "default") ?? fail wrong("ValueError: Template error: $name got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
+            r.compute(h, if name == "add" { "+" } else { "*" }, .Float(n ?? 0.0), amount)?
+        },
+        "sqrt" => { let .Some(x) = v.number() else { return fallback(h, "sqrt", v, args, named)? }; if x < 0.0 { return fallback(h, "sqrt", v, args, named)? }; .Float(x.sqrt()) },
+        "log" | "ordinal" => fail wrong("The filter '$name' is not available on this server"),
+        "to_json" | "tojson" => .Text(v.json(h.zone)),
+        "from_json" => { let .Text(s) = v else { return fallback(h, "from_json", v, args, named)? }; let parsed = std.json.Value.parse(s) catch { _ => return fallback(h, "from_json", v, args, named)? }; from_json(parsed) },
+        "is_number" => .Bool(is_number_like(v)),
+        "states" => {
+            let id = need_text(args, named, 0, "entity_id")?
+            let unit = flag(args, named, 2, "with_unit")
+            match h.entity(id) { .Some(e) => { let s = with_unit(h, e, unit); .Text(s) }, .None => .Text("unknown") }
+        },
+        "state_attr" => attr_value(h, need_text(args, named, 0, "entity_id")?, need_text(args, named, 1, "name")?),
+        "has_value" => .Bool(r.test(h, name, args, named)?),
+        "expand" => r.expand(h, args)?,
+        "regex_match" => .Bool(finds(v.show(h.zone), need_text(args, named, 1, "find")?, true, args, named)?),
+        "regex_search" => .Bool(finds(v.show(h.zone), need_text(args, named, 1, "find")?, false, args, named)?),
+        "regex_findall" | "regex_replace" => {
+            let s = v.show(h.zone)
+            let fold = match arg(args, named, if name == "regex_findall" { 2 } else { 3 }, "ignorecase") { .Some(x) => x.truth(), .None => false }
+            let m = matcher(need_text(args, named, 1, "find")?, fold)?
+            let with = if name == "regex_replace" { need_text(args, named, 2, "replace")? } else { "" }
+            if with.contains("\\") { fail wrong("re.error: group references are not available on this server") }
+            let found: Vec<Val> = []
+            let out: str = ""
+            let from: u64 = 0
+            for c in m.captures_all(s) {
+                let .Some(g) = c.get(0) else { continue }
+                if c.len() > 1 && name == "regex_findall" { fail wrong("re.error: groups are not available on this server") }
+                found.push(.Text(s[g.lo..g.hi].clone()))
+                out.push(s[from..g.lo].clone())
+                out.push(with)
+            if out.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
+                from = g.hi
+            }
+            out.push(s[from..].clone())
+            if name == "regex_findall" { .List(found) } else { .Text(out) }
+        },
+        "as_timestamp" => match v { .Int(_) | .Float(_) => .Float(v.number() ?? 0.0), _ => match stamp_of(h, v) { .Some(ns) => .Float(ns.to_f64() / 1000000000.0), .None => fallback(h, "as_timestamp", v, args, named)? } },
+        "as_datetime" => match v {
+            .Time { .. } => v,
+            .Day(d) => .Time { ns: local_to_unix(h.zone, d * 86400) * 1000000000, offset: LOCAL },
+            .Int(_) | .Float(_) => match seconds_to_ns(v.number() ?? 0.0) { .Some(ns) => .Time { ns, offset: 0 }, .None => fallback(h, "as_datetime", v, args, named)? },
+            .Text(s) => match parse_time(h.zone, s) { .Some(t) => t, .None => match parse_float(s) { .Some(x) => match seconds_to_ns(x) { .Some(ns) => .Time { ns, offset: 0 }, .None => .None }, .None => arg(args, named, 1, "default") ?? .None } },
+            _ => arg(args, named, 1, "default") ?? .None,
+        },
+        "as_local" => match v { .Time { ns, .. } => .Time { ns, offset: LOCAL }, _ => fail wrong("AttributeError: '${type_name(v)}' object has no attribute 'tzinfo'") },
+        "as_timedelta" => fail wrong("The function 'as_timedelta' is not available on this server"),
+        "timestamp_custom" | "timestamp_local" | "timestamp_utc" => {
+            let n = match v { .Text(s) => parse_float(s), _ => v.number() }
+            let ns: Option<i64> = match n { .Some(x) => seconds_to_ns(x), .None => .None }
+            let .Some(ns) = ns else { return arg(args, named, if name == "timestamp_custom" { 3 } else { 1 }, "default") ?? fail wrong("ValueError: Template error: $name got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
+            if name != "timestamp_custom" { return .Text(show_time(h.zone, ns, if name == "timestamp_local" { LOCAL } else { 0 }, "T")) }
+            let here = match arg(args, named, 2, "local") { .Some(x) => x.truth(), .None => true }
+            .Text(strftime(h, ns, if here { LOCAL } else { 0 }, (arg(args, named, 1, "date_format") ?? .Text("%Y-%m-%d %H:%M:%S")).show(h.zone)))
+        },
+        "relative_time" | "time_since" | "time_until" => {
+            let .Time { ns, .. } = v else { return v }
+            let gap = if name == "time_until" { ns - r.now } else { r.now - ns }
+            if gap < 0 { return v }
+            let precision: Val = if name == "relative_time" { .Int(1) } else { arg(args, named, 1, "precision") ?? .Int(1) }
+            .Text(age(gap, if precision is .Int(p) { p } else { 1 }))
+        },
+        _ => fail wrong("TemplateAssertionError: No filter named '$name'."),
+    }
+}
+
+fn Run.flatten(mut r: Run, v: Val, deep: u64, mut out: Vec<Val>) fails { BadTemplate } {
+    if deep > 20 { fail wrong("RecursionError: maximum recursion depth exceeded") }
+    for x in r.listed(v)? { r.step()?; if x is .List(_) || x is .Tuple(_) { r.flatten(x, deep + 1, mut out)? } else { out.push(x.clone()) } }
+}

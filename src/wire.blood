@@ -1,0 +1,135 @@
+/// What crosses a socket: HTTP/1.1 requests and answers, WebSocket frames (RFC 6455).
+namespace lava
+
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_BODY: u64 = 4194304
+
+pub struct Request { method: str, path: str, query: str, head: str, body: str }
+
+/// The value of a header, "" when absent.
+pub fn header(head: str, name: str) -> str {
+    for l in head.lines() {
+        let colon = l.find(":") ?? 0
+        if colon > 0 && std.text.eq_ignore_ascii_case(l[..colon], name) { return l[colon + 1..].clone().trim() }
+    }
+    ""
+}
+
+pub enum Parsed { More, Bad, Got { request: Request, used: u64 } }
+
+/// The first whole request of `rx`.
+pub fn parse_request(rx: [u8]) -> Parsed {
+    let n = rx.len()
+    let end: u64 = 0
+    for i in 3..std.num.min(n, MAX_HEAD) {
+        if rx[i] == '\n' && rx[i - 1] == '\r' && rx[i - 2] == '\n' && rx[i - 3] == '\r' { end = i + 1; break }
+    }
+    if end == 0 { return if n >= MAX_HEAD { .Bad } else { .More } }
+    let head = std.text.from_utf8_lossy(rx[..end])
+    let first = head.lines()[0].split(" ")
+    if first.len() < 3 || !first[1].starts_with("/") { return .Bad }
+    // Only bodies of a stated length: neither the app nor the interface sends chunks.
+    if !header(head, "transfer-encoding").is_empty() { return .Bad }
+    let length = header(head, "content-length")
+    let size = if length.is_empty() { 0 } else { std.num.parse_u64(length) ?? (MAX_BODY + 1) }
+    if size > MAX_BODY { return .Bad }
+    if n < end + size { return .More }
+    let mark = first[1].find("?") ?? first[1].len()
+    .Got {
+        request: Request {
+            method: first[0].clone(),
+            path: first[1][..mark].clone(),
+            query: if mark < first[1].len() { first[1][mark + 1..].clone() } else { "" },
+            head,
+            body: std.text.from_utf8_lossy(rx[end..end + size]),
+        },
+        used: end + size,
+    }
+}
+
+/// One value of a form: `application/x-www-form-urlencoded` (the app) or `multipart/form-data` (the interface).
+pub fn form(request: Request, name: str) -> Option<str> {
+    let kind = header(request.head, "content-type")
+    if kind.starts_with("multipart/form-data") {
+        let at = kind.find("boundary=") catch { NotFound { .. } => return .None }
+        let boundary = "--${kind[at + 9..].clone().replace("\"", "")}"
+        for part in request.body.split(boundary) {
+            let blank = part.find("\r\n\r\n") catch { NotFound { .. } => continue }
+            let value = part[blank + 4..].clone()
+            // The line end before the next boundary is not part of the value; without it the part was cut short.
+            if part[..blank].contains("name=\"$name\"") && value.ends_with("\r\n") { return .Some(value[..value.len() - 2].clone()) }
+        }
+        return .None
+    }
+    pair(request.body, name)
+}
+
+/// One value of `a=1&b=2`.
+pub fn pair(text: str, name: str) -> Option<str> {
+    for p in text.split("&") {
+        let eq = p.find("=") ?? p.len()
+        if p[..eq] == name {
+            let out: str = ""
+            if eq < p.len() { std.enc.push_percent_decode_form_lossy(mut out, p[eq + 1..].clone()) }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn answer(mut out: std.bytes.Bytes, status: str, kind: str, extra: str, body: [u8]) {
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: SAMEORIGIN\r\n$extra\r\n")
+    out.push_bytes(body)
+}
+
+pub fn json(mut out: std.bytes.Bytes, status: str, body: str) {
+    answer(mut out, status, "application/json", "Cache-Control: no-store\r\n", std.bytes.of_str(body))
+}
+
+// ---- WebSocket ----
+
+pub fn accept_key(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)
+}
+
+pub enum Frame { More, Bad, Got { fin: bool, opcode: u8, payload: Vec<u8>, used: u64 } }
+
+/// The first whole frame of `rx`. A client's frames are always masked.
+pub fn parse_frame(rx: [u8]) -> Frame {
+    let n = rx.len()
+    if n < 2 { return .More }
+    if rx[0] & 0x70 != 0 || rx[1] & 0x80 == 0 { return .Bad }
+    let size = (rx[1] & 0x7f).to_u64()
+    let at: u64 = 2
+    let more: u64 = if size == 126 { 2 } else if size == 127 { 8 } else { 0 }
+    if n < at + more { return .More }
+    if more > 0 {
+        size = 0
+        for i in 0..more {
+            if size > MAX_BODY { return .Bad }
+            size = size * 256 + rx[at + i].to_u64()
+        }
+        at += more
+    }
+    if size > MAX_BODY { return .Bad }
+    if n < at + 4 + size { return .More }
+    let payload: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { payload.push(rx[at + 4 + i] ^ rx[at + i % 4]) }
+    .Got { fin: rx[0] & 0x80 != 0, opcode: rx[0] & 0x0f, payload, used: at + 4 + size }
+}
+
+pub fn push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let n = payload.len()
+    out.push_byte(0x80 | opcode)
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(126)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte((n & 255).to_u8())
+    } else {
+        out.push_byte(127)
+        for i in 0..8 { out.push_byte(((n >> (56 - 8 * i)) & 255).to_u8()) }
+    }
+    out.push_bytes(payload)
+}

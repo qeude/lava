@@ -1,0 +1,115 @@
+/// Pictures the interface shows and that live elsewhere: maps from OpenStreetMap, logos from Home Assistant's site.
+/// A browser may not ask OpenStreetMap itself, whose rules want to know which program asks. Each is kept in DIR/cache.
+namespace lava
+
+const WEEK: i64 = 604800
+const MONTH: i64 = 2592000
+
+/// `name`: its file in the cache. `life`: how long it is good, in seconds. `spare`: what is shown when there is no such picture.
+pub struct Piece { name: str, url: str, kind: str, life: i64, hold: i64, plain: bool = false, logo: bool = false, spare: bool = false }
+
+fn made_of(s: str, more: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 || !std.text.is_ascii_alnum(s.byte(i)) && !more.contains(s[i..i + 1]) { return false } }
+    !s.is_empty() && s.len() <= 300
+}
+
+/// A tile's three numbers, when that tile exists.
+fn tile(parts: Vec<str>, end: str, zoom: u64) -> str {
+    if parts.len() != 4 || !parts[3].ends_with(end) { return "" }
+    let last = parts[3][..parts[3].len() - end.len()].clone()
+    let n: Vec<u64> = []
+    for p in [parts[1].clone(), parts[2].clone(), last] { if p.is_empty() || p.len() > 8 { return "" }; n.push(std.num.parse_u64(p) ?? 99999999) }
+    if n[0] > zoom || n[1] >= 1u64 << n[0].to_u32() || n[2] >= 1u64 << n[0].to_u32() { return "" }
+    "${n[0]}/${n[1]}/${n[2]}"
+}
+
+fn logo(place: str, spare: bool) -> Piece {
+    Piece { name: "logo=${place.replace("/", "=")}", url: "https://brands.home-assistant.io/$place", kind: "image/png", life: MONTH, hold: 0, plain: true, logo: true, spare }
+}
+
+/// What stands in for a logo nobody has.
+pub fn spare_logo(p: Piece) -> Piece { let parts = p.name.split("="); logo("_/_placeholder/${parts[parts.len() - 1]}", false) }
+
+/// What `path`, without "/api/", stands for; none when there is no such thing.
+pub fn piece_at(path: str, spare: bool) -> Option<Piece> {
+    let clean: str = ""
+    std.enc.push_percent_decode_lossy(mut clean, path)
+    let parts = clean.split("/")
+    if parts.len() < 2 || clean.contains("..") { return .None }
+    let rest: Vec<str> = parts[1..].to_vec()
+    if parts[0] == "brands" {
+        if rest.len() != 3 || !made_of(rest[1], "_-") { return .None }
+        let named: Vec<str> = ["icon.png", "logo.png", "icon@2x.png", "logo@2x.png", "dark_icon.png", "dark_logo.png", "dark_icon@2x.png", "dark_logo@2x.png"]
+        return match rest[0] {
+            "integration" => if named.contains(rest[2]) { .Some(logo("brands/${rest[1]}/${rest[2]}", spare)) } else { .None },
+            "marketplace" => if named.contains(rest[2]) { .Some(logo("${rest[1]}/${rest[2]}", spare)) } else { .None },
+            "hardware" => if made_of(rest[2], "_-.") && rest[2].ends_with(".png") { .Some(logo("hardware/${rest[1]}/${rest[2]}", spare)) } else { .None },
+            _ => .None,
+        }
+    }
+    let styles = "https://vector.openstreetmap.org/styles/shortbread"
+    match rest[0] {
+        "tilejson.json" => if rest.len() == 1 { .Some(Piece { name: "tilejson", url: "https://vector.openstreetmap.org/shortbread_v1/tilejson.json", kind: "application/json", life: 3600, hold: 300, plain: true }) } else { .None },
+        "vector" => { let at = tile(rest, ".mvt", 14); if at.is_empty() { .None } else { .Some(Piece { name: "vector=${at.replace("/", "=")}", url: "https://vector.openstreetmap.org/shortbread_v1/$at.mvt", kind: "application/vnd.mapbox-vector-tile", life: WEEK, hold: WEEK }) } },
+        "raster" => { let at = tile(rest, ".png", 19); if at.is_empty() { .None } else { .Some(Piece { name: "raster=${at.replace("/", "=")}", url: "https://tile.openstreetmap.org/$at.png", kind: "image/png", life: WEEK, hold: WEEK }) } },
+        "fonts" => if rest.len() == 3 && made_of(rest[1], " _-,") && made_of(rest[2], "-.") && rest[2].ends_with(".pbf") { .Some(Piece { name: "font=${rest[1]}=${rest[2]}", url: "$styles/fonts/${rest[1].replace(" ", "%20")}/${rest[2]}", kind: "application/x-protobuf", life: MONTH, hold: MONTH }) } else { .None },
+        "sprites" => {
+            if rest.len() != 3 || !made_of(rest[1], "_-") || (rest[2] != "sprites.json" && rest[2] != "sprites.png" && rest[2] != "sprites@2x.json" && rest[2] != "sprites@2x.png") { return .None }
+            .Some(Piece { name: "sprite=${rest[1]}=${rest[2]}", url: "$styles/sprites/${rest[1]}/${rest[2]}", kind: if rest[2].ends_with(".png") { "image/png" } else { "application/json" }, life: MONTH, hold: MONTH })
+        },
+        _ => .None,
+    }
+}
+
+/// OpenStreetMap's description of its map, with our address for the tiles.
+fn own_map(text: str, zone: time.TimeZone) -> str {
+    let v = read_json(text)
+    let out: Vec<str> = []
+    for m in as_members(.Some(v.clone())) { if m.key != "tiles" && m.key != "attribution" && m.key != "maxzoom" { out.push("${quote(m.key)}:${m.value.json(zone)}") } }
+    let far = std.num.min(14, whole_at(v, "maxzoom"))
+    out.push("\"tiles\":[\"/api/map_tiles/vector/{z}/{x}/{y}.mvt\"],\"maxzoom\":${if far > 0 { far } else { 14 }},\"attribution\":\"<a href=\\\"https://www.openstreetmap.org/copyright\\\">OpenStreetMap</a>\"")
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The key the interface adds to the addresses of these pictures. It changes every half hour, and the one before still opens.
+pub fn Home.picture_key(mut h: Home) -> str needs { std.sys.Clock, std.sys.Random } {
+    if h.keys.is_empty() || seconds() - h.keyed >= 1800 { h.keys.push(random_hex(32)); h.keyed = seconds(); if h.keys.len() > 2 { let _ = h.keys.remove(0) ?? "" } }
+    h.keys[h.keys.len() - 1].clone()
+}
+
+/// Fetches what is asked, several at once, and says the name of each when done, found or not.
+pub fn draw(dir: str, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Fs } {
+    while true {
+        let all: Vec<Piece> = [pieces.recv() catch { std.sync.ChannelClosed {} => return }]
+        while all.len() < 16 { if pieces.try_recv() is .Ok(p) { all.push(move p) } else { break } }
+        std.sys.Fs.make_dir_all("$dir/cache") ?? ()
+        let say = "parallel\n"
+        for i in 0..all.len() {
+            if i > 0 { say = "${say}next\n" }
+            say = "$say${setting("url", all[i].url)}${setting("output", "$dir/cache/${all[i].name}.part")}${setting("user-agent", "Lava/1.0 (home server)")}${setting("proto", "=https")}${setting("write-out", "$i %{http_code}\n")}max-time = 10\nmax-filesize = 8000000\nsilent\n"
+            if !all[i].plain { say = "$say${setting("header", "Accept-Encoding: gzip")}" }
+        }
+        let said: str = try {
+            let argv: Vec<str> = ["curl", "-K", "-"]
+            let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+            child.write_all(std.bytes.of_str(say)) ?? ()
+            child.close_stdin()
+            let done = std.sys.IoChild.close(move child)?
+            done.stdout.clone()
+        } catch { _ => "" }
+        let lines = said.lines()
+        for i in 0..all.len() {
+            let file = "$dir/cache/${all[i].name}"
+            let gone = all[i].logo && lines.contains("$i 404")
+            // No such logo: an empty file remembers it.
+            if gone { std.sys.Fs.write("$file.part", []) ?? () }
+            if gone || lines.contains("$i 200") {
+                // curl makes no file for an empty answer, which is a tile with nothing in it.
+                if !(std.sys.Fs.exists("$file.part") ?? false) { std.sys.Fs.write("$file.part", []) ?? () }
+                std.sys.Fs.rename("$file.part", file) ?? ()
+            } else { std.sys.Fs.remove("$file.part") ?? () }
+            let _ = drawn.try_send(all[i].name.clone())
+        }
+        bell.wake()
+    }
+}

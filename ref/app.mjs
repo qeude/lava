@@ -1,0 +1,24 @@
+// The page inside the official iPhone app: signs in as the app does, opens the page with the app's bridge in place of its own login, and writes down all that the page tells the app.
+// Usage: node app.mjs BASE USER PASSWORD OUT [lava]
+import {chromium} from 'playwright-core'; const [B,U,P,OUT,ours]=process.argv.slice(2), C='https://home-assistant.io/iOS', R='homeassistant://auth-callback', J={'content-type':'application/json'}; let bad=0; const say=(n,ok,x='')=>{if(!ok)bad++;console.log(ok?'ok  ':'FAIL',n,x)};
+const post=(u,b)=>fetch(B+u,{method:'POST',headers:J,body:JSON.stringify(b)}).then(r=>r.json()), form=b=>fetch(B+'/auth/token',{method:'POST',body:new URLSearchParams(b)}).then(r=>r.json());
+const f=await post('/auth/login_flow',{client_id:C,handler:['homeassistant',null],redirect_uri:R}), d=await post('/auth/login_flow/'+f.flow_id,{client_id:C,username:U,password:P}), t=await form({grant_type:'authorization_code',code:d.result,client_id:C});
+say('signed in as the app',!!t.refresh_token); const b=await chromium.launch({channel:'chrome'});
+const c=await b.newContext({viewport:{width:393,height:852},isMobile:true,hasTouch:true,locale:'fr-FR',timezoneId:'Europe/Paris',serviceWorkers:'block',userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Home Assistant/2026.12.0 (io.robbie.HomeAssistant; build:2026.1200; iOS 27.2.1) Mobile/HomeAssistant, like Safari'}), p=await c.newPage(), bus=[], errs=[]; let auths=0,out=0,signed=0;
+p.on('pageerror',e=>errs.push(String(e.message).slice(0,200)));
+await p.exposeFunction('nativeAuth',async()=>{auths++;const r=await form({grant_type:'refresh_token',refresh_token:t.refresh_token,client_id:C});return {access_token:r.access_token,expires_in:r.expires_in}});
+await p.exposeFunction('nativeBus',m=>{bus.push(m)}); await p.exposeFunction('nativeOut',()=>{out++});
+await p.addInitScript(()=>{window.webkit={messageHandlers:{
+ getExternalAuth:{postMessage:m=>nativeAuth().then(r=>window[m.callback](true,r))}, revokeExternalAuth:{postMessage:m=>nativeOut().then(()=>window[m.callback](true))},
+ externalBus:{postMessage:m=>{nativeBus(m); if(m.type==='config/get')setTimeout(()=>window.externalBus({id:m.id,type:'result',success:true,result:{hasSettingsScreen:true,canWriteTag:true,hasExoPlayer:false,canCommissionMatter:true,canImportThreadCredentials:true,hasBarCodeScanner:1,canSetupImprov:true,downloadFileSupported:true,appVersion:'2026.12.0',hasEntityAddTo:false,hasAssistSettings:true}}),30)}}}}});
+await p.goto(B+'/?external_auth=1'); await p.waitForFunction(()=>document.querySelector('home-assistant')?.hass?.states,null,{timeout:30000}); await p.waitForTimeout(3000);
+const types=()=>[...new Set(bus.map(m=>m.type+(m.payload?.event?':'+m.payload.event:'')))].sort(); say('the app gave the key',auths>0,auths); console.log('told the app',types().join(' ')); await p.screenshot({path:OUT+'-open.png'});
+say('no login page',!p.url().includes('/auth/')); let n=bus.length;
+await p.evaluate(()=>document.querySelector('home-assistant').hass.connection.reconnect(true)); await p.waitForTimeout(2500); say('connects again by itself',await p.evaluate(()=>document.querySelector('home-assistant').hass.connected)); console.log('told on reconnecting',[...new Set(bus.slice(n).map(m=>m.type+':'+(m.payload?.event||'')))].join(' '));
+n=bus.length; await p.evaluate(()=>{const e=new Event('haptic',{bubbles:true,composed:true});e.detail='light';document.querySelector('home-assistant').dispatchEvent(e)}); await p.waitForTimeout(200); say('haptic',bus.slice(n).some(m=>m.type=='haptic'));
+if(ours){ n=bus.length; await p.locator('#me').tap(); await p.waitForTimeout(400); await p.screenshot({path:OUT+'-menu.png'}); await p.locator('#app').tap(); await p.waitForTimeout(300); say('app settings',bus.slice(n).some(m=>m.type=='config_screen/show'));
+ n=bus.length; await p.locator('#me').tap(); await p.locator('#look button').nth(2).tap(); await p.waitForTimeout(600); say('dark told to the app',bus.slice(n).some(m=>m.type=='theme-update')); await p.keyboard.press('Escape'); await p.waitForTimeout(200); await p.evaluate(()=>document.querySelector('#sheet')?.hidePopover?.());
+ // What the app itself asks of the page.
+ await p.evaluate(()=>window.externalBus({id:900,type:'command',command:'notifications/show'})); await p.waitForTimeout(900); say('app opens the notifications',await p.locator('notification-drawer').first().isVisible()); await p.screenshot({path:OUT+'-news.png'}); await p.keyboard.press('Escape'); await p.reload(); await p.waitForFunction(()=>document.querySelector('home-assistant')?.hass?.states); await p.waitForTimeout(1500);
+ await p.locator('#me').tap(); await p.locator('#out').tap(); await p.waitForTimeout(1500); say('sign out told to the app',out==1,out) }
+say('no page error',!errs.length,errs); await b.close(); process.exit(bad?1:0);

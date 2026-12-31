@@ -1,0 +1,5 @@
+// Prints the daily and hourly forecasts a server gives. Usage: node forecast.mjs BASE USER PASS ENTITY
+const [B,U,P,E]=process.argv.slice(2), post=async(u,x)=>(await fetch(B+u,{method:'POST',body:x instanceof URLSearchParams?x:JSON.stringify(x)})).json();
+const f=await post('/auth/login_flow',{client_id:B+'/',handler:['homeassistant',null],redirect_uri:B+'/'}), r=await post('/auth/login_flow/'+f.flow_id,{client_id:B+'/',username:U,password:P});
+const {access_token}=await post('/auth/token',new URLSearchParams({grant_type:'authorization_code',code:r.result,client_id:B+'/'})), ws=new WebSocket(B.replace('http','ws')+'/api/websocket'), out={};
+await new Promise(ok=>ws.onmessage=e=>{for(const m of [JSON.parse(e.data)].flat()){if(m.type=='auth_required')ws.send(JSON.stringify({type:'auth',access_token}));if(m.type=='auth_ok')['daily','hourly'].forEach((k,i)=>ws.send(JSON.stringify({id:i+1,type:'weather/subscribe_forecast',forecast_type:k,entity_id:E})));if(m.type=='event'){out[m.event.type]=m.event.forecast;if(out.daily&&out.hourly)ok()}}}); console.log(JSON.stringify(out)); ws.close();

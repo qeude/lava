@@ -1,0 +1,885 @@
+/// A Midea air conditioner, over the local network: its appliance frames, in a packet of its Wi-Fi module, in an encrypted frame (protocol V3).
+/// It answers questions, and says by itself what the remote control changes. Its queries, its delays and what one setting does to the others are those of midea_ac_lan.
+namespace lava
+
+/// `token` and `key`: in hexadecimal, as Midea's service gave them. Without `host` there is no such device; without `entity` it is left alone.
+@derive(std.Json)
+pub struct Midea { host: str = "", port: u64 = 6444, device: u64 = 0, token: str = "", key: str = "", model: str = "", subtype: u64 = 0, entity: str = "" }
+
+bundle Airs = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
+
+const AIR_ROUND: u64 = 30000000000
+const AIR_BEAT: u64 = 10000000000
+const AIR_SILENCE: u64 = 120000000000
+const AIR_ANSWER: u64 = 5000000000
+const AIR_CONFIRM: u64 = 3000000000
+const AIR_HOLD: u64 = 5000000000
+const AIR_ASK_AGAIN: u64 = 60000000000
+
+/// The same in every Midea device: they hide the inner packet, and sign it.
+const AIR_KEY: str = "6a92ef406bad2f0359baad994171ea6d"
+const AIR_SALT: str = "78686469776a6e6368656b6434643531326368646a783564386534633339344432443753"
+
+/// By the number the device gives them.
+const AIR_MODES: [str; 6] = ["off", "auto", "cool", "dry", "heat", "fan_only"]
+const AIR_FANS: [(str, i64); 6] = [("silent", 20), ("low", 40), ("medium", 60), ("high", 80), ("full", 100), ("auto", 102)]
+const AIR_PRESETS: [str; 6] = ["none", "comfort", "eco", "boost", "sleep", "away"]
+const AIR_SWINGS: [str; 4] = ["off", "vertical", "horizontal", "both"]
+
+// ---- the packet and the encrypted frame ----
+
+fn block_hide(key: Aes, plain: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fill = 16 - plain.len() % 16
+    for n in 0..(plain.len() + fill) / 16 {
+        let b: Vec<u8> = []
+        for i in n * 16..n * 16 + 16 { b.push(if i < plain.len() { plain[i] } else { fill.to_u8() }) }
+        key.hide(mut b)
+        for x in b { out.push(x) }
+    }
+    out
+}
+
+/// Empty when the filling at its end is wrong.
+fn block_show(key: Aes, hidden: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if hidden.len() == 0 || hidden.len() % 16 != 0 { return out }
+    for n in 0..hidden.len() / 16 {
+        let b: Vec<u8> = hidden[n * 16..n * 16 + 16].to_vec()
+        key.show(mut b)
+        for x in b { out.push(x) }
+    }
+    let fill = out[out.len() - 1].to_u64()
+    if fill == 0 || fill > 16 { return [] }
+    for i in out.len() - fill..out.len() { if out[i].to_u64() != fill { return [] } }
+    out.truncate(out.len() - fill)
+    out
+}
+
+/// The packet of the Wi-Fi module. Without a command it is a heartbeat.
+fn air_pack(device: u64, at: i64, command: Vec<u8>) -> Vec<u8> {
+    let beat = command.is_empty()
+    let out: Vec<u8> = [0x5a, 0x5a, 0x01, if beat { 0x10 } else { 0x11 }, 0, 0, if beat { 0x7b } else { 0x20 }, 0, 0, 0, 0, 0]
+    // The time, by pairs of digits down to the hundredth of a second, the last pair first.
+    let digits: Vec<u8> = []
+    for c in std.bytes.of_str(iso(at)) { if c >= '0' && c <= '9' { digits.push(c - '0') } }
+    for i in 0..8u64 { out.push(digits[14 - i * 2] * 10 + digits[15 - i * 2]) }
+    for i in 0..8u64 { out.push((device >> (i * 8) & 255).to_u8()) }
+    for _ in 0..12u64 { out.push(0) }
+    if !beat { for x in block_hide(Aes.new(std.enc.hex_decode_vec(AIR_KEY) ?? []), command) { out.push(x) } }
+    let size = out.len() + 16
+    out[4] = (size & 255).to_u8()
+    out[5] = (size >> 8).to_u8()
+    let signed = out.clone()
+    for x in std.enc.hex_decode_vec(AIR_SALT) ?? [] { signed.push(x) }
+    for x in md5_of(signed) { out.push(x) }
+    out
+}
+
+/// The appliance frame in a packet; empty when there is none, as in the answer to a heartbeat.
+fn air_unpack(packet: Vec<u8>) -> Vec<u8> {
+    if packet.len() <= 56 || (packet[3] == 0x10 || packet[3] == 0) && (packet[2] == 0x01) { return [] }
+    block_show(Aes.new(std.enc.hex_decode_vec(AIR_KEY) ?? []), packet[40..packet.len() - 16])
+}
+
+/// One connection's encryption. `sent` and `heard` number the frames; `rest`: what came of a frame that is not whole yet.
+struct Tunnel { cipher: Aes, sent: u64 = 0, heard: i64 = -1, rest: Vec<u8> = [] }
+
+fn tunnel_start() -> Vec<u8> { Vec.zeroed_u8(16) }
+fn sha256_of(data: Vec<u8>) -> Vec<u8> { std.crypto.sha256(data)[..].to_vec() }
+
+/// The first frame: the token, in clear.
+fn greeting(token: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x83, 0x70, (token.len() >> 8).to_u8(), (token.len() & 255).to_u8(), 0x20, 0, 0, 0]
+    for x in token { out.push(x) }
+    out
+}
+
+/// The key of the connection, from the 64 bytes that answer the token; none when they are not signed by who knows `key`.
+fn agree(answer: Vec<u8>, key: Vec<u8>) -> Option<Vec<u8>> {
+    if answer.len() != 64 || key.len() != 32 { return .None }
+    let plain = Aes.new(key).cbc_show(tunnel_start(), answer[..32].to_vec())
+    if sha256_of(plain) != answer[32..].to_vec() { return .None }
+    let out: Vec<u8> = []
+    for i in 0..32u64 { out.push(plain[i] ^ key[i]) }
+    .Some(out)
+}
+
+/// `noise`: at least 15 random bytes, to fill the last block.
+fn Tunnel.wrap(mut t: Tunnel, data: Vec<u8>, noise: Vec<u8>) -> Vec<u8> {
+    let fill = (16 - (data.len() + 2) % 16) % 16
+    let size = data.len() + fill + 32
+    let out: Vec<u8> = [0x83, 0x70, (size >> 8).to_u8(), (size & 255).to_u8(), 0x20, (fill * 16 + 6).to_u8()]
+    let plain: Vec<u8> = [(t.sent >> 8).to_u8(), (t.sent & 255).to_u8()]
+    t.sent = (t.sent + 1) % 65535
+    for x in data { plain.push(x) }
+    for i in 0..fill { plain.push(noise[i]) }
+    let signed = out.clone()
+    for x in plain { signed.push(x) }
+    for x in t.cipher.cbc_hide(tunnel_start(), plain) { out.push(x) }
+    for x in sha256_of(signed) { out.push(x) }
+    out
+}
+
+/// What the whole frames of `rest` hold. False: this is not what the device would send, and the connection is not worth keeping.
+fn Tunnel.unwrap(mut t: Tunnel, mut out: Vec<Vec<u8>>) -> bool {
+    while t.rest.len() >= 6 {
+        if t.rest[0] != 0x83 || t.rest[1] != 0x70 || t.rest[4] != 0x20 { return false }
+        let size = t.rest[2].to_u64() * 256 + t.rest[3].to_u64() + 8
+        if t.rest.len() < size { return true }
+        let frame: Vec<u8> = t.rest[..size].to_vec()
+        t.rest = t.rest[size..].to_vec()
+        let fill = (frame[5] >> 4).to_u64()
+        let kind = frame[5] & 15
+        if kind == 15 {
+            // The only thing it says in clear.
+            if fill != 0 || std.text.from_utf8_lossy(frame[8..]) != "ERROR" { return false }
+            out.push(frame[8..].to_vec())
+            continue
+        }
+        if kind != 3 || size < 54 || (size - 38) % 16 != 0 { return false }
+        let plain = t.cipher.cbc_show(tunnel_start(), frame[6..size - 32].to_vec())
+        let signed: Vec<u8> = frame[..6].to_vec()
+        for x in plain { signed.push(x) }
+        if sha256_of(signed) != frame[size - 32..].to_vec() || fill + 2 > plain.len() { return false }
+        // A number already heard is a frame played again. After 65534 they start from 0.
+        let count = plain[0].to_i64() * 256 + plain[1].to_i64()
+        let least = (t.heard + 1) % 65535
+        if count == t.heard || count < least && !(least == 65534 && count == 0) { return false }
+        t.heard = count
+        out.push(plain[2..plain.len() - fill].to_vec())
+    }
+    true
+}
+
+// ---- the appliance frame ----
+
+fn crc8(data: Vec<u8>) -> u8 {
+    let sum: u8 = 0
+    for x in data { sum = sum ^ x; for _ in 0..8u64 { sum = if (sum & 1) == 1 { (sum >> 1) ^ 0x8c } else { sum >> 1 } } }
+    sum
+}
+
+/// `kind`: 2 sets, 3 asks, 0xa0 asks what the appliance is.
+fn air_frame(kind: u8, version: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0xaa, (body.len() + 10).to_u8(), 0xac, 0, 0, 0, 0, 0, version, kind]
+    for x in body { out.push(x) }
+    let sum: u64 = 0
+    for i in 1..out.len() { sum += out[i].to_u64() }
+    out.push(((256 - sum % 256) % 256).to_u8())
+    out
+}
+
+/// Everything a setting carries: the device takes them all at once, so what is not changed must be said again.
+/// `heater`: the electric heating that helps; `heater_only`: the one that works alone. Timers are in minutes, 0 when there is none.
+struct Air {
+    on: bool = false, mode: i64 = 0, target: f64 = 24.0, fan: i64 = 102, vertical: bool = false, horizontal: bool = false, boost: bool = false, saving: bool = false, follow: bool = false,
+    eye: bool = false, dry: bool = false, heater: bool = false, heater_only: bool = false, eco: bool = false, anion: bool = false, fahrenheit: bool = false, sleep: bool = false, natural: bool = false,
+    frost: bool = false, comfort: bool = false, on_timer: i64 = 0, off_timer: i64 = 0,
+}
+
+fn has(x: u8, mask: u8) -> bool { (x & mask) != 0 }
+fn bit_if(on: bool, mask: u8) -> u8 { if on { mask } else { 0 } }
+
+/// A timer's byte (quarters of an hour), and the minutes to take away from the next one.
+fn timer_bytes(minutes: i64) -> (u8, u8) {
+    if minutes <= 0 { return (0x7f, 15) }
+    let m = std.num.min(minutes, 1919)
+    (0x80 | (m / 15).to_u8(), (15 - m % 15).to_u8())
+}
+fn timer_minutes(slot: u8, less: u8) -> i64 { if !has(slot, 0x80) { 0 } else { (slot & 0x7f).to_i64() * 15 + 15 - less.to_i64() } }
+
+fn Air.body(a: Air) -> Vec<u8> {
+    let whole = a.target.to_i64()
+    let half = a.target - whole.to_f64() >= 0.5
+    let (first, first_less) = timer_bytes(a.on_timer)
+    let (last, last_less) = timer_bytes(a.off_timer)
+    let timed = a.on_timer > 0 || a.off_timer > 0
+    [
+        0x40, bit_if(a.on, 0x01) | 0x40, ((a.mode & 7) * 32).to_u8() | (whole & 15).to_u8() | bit_if(half, 0x10), (a.fan & 0x7f).to_u8() | bit_if(timed, 0x80),
+        if timed { first } else { 0 }, if timed { last } else { 0 }, if timed { (first_less * 16) | last_less } else { 0 },
+        0x30 | bit_if(a.vertical, 0x0c) | bit_if(a.horizontal, 0x03), bit_if(a.boost, 0x20) | bit_if(a.saving, 0x08) | bit_if(a.follow, 0x80),
+        bit_if(a.eye, 0x01) | bit_if(a.dry, 0x04) | bit_if(a.heater, 0x08) | bit_if(a.eco, 0x80) | bit_if(a.anion, 0x20), bit_if(a.fahrenheit, 0x04) | bit_if(a.sleep, 0x01) | bit_if(a.boost, 0x02),
+        0, 0, 0, 0, 0, 0, bit_if(a.natural, 0x40),
+        // Below 17 degrees the first field is too short.
+        if a.target < 17.0 { ((whole - 12) & 0x1f).to_u8() } else { 0 },
+        0, 0, bit_if(a.frost, 0x80), bit_if(a.comfort, 0x01) | bit_if(a.heater_only, 0x08),
+    ]
+}
+
+fn Air.preset(a: Air) -> str { if a.comfort { "comfort" } else if a.eco { "eco" } else if a.boost { "boost" } else if a.sleep { "sleep" } else if a.frost { "away" } else { "none" } }
+/// They exclude each other.
+fn Air.choose(mut a: Air, preset: str) {
+    a.saving = false
+    a.comfort = preset == "comfort"
+    a.eco = preset == "eco"
+    a.boost = preset == "boost"
+    a.sleep = preset == "sleep"
+    a.frost = preset == "away"
+}
+
+/// What the device can do, once it has said so. `ranges`: least and most degrees when it cools, chooses and heats.
+struct Skills { modes: Option<Vec<str>> = .None, fans: Option<Vec<str>> = .None, swings: Option<Vec<str>> = .None, ranges: Vec<f64> = [], eco: bool = false, boost: bool = false, known: bool = false }
+
+fn Skills.modes_of(s: Skills) -> Vec<str> {
+    let .Some(can) = s.modes else { return AIR_MODES[..].to_vec() }
+    AIR_MODES[..].to_vec().filter { m => m == "off" || m == "fan_only" || can.contains(m) }
+}
+fn Skills.fans_of(s: Skills) -> Vec<str> {
+    let all = AIR_FANS[..].to_vec().map { f => f.0.clone() }
+    let .Some(can) = s.fans else { return all }
+    let some = all.filter { f => can.contains(f) }
+    if some.is_empty() { all } else { some }
+}
+fn Skills.presets_of(s: Skills) -> Vec<str> {
+    if !s.known { return AIR_PRESETS[..].to_vec() }
+    let heats = s.modes is .Some(can) && can.contains("heat")
+    AIR_PRESETS[..].to_vec().filter { p => match p { "eco" => s.eco, "boost" => s.boost, "away" => heats, _ => true } }
+}
+fn Skills.swinging(s: Skills) -> bool { match s.swings { .Some(can) => !can.is_empty(), .None => true } }
+fn Skills.range(s: Skills, mode: i64) -> (f64, f64) {
+    if s.ranges.len() < 6 { return (16.0, 30.0) }
+    let at: u64 = if mode == 1 { 2 } else if mode == 4 { 4 } else { 0 }
+    (s.ranges[at], s.ranges[at + 1])
+}
+
+/// The settings of a list of them, by number, and where the list ends. A cut list gives what is whole.
+fn air_params(body: Vec<u8>, wide: bool) -> (Map<u64, Vec<u8>>, u64) {
+    let out: Map<u64, Vec<u8>> = Map.new()
+    if body.len() < 2 { return (out, 2) }
+    let at: u64 = 2
+    for _ in 0..body[1].to_u64() {
+        if at + 2 > body.len() { break }
+        let id = body[at].to_u64() + body[at + 1].to_u64() * 256
+        at += 2
+        if wide { if at >= body.len() { break }; at += 1 }
+        if at >= body.len() { break }
+        let size = body[at].to_u64()
+        at += 1
+        if size == 0 { continue }
+        if at + size > body.len() { break }
+        out.insert(id, body[at..at + size].to_vec())
+        at += size
+    }
+    (out, at)
+}
+
+fn skill_code(of: Map<u64, Vec<u8>>, id: u64) -> i64 { match of.lookup(id) { .Some(v) => v[0].to_i64(), .None => -1 } }
+
+fn Skills.learn(mut s: Skills, of: Map<u64, Vec<u8>>) {
+    if of.len() > 0 { s.known = true }
+    let mode = skill_code(of, 0x0214)
+    if mode >= 0 {
+        let can: Vec<str> = []
+        if [1i64, 2, 4, 6, 7, 9, 10, 11, 12, 13][..].to_vec().contains(mode) { can.push("heat") }
+        if ![2i64, 10, 12][..].to_vec().contains(mode) { can.push("cool") }
+        if [0i64, 1, 5, 6, 9, 11, 13][..].to_vec().contains(mode) { can.push("dry") }
+        if [0i64, 1, 2, 7, 8, 9, 13][..].to_vec().contains(mode) { can.push("auto") }
+        s.modes = .Some(can)
+    }
+    let swing = skill_code(of, 0x0215)
+    if swing >= 0 {
+        let can: Vec<str> = []
+        if swing == 1 || swing == 3 { can.push("horizontal") }
+        if swing < 2 { can.push("vertical") }
+        s.swings = .Some(can)
+    }
+    let speed = skill_code(of, 0x0210)
+    if speed >= 0 {
+        let any = speed == 1
+        let can: Vec<str> = []
+        if any || speed == 6 || speed == 9 { can.push("silent") }
+        if any || speed >= 3 && speed <= 7 || speed == 9 { can.push("low"); can.push("high") }
+        if any || speed >= 5 && speed <= 7 { can.push("medium") }
+        if any || speed >= 4 && speed <= 6 || speed == 9 { can.push("auto") }
+        if any { can.push("full") }
+        s.fans = .Some(can)
+    }
+    let eco = skill_code(of, 0x0212)
+    if eco >= 0 { s.eco = eco == 1 || eco == 2 }
+    let boost = skill_code(of, 0x021a)
+    if boost >= 0 { s.boost = boost < 2 || boost == 3 }
+    if of.lookup(0x0225) is .Some(v) { if v.len() >= 6 { s.ranges = v[..6].to_vec().map { x => x.to_f64() / 2.0 } } }
+}
+
+/// A temperature of the room, from two bytes; none when the device has none.
+fn room_degrees(whole: u8, tenth: u8) -> Option<f64> {
+    if whole == 255 { return .None }
+    let t = (whole.to_f64() - 50.0) / 2.0
+    if tenth == 0 { return .Some(t) }
+    let cut = t.to_i64().to_f64()
+    .Some(if t < 0.0 { cut - tenth.to_f64() * 0.1 } else { cut + tenth.to_f64() * 0.1 })
+}
+
+/// What is known of the device, and where the conversation with it stands.
+/// `asked`: the settings last sent, until it confirms them. `hold_on`, `hold_mode`: what was just asked, against older news still on its way.
+struct Unit {
+    air: Air = Air {}, room: Option<f64> = .None, speed: i64 = -1, defrosts: bool = false, skills: Skills = Skills {},
+    asked: Option<Air> = .None, asked_at: u64 = 0, hold_on: bool = false, hold_mode: i64 = -1, held_at: u64 = 0, timers_apart: bool = false,
+    version: u8 = 0, serial: u8 = 0, curious: bool = true, deaf: Vec<str> = [], skills_due: Option<u64> = .Some(0), more_wanted: bool = false, more_asked: bool = false,
+    up: bool = false, told: str = "?", context: str = "", user: str = "", cause_ends: u64 = 0,
+}
+
+fn Unit.power(mut u: Unit, on: bool, now: u64) {
+    if u.hold_on && !on && now - u.held_at < AIR_HOLD { return }
+    u.hold_on = false
+    u.air.on = on
+}
+fn Unit.mode(mut u: Unit, mode: i64, now: u64) {
+    if u.hold_mode >= 0 && mode != u.hold_mode && now - u.held_at < AIR_HOLD { return }
+    u.hold_mode = -1
+    u.air.mode = mode
+}
+/// Settings that were never confirmed are dropped once the device speaks of its own after a while.
+fn Unit.settled(mut u: Unit, now: u64) { if now - u.asked_at > AIR_CONFIRM { u.asked = .None } }
+
+/// The whole state: what answers a question (0xc0, `m[9]` 3), confirms a setting (0xc0, 2).
+fn Unit.take_state(mut u: Unit, b: Vec<u8>, now: u64) {
+    u.power(has(b[1], 0x01), now)
+    u.mode((b[2] >> 5).to_i64(), now)
+    let target = (b[2] & 15).to_f64() + 16.0 + (if has(b[2], 0x10) { 0.5 } else { 0.0 })
+    // 16 and 16.5 are told apart from 17 and 17.5 further on.
+    if (b[13] & 0x1f) == 4 && target >= 17.0 && target <= 17.5 { target -= 1.0 }
+    u.air.target = target
+    u.air.fan = (b[3] & 0x7f).to_i64()
+    if !u.timers_apart {
+        u.air.on_timer = timer_minutes(b[4], b[6] >> 4)
+        u.air.off_timer = timer_minutes(b[5], b[6] & 15)
+    }
+    u.air.vertical = has(b[7], 0x0c)
+    u.air.horizontal = has(b[7], 0x03)
+    u.air.boost = has(b[8], 0x20) || has(b[10], 0x02)
+    u.air.saving = has(b[8], 0x08)
+    u.air.heater_only = has(b[8], 0x40)
+    u.air.follow = has(b[8], 0x80)
+    u.air.natural = has(b[9], 0x02)
+    u.air.dry = has(b[9], 0x04)
+    u.air.eco = has(b[9], 0x10)
+    u.air.heater = has(b[9], 0x08)
+    u.air.anion = has(b[9], 0x20)
+    u.air.fahrenheit = has(b[10], 0x04)
+    u.air.sleep = has(b[10], 0x01)
+    u.air.frost = b.len() >= 24 && has(b[21], 0x80)
+    u.air.comfort = b.len() >= 25 && has(b[22], 0x01)
+    u.room = room_degrees(b[11], if b.len() > 20 { b[15] & 15 } else { 0 })
+}
+
+/// What it says when the remote control changes something (0xa0): the same things, elsewhere.
+fn Unit.take_news(mut u: Unit, b: Vec<u8>, now: u64) {
+    u.power(has(b[1], 0x01), now)
+    u.mode((b[2] >> 5).to_i64(), now)
+    u.air.target = ((b[1] & 0x3e) >> 1).to_f64() + 12.0 + (if has(b[1], 0x40) { 0.5 } else { 0.0 })
+    u.air.fan = (b[3] & 0x7f).to_i64()
+    u.air.vertical = has(b[7], 0x0c)
+    u.air.horizontal = has(b[7], 0x03)
+    u.air.boost = has(b[8], 0x20) || has(b[10], 0x02)
+    u.air.saving = has(b[8], 0x08)
+    u.air.eye = has(b[9], 0x01)
+    u.air.dry = has(b[9], 0x04)
+    u.air.heater = has(b[9], 0x08)
+    u.air.heater_only = has(b[11], 0x08)
+    u.air.anion = has(b[9], 0x20)
+    u.air.eco = has(b[9], 0x10)
+    u.air.sleep = has(b[10], 0x01)
+    u.air.natural = has(b[10], 0x40)
+    u.air.comfort = has(b[14], 0x01)
+    u.air.frost = b.len() >= 24 && has(b[21], 0x80)
+}
+
+/// Newer devices repeat their state among their settings, under the number 0x7e.
+fn Unit.take_block(mut u: Unit, d: Vec<u8>, now: u64) {
+    if d.len() > 23 {
+        u.air.on_timer = timer_minutes(d[4], d[6] >> 4)
+        u.air.off_timer = timer_minutes(d[5], d[6] & 15)
+        u.timers_apart = true
+    }
+    if d.len() > 17 { u.air.vertical = has(d[7], 0x0c); u.air.horizontal = has(d[7], 0x03) }
+    if d.len() > 36 {
+        u.power(has(d[1], 0x01), now)
+        u.mode((d[2] >> 5).to_i64(), now)
+        u.air.fan = (d[3] & 0x7f).to_i64()
+    }
+    if d.len() > 41 {
+        let target = ((d[1] & 0x3e) >> 1).to_f64() + 12.0 + (if has(d[1], 0x40) { 0.5 } else { 0.0 })
+        if target >= 10.0 && target <= 40.0 { u.air.target = target }
+        if room_degrees(d[40], d[41] & 15) is .Some(t) { if t >= 10.0 && t <= 40.0 { u.room = .Some(t) } }
+    }
+}
+
+/// Takes in one appliance frame; what is not for us, or too short, changes nothing.
+fn Unit.take(mut u: Unit, m: Vec<u8>, now: u64) {
+    if m.len() < 12 || m[0] != 0xaa { return }
+    let kind = m[9]
+    if u.curious && kind == 0xa0 { u.version = m[8]; u.curious = false; return }
+    let b: Vec<u8> = m[10..m.len() - 1].to_vec()
+    match b[0] {
+        0xc0 => if (kind == 2 || kind == 3) && b.len() >= 18 {
+            u.take_state(b, now)
+            if kind == 2 { u.asked = .None } else { u.settled(now) }
+        },
+        0xa0 => if kind == 5 && b.len() >= 18 { u.take_news(b, now); u.settled(now) },
+        0xa1 => if kind == 4 && b.len() >= 18 { u.room = room_degrees(b[13], if b.len() > 20 { b[18] & 15 } else { 0 }) },
+        0xa5 => if kind == 4 && b.len() >= 27 && b[1] == b[3] { u.speed = b[1].to_i64() },
+        // Of these, only the compressor's speed and the defrosting are shown.
+        0xc1 => if kind == 3 && b.len() > 3 {
+            if b[3] == 0x41 && b.len() >= 15 { u.speed = b[4].to_i64() }
+            if b[3] == 0x45 && b.len() > 10 { u.defrosts = b[10] != 0 }
+        },
+        0xb5 if kind == 3 => {
+            let (of, end) = air_params(b, false)
+            u.skills.learn(of)
+            // The first answer says whether there is a second one.
+            if u.more_asked { u.more_asked = false } else {
+                u.skills_due = .None
+                u.more_wanted = b.len() >= end + 3 && b[b.len() - 3] != 0
+            }
+        },
+        0xb0 | 0xb1 | 0xb5 => if kind == 2 || kind == 3 || kind == 5 { let (of, _) = air_params(b, b[0] != 0xb5); if of.lookup(0x7e) is .Some(d) { u.take_block(d, now) } },
+        _ => (),
+    }
+}
+
+// ---- what Home Assistant shows of it, and what it asks ----
+
+fn names(all: Vec<str>) -> str { "[${std.text.join(all.map { x => quote(x) }, ",")}]" }
+
+fn Unit.state(u: Unit) -> str { if u.air.on && u.air.mode < 6 { AIR_MODES[u.air.mode.to_u64()] } else { "off" } }
+
+/// What it does now; empty when it can't be told.
+fn Unit.action(u: Unit) -> str {
+    let state = u.state()
+    if state == "off" { return "off" }
+    if u.defrosts { return "defrosting" }
+    if state == "fan_only" { return "fan" }
+    if u.speed < 0 { return "" }
+    if u.speed == 0 { return "idle" }
+    match state { "dry" => "drying", "heat" => "heating", "cool" => "cooling", _ => "" }
+}
+
+fn Unit.fan(u: Unit) -> str {
+    let f = u.air.fan
+    let name = if f > 100 { "auto" } else if f > 80 { "full" } else if f > 60 { "high" } else if f > 40 { "medium" } else if f > 20 { "low" } else { "silent" }
+    let can = u.skills.fans_of()
+    if can.contains(name) { name } else if can.contains("auto") { "auto" } else { can[0].clone() }
+}
+
+fn Unit.attrs(u: Unit) -> Vec<(str, str)> {
+    let action = u.action()
+    let swings = u.skills.swinging()
+    let out: Vec<(str, str)> = [
+        ("current_temperature", match u.room { .Some(t) => show_float(std.f64.round(t * 10.0) / 10.0), .None => "null" }), ("temperature", show_float(u.air.target)),
+        ("fan_mode", quote(u.fan())), ("hvac_action", if action.is_empty() { "" } else { quote(action) }), ("preset_mode", quote(u.air.preset())),
+        ("swing_mode", if swings { quote(AIR_SWINGS[(if u.air.vertical { 1u64 } else { 0 }) + (if u.air.horizontal { 2 } else { 0 })]) } else { "" }),
+    ]
+    if u.skills.known {
+        out.push(("hvac_modes", names(u.skills.modes_of())))
+        out.push(("fan_modes", names(u.skills.fans_of())))
+        out.push(("preset_modes", names(u.skills.presets_of())))
+        out.push(("swing_modes", if swings { names(AIR_SWINGS[..].to_vec()) } else { "" }))
+        out.push(("supported_features", if swings { "441" } else { "409" }))
+    }
+    if !u.skills.ranges.is_empty() {
+        let (least, most) = u.skills.range(u.air.mode)
+        out.push(("min_temp", show_float(least)))
+        out.push(("max_temp", show_float(most)))
+    }
+    out
+}
+
+/// The settings an order asks for, or why it can't be done; neither when there is nothing to do.
+fn Unit.plan(mut u: Unit, o: Order, now: u64) -> (Option<Air>, str) {
+    let d = read_json(o.data)
+    // An order that follows another must not undo it, even when the device has not confirmed the first.
+    let a = match u.asked { .Some(x) => x.clone(), .None => u.air.clone() }
+    let service = o.service.clone()
+    let mode = word_at(d, "hvac_mode")
+    if service == "set_hvac_mode" {
+        let can = u.skills.modes_of()
+        if !can.contains(mode) { return (.None, "HVAC mode $mode is not valid. Valid HVAC modes are: ${std.text.join(can, ", ")}") }
+    }
+    if service == "set_temperature" {
+        let raw = d.member("temperature") ?? .None
+        let degrees: Option<f64> = if raw is .Text(t) { try { Option.Some(std.num.parse_f64(t.trim())?) } catch { _ => Option.None } } else { raw.number() }
+        let .Some(asked) = degrees else { return (.None, "set_temperature needs a temperature") }
+        let (least, most) = u.skills.range(u.air.mode)
+        if !(asked >= least && asked <= most) { return (.None, "Provided temperature ${show_float(asked)} is not valid. Accepted range is ${show_float(least)} to ${show_float(most)}") }
+        if !mode.is_empty() && !AIR_MODES[..].to_vec().contains(mode) { return (.None, "the air conditioner has no mode $mode") }
+        if mode != "off" { a.target = (asked * 2.0 + 0.5).to_i64().to_f64() / 2.0 }
+    }
+    if service == "turn_on" || service == "turn_off" || mode == "off" {
+        let on = service == "turn_on"
+        // Turning it on or off ends its timers; saying again what it is does not.
+        if on != a.on { a.on_timer = 0; a.off_timer = 0; u.air.on_timer = 0; u.air.off_timer = 0 }
+        if !on { u.hold_on = false; u.hold_mode = -1 }
+        a.on = on
+        return (.Some(a), "")
+    }
+    if (service == "set_hvac_mode" || service == "set_temperature") && !mode.is_empty() {
+        if service == "set_hvac_mode" {
+            // Left as it is, the drying flag keeps it from changing mode.
+            a.dry = false
+            if a.mode == 3 { a.fan = 102 }
+        }
+        a.on = true
+        for i in 0..6u64 { if AIR_MODES[i] == mode { a.mode = i.to_i64() } }
+        u.air.on = true
+        u.air.mode = a.mode
+        u.hold_on = true
+        u.hold_mode = a.mode
+        u.held_at = now
+        return (.Some(a), "")
+    }
+    match service {
+        "set_temperature" => (),
+        "set_fan_mode" => {
+            let fan = word_at(d, "fan_mode")
+            let can = u.skills.fans_of()
+            if !can.contains(fan) { return (.None, "Fan mode $fan is not valid. Valid fan modes are: ${std.text.join(can, ", ")}") }
+            for f in AIR_FANS { if f.0 == fan { a.fan = f.1 } }
+        },
+        "set_preset_mode" => {
+            let preset = word_at(d, "preset_mode")
+            let can = u.skills.presets_of()
+            if !can.contains(preset) { return (.None, "Preset mode $preset is not valid. Valid preset modes are: ${std.text.join(can, ", ")}") }
+            if preset == "none" && a.preset() == "none" { return (.None, "") }
+            a.choose(preset)
+        },
+        "set_swing_mode" => {
+            let swing = word_at(d, "swing_mode")
+            if !u.skills.swinging() || !AIR_SWINGS[..].to_vec().contains(swing) { return (.None, "Swing mode $swing is not valid. Valid swing modes are: ${std.text.join(AIR_SWINGS[..].to_vec(), ", ")}") }
+            a.vertical = swing == "vertical" || swing == "both"
+            a.horizontal = swing == "horizontal" || swing == "both"
+        },
+        _ => return (.None, "the air conditioner has no ${o.service}"),
+    }
+    (.Some(a), "")
+}
+
+// ---- the conversation ----
+
+const AIR_SOCKET: u64 = 1
+const AIR_BELL: u64 = 2
+
+/// Where everything goes and comes from. `inbox` gets our orders only, and wakes `poll`, so that one wait covers the device and the orders.
+linear struct Wire { midea: Midea, inbox: std.sync.Channel<Order>, reports: std.sync.Sink<Report>, bell: std.sys.Waker }
+
+/// Says how the air conditioner is, when that is news.
+fn Unit.publish(mut u: Unit, w: Wire) needs { Airs } {
+    let state = if u.up { u.state() } else { "unavailable" }
+    let more: Vec<(str, str)> = if u.up { u.attrs() } else { [] }
+    let whole = "$state ${std.text.join(more.map { m => "${m.0}=${m.1}" }, " ")}"
+    if whole == u.told { return }
+    u.told = whole
+    let caused = std.sys.Clock.now() < u.cause_ends
+    let r = Report { entity: w.midea.entity.clone(), state, more, context: if caused { u.context.clone() } else { "" }, user: if caused { u.user.clone() } else { "" } }
+    let _ = w.reports.try_send(move r)
+    w.bell.wake()
+}
+
+fn Wire.refuse(w: Wire, why: str) {
+    let r = Report { entity: w.midea.entity.clone(), state: "", trouble: why.clone() }
+    let _ = w.reports.try_send(move r)
+    w.bell.wake()
+}
+
+/// Waits for the device, an order, or `until`.
+fn air_wait(mut poll: std.sys.Poller, until: u64) needs { Airs } {
+    let now = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    let left: u64 = if until > now { until - now } else { 0 }
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(left)) catch { _ => { std.sys.Clock.sleep(std.time.millis(100)); 0u64 } }
+}
+
+/// Reads what has come. False: the device hung up.
+fn air_read(fd: std.os.Fd, mut into: Vec<u8>) -> bool needs { Airs } {
+    let got = std.bytes.Bytes.new()
+    let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 4096)?.to_i64() } catch { e => if e.kind is .WouldBlock { -1 } else { 0 } }
+    for i in 0..got.len() { into.push(got.byte(i)) }
+    n != 0
+}
+
+fn air_send(fd: std.os.Fd, data: Vec<u8>) -> bool needs { Airs } { try { std.sys.Net.send(fd, data)?; true } catch { _ => false } }
+
+fn Tunnel.send(mut t: Tunnel, fd: std.os.Fd, device: u64, command: Vec<u8>) -> bool needs { Airs } {
+    let noise = std.sys.Random.bytes(16) catch { _ => return false }
+    air_send(fd, t.wrap(air_pack(device, wall(), command), noise))
+}
+
+/// Every message has a number, from 1 to 253.
+fn Unit.message(mut u: Unit, kind: u8, body: Vec<u8>) -> Vec<u8> {
+    u.serial = u.serial % 253 + 1
+    let whole = body.clone()
+    whole.push(u.serial)
+    whole.push(crc8(whole))
+    air_frame(kind, u.version, whole)
+}
+
+/// The questions: what it is, what it can do (in two parts), how it is, how fast its compressor runs, whether it defrosts.
+fn Unit.question(mut u: Unit, name: str) -> Vec<u8> {
+    match name {
+        "appliance" => air_frame(0xa0, 0, Vec.zeroed_u8(19)),
+        "skills" => u.message(3, [0xb5, 0x01, 0x00]),
+        "more" => u.message(3, [0xb5, 0x01, 0x01, 0x01]),
+        "state" => {
+            let body: Vec<u8> = [0x41, 0x81, 0x00, 0xff]
+            for _ in 0..16u64 { body.push(0) }
+            u.message(3, body)
+        },
+        // The device answers these only without a number.
+        _ => {
+            let body: Vec<u8> = [0x41, 0x21, 0x01, if name == "compressor" { 0x41 } else { 0x45 }, 0x00, 0x01]
+            body.push(crc8(body))
+            air_frame(3, u.version, body)
+        },
+    }
+}
+
+/// Greets the device and agrees on a key; none when it refuses, or does not answer within 10 seconds.
+fn air_meet(m: Midea, fd: std.os.Fd, mut poll: std.sys.Poller, w: Wire) -> Option<Tunnel> needs { Airs } {
+    if !air_send(fd, greeting(std.enc.hex_decode_vec(m.token) ?? [])) { return .None }
+    let end = std.sys.Clock.now() + 2 * AIR_ANSWER
+    let got: Vec<u8> = []
+    while got.len() < 72 {
+        if std.sys.Clock.now() >= end || w.inbox.is_closed() || !air_read(fd, mut got) { return .None }
+        // "ERROR" is shorter: it is all there will be.
+        if got.len() >= 6 && (got[0] != 0x83 || got[1] != 0x70 || (got[5] & 15) != 1) { return .None }
+        if got.len() < 72 { air_wait(mut poll, end) }
+    }
+    let .Some(key) = agree(got[8..72].to_vec(), std.enc.hex_decode_vec(m.key) ?? []) else { return .None }
+    .Some(Tunnel { cipher: Aes.new(key), rest: got[72..].to_vec() })
+}
+
+/// Talks to the device until the connection is lost, or there is nothing more to do here.
+fn Unit.converse(mut u: Unit, w: Wire, fd: std.os.Fd, mut poll: std.sys.Poller) needs { Airs } {
+    let .Some(t) = air_meet(w.midea, fd, mut poll, w) else { return }
+    let device = w.midea.device
+    let now = std.sys.Clock.now()
+    let heard = now
+    let beat = now + AIR_BEAT
+    let round = now + AIR_ROUND
+    let next = now
+    u.skills_due = .Some(0)
+    u.more_wanted = false
+    u.more_asked = false
+    u.deaf = []
+    // Until the first round of questions is over, each waits for its answer: one that has none is not asked again on this connection.
+    let status: Vec<str> = ["state", "compressor", "defrost"]
+    let queue: Vec<str> = if u.curious { ["appliance", "skills"] } else { ["skills"] }
+    for q in status { queue.push(q.clone()) }
+    let waiting = ""
+    let tries: u64 = 0
+    let limit: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        // An order waits until the one before it is confirmed: the answer to the first would hide the second.
+        while u.up && (u.asked is .None || now - u.asked_at >= AIR_CONFIRM) {
+            let order: Option<Order> = .None
+            match move w.inbox.try_recv() { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => return, .Err(.Empty) => () }
+            let .Some(o) = order else { break }
+            let (wanted, wrong) = u.plan(o, now)
+            if !wrong.is_empty() { w.refuse(wrong) }
+            let .Some(a) = wanted else { continue }
+            u.context = o.context.clone()
+            u.user = o.user.clone()
+            u.cause_ends = now + AIR_HOLD
+            let frame = u.message(2, a.body())
+            if !t.send(fd, device, frame) { w.refuse("the air conditioner did not take ${o.service}"); return }
+            u.asked = .Some(a)
+            u.asked_at = now
+            u.publish(w)
+        }
+        if w.inbox.is_closed() || now - heard >= AIR_SILENCE { return }
+        if !waiting.is_empty() && now >= limit {
+            if tries < 2 { queue.insert(0, waiting.clone()) ?? () } else {
+                tries = 0
+                if waiting == "skills" || waiting == "more" { u.skills_due = .Some(now + AIR_ASK_AGAIN); u.more_asked = false } else { u.deaf.push(waiting.clone()) }
+                if status.all({ q => u.deaf.contains(q) }) { return }
+            }
+            waiting = ""
+        }
+        if waiting.is_empty() && queue.is_empty() && !u.up {
+            u.up = true
+            u.publish(w)
+            continue
+        }
+        if u.up && now >= round {
+            round = now + AIR_ROUND
+            for q in status { if !u.deaf.contains(q) { queue.push(q.clone()) } }
+            if u.skills_due is .Some(at) { if now >= at { queue.push("skills"); u.skills_due = .Some(now + AIR_ASK_AGAIN) } }
+        }
+        if waiting.is_empty() && !queue.is_empty() && now >= next {
+            let q = queue.remove(0) ?? "state"
+            if !t.send(fd, device, u.question(q)) { return }
+            // Later on, questions only follow each other closely, whatever is answered.
+            if u.up { next = now + 100000000 } else { waiting = q; tries += 1; limit = now + AIR_ANSWER }
+        }
+        if now >= beat {
+            beat = now + AIR_BEAT
+            if !t.send(fd, device, []) { return }
+        }
+        let until = std.num.min(beat, heard + AIR_SILENCE)
+        if !waiting.is_empty() { until = std.num.min(until, limit) }
+        if u.up { until = std.num.min(until, if queue.is_empty() { round } else { next }) }
+        if u.up && u.asked is .Some(_) && now - u.asked_at < AIR_CONFIRM { until = std.num.min(until, u.asked_at + AIR_CONFIRM) }
+        if waiting.is_empty() && !queue.is_empty() { until = std.num.min(until, next) }
+        // What came right behind the greeting is already here.
+        if t.rest.is_empty() || heard != now { air_wait(mut poll, until) }
+        if !air_read(fd, mut t.rest) { return }
+        let packets: Vec<Vec<u8>> = []
+        let sound = t.unwrap(mut packets)
+        for p in packets {
+            if std.text.from_utf8_lossy(p) == "ERROR" { return }
+            heard = std.sys.Clock.now()
+            let m = air_unpack(p)
+            if m.is_empty() { continue }
+            u.take(m, heard)
+            if u.more_wanted { queue.insert(0, "more") ?? (); u.more_wanted = false; u.more_asked = true }
+            waiting = ""
+            tries = 0
+        }
+        if u.up { u.publish(w) }
+        if !sound { return }
+    }
+}
+
+/// Opens a connection and talks over it.
+fn Unit.visit(mut u: Unit, w: Wire, mut poll: std.sys.Poller) needs { Airs } {
+    let ip = std.sys.Ipv4Addr.parse(w.midea.host) catch { _ => return }
+    let begun = std.sys.Net.connect_start(std.sys.SocketAddr.v4(ip, w.midea.port.to_u16())) catch { _ => return }
+    let (fd, ready) = match move begun { .Connected { fd } => (fd, true), .InProgress { fd } => (fd, false) }
+    let raw = fd.borrow().raw_fd()
+    if !ready {
+        // Not a plain connection attempt, which would keep the program from stopping for 10 seconds.
+        let end = std.sys.Clock.now() + 2 * AIR_ANSWER
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: AIR_SOCKET }, std.sys.Interest.of(.Writable)) ?? ()
+        while !ready && std.sys.Clock.now() < end && !w.inbox.is_closed() {
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(AIR_ANSWER / 5)) ?? 0
+            for e in events { if e.token.raw == AIR_SOCKET { ready = true } }
+        }
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+        if ready { ready = try { std.sys.Net.connect_finish(fd)?; true } catch { _ => false } }
+    }
+    if ready {
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: AIR_SOCKET }, std.sys.Interest.of(.Readable)) ?? ()
+        u.converse(w, fd, mut poll)
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// One connection after another. A lost one is opened again at once, then after 5 seconds, 10, 20, 40 and 60.
+fn Unit.live(mut u: Unit, w: Wire, mut poll: std.sys.Poller) needs { Airs } {
+    let pause: u64 = 0
+    while !w.inbox.is_closed() {
+        let from = std.sys.Clock.now()
+        u.visit(w, mut poll)
+        let was_up = u.up
+        u.up = false
+        u.asked = .None
+        u.hold_on = false
+        u.hold_mode = -1
+        u.publish(w)
+        // A device that hangs up as soon as it has answered is not better than one that does not answer.
+        pause = if was_up && std.sys.Clock.now() - from > AIR_HOLD { 0 } else { std.num.clamp(pause * 2, 5000000000, 60000000000) }
+        let end = std.sys.Clock.now() + pause
+        while true {
+            match move w.inbox.try_recv() { .Ok(o) => { w.refuse("the air conditioner does not answer: ${o.service} is lost"); continue }, .Err(.Closed) => return, .Err(.Empty) => () }
+            if std.sys.Clock.now() >= end { break }
+            air_wait(mut poll, end)
+        }
+    }
+}
+
+/// Hands our orders over to the thread that also listens to the device.
+fn usher(entity: str, orders: std.sync.Channel<Order>, inbox: std.sync.Sink<Order>, knock: std.sys.Waker) {
+    while true {
+        let o = orders.recv() catch { _ => break }
+        if o.entity == entity { let _ = inbox.try_send(move o); knock.wake() }
+    }
+    inbox.close()
+    knock.wake()
+}
+
+pub fn work_midea(m: Midea, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Airs, std.tasks.Tasks } {
+    if m.host.is_empty() || m.entity.is_empty() {
+        while true { let _ = orders.recv() catch { _ => return } }
+    }
+    let poll = std.sys.Poll.open() catch { _ => return }
+    let knock = poll.waker(std.sys.Token { raw: AIR_BELL }) catch { _ => { std.sys.Poll.close(mut poll) ?? (); return } }
+    let inbox: std.sync.Channel<Order> = std.sync.Channel.new(64)
+    let door = inbox.sink()
+    let w = Wire { midea: m.clone(), inbox: move inbox, reports: reports.sink(), bell: bell.share() }
+    scope {
+        let hands_over = fork { usher(m.entity, orders, door, knock) }
+        let u = Unit {}
+        u.live(w, mut poll)
+        std.tasks.Task.join_ok(move hands_over)
+    }
+    let Wire { midea: _, inbox: done, reports: said, bell: rung } = move w
+    std.sync.Channel.release(move done)
+    std.sync.Sink.release(move said)
+    std.sys.Waker.release(move rung)
+    std.sync.Sink.release(move door)
+    std.sys.Waker.release(move knock)
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+// The library of midea_ac_lan made what these are compared with.
+
+test "Midea: a connection's key, and its frames both ways" {
+    let token: Vec<u8> = []
+    for i in 0..64u8 { token.push(i) }
+    let key: Vec<u8> = []
+    for i in 100..132u8 { key.push(i) }
+    assert std.enc.hex_str(greeting(token)) == "8370004020000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    let answer = (std.enc.hex_decode_vec("0c1cba9870237cf6981ff72031d08c488a310e366de85d0a0f59e197335ab584ddaa3357f98f1e5186c4317959832aeb4f616ef44b38bb7279ec89836b2873e5") ?? [])
+    let session = agree(answer, key) ?? []
+    assert std.enc.hex_str(session) == "acacacaca4a4a4a4bcbcbcbca4a4a4a4acacacaca4a4a4a49c9c9c9c64646464"
+    answer[3] = answer[3] ^ 1
+    assert agree(answer, key) is .None
+    let noise: Vec<u8> = []
+    for i in 1..17u8 { noise.push(i) }
+    let t = Tunnel { cipher: Aes.new(session), sent: 258 }
+    assert std.enc.hex_str(t.wrap((std.enc.hex_decode_vec("5a5a011168002000000000002d3b3a171f0c1a140160b7986c88000000000000000000000000000091d00eb16790dc9b417b85e975cb2d4cc3527aef879c4d2d229940c745f6cd81589df513e8951319607ce5ea5ad8a78626ef223d30334cd6f5be935e81896400") ?? []), noise)) == "8370008e206610ce6af789bde2c7fb68ade7f2d8f091b64852807b1191c5d45ce945baafdda68b305e47ca218e08f1c934933b8045b70407c90a61128d3f2246ef4585d0662ab2f5934864465d11dc6f133087e2dea2edeebd297b12fe517e5f67740e72281764a0e201b225898c38257d99660b2aa6dc9d3d4f28978b0884583c31ab27f6825d0f8f7cf03e61781271f32bd8c9a4b8"
+    // A frame in two pieces, then the same again: that one is refused.
+    let frame = (std.enc.hex_decode_vec("8370003e2093c1d7267f73ce9b041b9942acebcd786b7843c1c5e12b0ea3a2c0702b65697e2edcc5e75f5aa514163047cd79b07a3e28806988f0cb6b6dc02151f8f5bda821f3") ?? [])
+    let out: Vec<Vec<u8>> = []
+    t.rest = frame[..30].to_vec()
+    assert t.unwrap(mut out) && out.is_empty()
+    for x in frame[30..] { t.rest.push(x) }
+    assert t.unwrap(mut out) && out.len() == 1 && std.text.from_utf8_lossy(out[0]) == "hello from the device" && t.rest.is_empty()
+    t.rest = frame.clone()
+    assert !t.unwrap(mut out) && out.len() == 1
+    // Changed on the way.
+    let other = Tunnel { cipher: Aes.new(session) }
+    frame[20] = frame[20] ^ 1
+    other.rest = frame.clone()
+    assert !other.unwrap(mut out)
+}
+
+test "Midea: packets and appliance frames" {
+    let a = Air { on: true, mode: 4, target: 16.5, fan: 60, vertical: true, boost: true, eco: true, on_timer: 95 }
+    let u = Unit { version: 3, serial: 6 }
+    let set = u.message(2, a.body())
+    assert std.enc.hex_str(set) == "aa23ac00000000000302404190bc867faf3c20800200000000000000040000000007fec4"
+    assert std.enc.hex_str(u.question("state")) == "aa20ac00000000000303418100ff0000000000000000000000000000000008372e"
+    assert std.enc.hex_str(u.question("compressor")) == "aa11ac000000000003034121014100013c5c"
+    let packet = air_pack(150000000000001, 1798761539450000000, set)
+    assert std.enc.hex_str(packet) == "5a5a011168002000000000002d3b3a171f0c1a140160b7986c88000000000000000000000000000091d00eb16790dc9b417b85e975cb2d4cc3527aef879c4d2d229940c745f6cd81589df513e8951319607ce5ea5ad8a78626ef223d30334cd6f5be935e81896400"
+    assert air_unpack(packet) == set
+    let none: Vec<u8> = []
+    let beat = air_pack(150000000000001, 1798761539450000000, none)
+    assert std.enc.hex_str(beat) == "5a5a011038007b00000000002d3b3a171f0c1a140160b7986c88000000000000000000000000000060b6868f8821bfe6182182108b7a2a7a"
+    assert air_unpack(beat).is_empty()
+}
+
+test "Midea: a cut frame changes nothing and stops nothing" {
+    let whole = (std.enc.hex_decode_vec("aa23ac00000000000303c00140660000003c000004000000000000000000000000000000") ?? [])
+    for n in 0..whole.len() {
+        let u = Unit {}
+        u.take(whole[..n].to_vec(), 1)
+        if n < 29 { assert !u.air.on }
+    }
+}

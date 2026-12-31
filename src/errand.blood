@@ -1,0 +1,53 @@
+/// Questions to servers on the internet. curl asks them, on a thread of its own: Blood's TLS is unaudited.
+namespace lava
+
+/// `key` says who asked, and comes back with the answer.
+pub struct Errand { key: str, url: str, method: str = "GET", heads: Vec<str> = [], body: str = "" }
+
+/// `status` 0: no answer.
+pub struct Fetched { key: str, status: u64, body: str }
+
+/// A value of curl's settings file.
+fn setting(name: str, value: str) -> str {
+    let safe = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "$name = \"$safe\"\n"
+}
+
+/// Asks all of `asks` with one curl, which keeps its connection from one to the next; `trust` is a file of certificates to believe besides the usual ones.
+pub fn fetch(asks: Vec<Errand>, trust: str) -> Vec<Fetched> needs { std.sys.Process, std.sys.Random } {
+    // Everything goes through curl's standard input: other users can read a command line, and these hold tokens.
+    let say = ""
+    // Drawn each time: an answer that held the mark could pass for several.
+    let mark = "\n#${random_hex(16)}# "
+    for e in asks {
+        if !say.is_empty() { say = "${say}next\n" }
+        say = "$say${setting("url", e.url)}${setting("request", e.method)}${setting("user-agent", "Lava")}${setting("proto", "=https")}${setting("write-out", "$mark%{http_code}\n")}max-time = 30\nmax-filesize = 4000000\ncompressed\nsilent\n"
+        if !trust.is_empty() { say = "$say${setting("cacert", trust)}" }
+        for h in e.heads { say = "$say${setting("header", h)}" }
+        if !e.body.is_empty() { say = "$say${setting("data-binary", e.body)}" }
+    }
+    let parts: Vec<str> = try {
+        let argv: Vec<str> = ["curl", "-K", "-"]
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+        child.write_all(std.bytes.of_str(say)) ?? ()
+        child.close_stdin()
+        let done = std.sys.IoChild.close(move child)?
+        done.stdout.split(mark).map { x => x.clone() }
+    } catch { _ => [] }
+    let out: Vec<Fetched> = []
+    for i in 0..asks.len() {
+        if i + 1 >= parts.len() { out.push(Fetched { key: asks[i].key.clone(), status: 0, body: "" }); continue }
+        // Each part but the first begins with the status of the one before it.
+        let cut = if i == 0 { 0 } else { std.num.min(4, parts[i].len()) }
+        out.push(Fetched { key: asks[i].key.clone(), status: three_digits(parts[i + 1]), body: (std.text.get_view(parts[i], cut, parts[i].len()) ?? "").to_owned() })
+    }
+    out
+}
+
+pub fn run_errands(errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random } {
+    while true {
+        let e = errands.recv() catch { std.sync.ChannelClosed {} => return }
+        for a in move fetch([move e], "") { let _ = answers.try_send(move a) }
+        bell.wake()
+    }
+}

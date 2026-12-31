@@ -1,0 +1,23 @@
+// The profile button, light and dark, the tabs made with the official editor, and what each person may do. Usage: node tabs.mjs BASE OUT
+import {chromium} from 'playwright-core'; const [B,OUT]=process.argv.slice(2), b=await chromium.launch({channel:'chrome'}), say=(n,ok,x='')=>console.log(ok?'ok  ':'FAIL',n,x);
+const enter=async(user,opt={})=>{const c=await b.newContext({viewport:{width:393,height:852},deviceScaleFactor:2,locale:'fr-FR',timezoneId:'Europe/Paris',colorScheme:'light',serviceWorkers:'block',...opt}),p=await c.newPage();p.errs=[];p.on('pageerror',e=>p.errs.push(String(e).slice(0,200)));
+ await p.goto(B+'/');await p.locator('input[name=username]').fill(user,{timeout:30000});await p.locator('input[name=password]').fill('test-reference');await p.keyboard.press('Enter');await p.locator('maison-materiel').waitFor({timeout:30000});await p.waitForTimeout(1500);return p};
+const theme=p=>p.locator('maison-materiel').getAttribute('data-theme'), side=p=>p.locator('ha-sidebar').isVisible().catch(()=>false);
+const [q,h]=await Promise.all([enter('admin'),enter('guest')]);
+say('no sidebar, no menu button',!(await side(q))&&!(await q.locator('ha-menu-button ha-icon-button').isVisible().catch(()=>false)));
+say('follows the phone',await theme(q)=='light'); await q.emulateMedia({colorScheme:'dark'}); await q.waitForTimeout(600); say('phone turns dark',await theme(q)=='dark'); await q.emulateMedia({colorScheme:'light'});
+await q.locator('#me').click(); await q.waitForTimeout(300); await q.screenshot({path:OUT+'-menu-light.png'});
+await q.locator('#look button').nth(2).click(); await q.waitForTimeout(800); say('dark chosen',await theme(q)=='dark'); await q.screenshot({path:OUT+'-menu-dark.png'});
+await q.reload(); await q.locator('maison-materiel').waitFor(); await q.waitForTimeout(1500); say('dark kept after a reload',await theme(q)=='dark'); say('Guest keeps the phone\'s choice',await theme(h)=='light');
+await h.locator('#me').click(); say('Guest cannot edit',!(await h.locator('#edit').isVisible())); await h.keyboard.press('Escape');
+await q.locator('#me').click(); await q.locator('#look button').nth(0).click(); await q.locator('#edit').click(); await q.waitForTimeout(3500); await q.screenshot({path:OUT+'-edit.png'}); say('edit mode',/edit=1/.test(q.url()),q.url());
+await q.locator('ha-tab-group-tab, sl-tab, wa-tab, #add-view, ha-icon-button').filter({has:q.locator('[id=add-view]')}).first().click({timeout:1500}).catch(async()=>q.locator('#add-view').click({timeout:3000}));
+await q.waitForTimeout(1500); await q.screenshot({path:OUT+'-new.png'});
+const field=q.locator('hui-dialog-edit-view input').first(); await field.fill('Chambres',{timeout:5000}); await q.waitForTimeout(400);
+await q.locator('hui-dialog-edit-view ha-button').filter({hasText:/save|enregistrer|create|créer/i}).last().click({timeout:5000}); await q.waitForTimeout(2500); await q.screenshot({path:OUT+'-made.png'});
+await q.locator('ha-button').filter({hasText:/^\s*(done|terminé)\s*$/i}).first().click({timeout:5000}); await q.waitForTimeout(1500); await q.screenshot({path:OUT+'-tabs.png'});
+say('sidebar and tools gone after editing',!(await side(q))&&await q.locator('#me').isVisible(),q.url());
+await h.waitForTimeout(500); await h.screenshot({path:OUT+'-guest.png'});
+const seen=await h.evaluate(()=>document.querySelector('home-assistant').hass.connection.sendMessagePromise({type:'lovelace/config',url_path:null}).then(c=>c.views.map(v=>v.title))); say('kept by the server',seen.includes('Chambres'),seen);
+say('Guest cannot save',await h.evaluate(()=>document.querySelector('home-assistant').hass.connection.sendMessagePromise({type:'lovelace/config/save',url_path:null,config:{views:[]}}).then(()=>false,e=>e.code=='unauthorized')));
+console.log('errors',q.errs,h.errs); await b.close();

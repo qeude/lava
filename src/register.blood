@@ -1,0 +1,141 @@
+/// What the window of an entity asks and changes: what goes with it, its name, its icon, its room.
+namespace lava
+
+/// `src`, an object in JSON, with some of its members replaced; each new value is JSON, or "" to take the member out.
+pub fn amended(src: str, changes: Vec<(str, str)>, zone: time.TimeZone) -> str {
+    let ms = as_members(.Some(read_json(src)))
+    for c in changes {
+        if c.1.is_empty() { ms.retain({ m => m.key != c.0 }) } else { put(mut ms, c.0, read_json(c.1)) }
+    }
+    Val.Dict(move ms).json(zone)
+}
+
+fn wordy(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
+
+/// Does `text` speak of `entity`, and not only of one whose name begins alike?
+pub fn speaks_of(text: str, entity: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(text, entity, from) catch { _ => return false }
+        from = at + entity.len()
+        let before = if at == 0 { 32u8 } else { text.byte(at - 1) }
+        let after = if from >= text.len() { 32u8 } else { text.byte(from) }
+        if !wordy(before) && !wordy(after) { return true }
+    }
+    false
+}
+
+fn Recipe.text(r: Recipe, zone: time.TimeZone) -> str { Val.List([.List(r.triggers.clone()), .List(r.conditions.clone()), .List(r.actions.clone()), .Dict(r.variables.clone())]).json(zone) }
+
+fn tie(mut found: Map<str, Vec<str>>, k: str, x: str) {
+    if x.is_empty() { return }
+    let all = found.lookup(k) ?? []
+    let q = quote(x)
+    if !all.contains(q) { all.push(q) }
+    found.insert(k.clone(), all)
+}
+
+/// Everything tied to an entity or to a device, by kind.
+pub fn Home.related(h: Home, kind: str, id: str) -> str needs { std.sys.Fs } {
+    if kind != "entity" && kind != "device" { return "{}" }
+    let found: Map<str, Vec<str>> = Map.new()
+    let device = if kind == "device" { id.clone() } else { "" }
+    let ours: Vec<str> = []
+    let all = as_list(.Some(read_json(h.file("registry/entities.json", "[]"))))
+    if kind == "entity" {
+        let known = read_json(h.registered(id))
+        if known is .None { return "{}" }
+        ours.push(id.clone())
+        device = word_at(known, "device_id")
+        tie(mut found, "device", device)
+        tie(mut found, "area", word_at(known, "area_id"))
+        tie(mut found, "config_entry", word_at(known, "config_entry_id"))
+        tie(mut found, "integration", word_at(known, "platform"))
+    } else { for e in all { if word_at(e, "device_id") == id { ours.push(word_at(e, "entity_id")); tie(mut found, "entity", word_at(e, "entity_id")); tie(mut found, "config_entry", word_at(e, "config_entry_id")); tie(mut found, "integration", word_at(e, "platform")) } } }
+    if !device.is_empty() && (kind == "device" || !found.contains("area")) { for d in as_list(.Some(read_json(h.devices()))) { if word_at(d, "id") == device { tie(mut found, "area", word_at(d, "area_id")) } } }
+    if found.lookup("area") is .Some(rooms) { for a in as_list(.Some(read_json(h.file("results/config.area_registry.list.json", "[]")))) { if rooms.contains(quote(word_at(a, "area_id"))) { tie(mut found, "floor", word_at(a, "floor_id")) } } }
+    for r in h.recipes {
+        let text = r.text(h.zone)
+        let one = !device.is_empty() && kind == "device" && speaks_of(text, device)
+        for e in ours { if r.entity != e && speaks_of(text, e) { one = true } }
+        if one { tie(mut found, domain_of(r.entity), r.entity) }
+    }
+    for g in h.groups { for e in ours { if g.members.contains(e) { tie(mut found, "group", g.entity) } } }
+    for p in h.saved.phones { if ours.contains(p.tracker()) { for u in h.saved.users { if u.id == p.user { tie(mut found, "person", "person.${slug(u.name)}") } } } }
+    let out: Map<str, str> = Map.new()
+    found.for_each({ k, v => out.insert(k.clone(), "[${std.text.join(v, ",")}]") })
+    object(out)
+}
+
+/// Changes the name, the icon, the room, the labels or the visibility of an entity. The answer is its new entry; or why not.
+pub fn Home.amend(mut h: Home, entity: str, v: std.json.Value) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(e) = h.entity(entity) else { return .Err("Entity not found") }
+    // These would change what the drivers and the automations know it by.
+    let new_id = text_at(v, "new_entity_id")
+    if !new_id.is_empty() && new_id != entity { return .Err("Lava ne change pas l'identifiant d'une entité") }
+    if !text_at(v, "disabled_by").is_empty() { return .Err("Lava ne désactive pas une entité ; elle peut être masquée") }
+    let was = h.registered(entity)
+    let changes: Vec<(str, str)> = [("modified_at", stamp(wall()))]
+    let brief: Vec<(str, str)> = []
+    for (key, short) in [("name", "en"), ("icon", "ic"), ("area_id", "ai"), ("hidden_by", "hb"), ("labels", "lb")] {
+        if v.get_view(key) is .None { continue }
+        let given = raw_at(v, key)
+        if given == "\"\"" { given = "null" }
+        changes.push((key.clone(), given.clone()))
+        brief.push((short.clone(), if given == "null" { "" } else if key == "hidden_by" { "true" } else { given }))
+    }
+    if v.get_view("aliases") is .Some(_) { changes.push(("aliases", raw_at(v, "aliases"))) }
+    if !text_at(v, "options_domain").is_empty() {
+        let options = (read_json(was).member("options") ?? .Dict([])).json(h.zone)
+        changes.push(("options", amended(options, [(text_at(v, "options_domain"), raw_at(v, "options"))], h.zone)))
+        if v.get_view("options") is .Some(o) { if o.get_view("display_precision") is .Some(_) { let p = raw_at(o, "display_precision"); brief.push(("dp", if p == "null" { "" } else { p })) } }
+    }
+    let now = amended(was, changes, h.zone)
+    let entry = read_json(now)
+    let named = v.get_view("name") is .Some(_)
+    let called = word_at(entry, "name")
+    if named && called.is_empty() {
+        // What it was called before a name was given here; else what its device calls it.
+        called = h.saved.names.lookup("was/$entity") ?? word_at(entry, "original_name")
+        if !word_at(entry, "original_name").is_empty() { for i in 0..brief.len() { if brief[i].0 == "en" { brief[i] = ("en", quote(word_at(entry, "original_name"))) } } }
+        if called.is_empty() { called = e.name.clone() }
+    }
+    if e.platform == "matter" && v.get_view("area_id") is .Some(_) {
+        let part = quote(if word_at(entry, "area_id").is_empty() { "device" } else { "area" })
+        now = amended(now, [("next_name_part", part.clone())], h.zone)
+        changes.push(("next_name_part", part.clone()))
+        brief.push(("np", part))
+    }
+    // The three files that hold it; an entity that came since the takeover is added to them.
+    let brief_new = "{\"ei\":${quote(entity)},\"pl\":${quote(e.platform)},\"lb\":[]${if e.device.is_empty() { "" } else { ",\"di\":${quote(e.device)}" }},\"en\":${quote(e.name)}}"
+    let ok = h.replace_in("registry/display.json", "ei", entity, brief, brief_new) && h.replace_in("registry/entities.json", "entity_id", entity, changes, now)
+    if ok { std.sys.Fs.make_dir_all("${h.dir}/registry") ?? (); std.sys.Fs.write_durable("${h.dir}/registry/$entity.json", std.bytes.of_str(now), .Stable) catch { _ => ok = false } }
+    if !ok { return .Err("Can't write the registry") }
+    if e.platform == "matter" && v.get_view("icon") is .Some(_) { let icon = word_at(entry, "icon"); h.learn(Report { entity: entity.clone(), state: "", more: [("icon", if icon.is_empty() { "" } else { quote(icon) })] }) }
+    // A Matter entity goes by its name in its device, whichever it is.
+    if named && e.platform == "matter" { let name = h.matter_name(entry); h.rename(entity, name) }
+    else if named {
+        if word_at(read_json(was), "name").is_empty() && !h.saved.names.contains("was/$entity") { h.saved.names.insert("was/$entity", read_json(e.attrs.lookup("friendly_name") ?? "null").show(h.zone)) }
+        h.saved.names.insert(entity.clone(), called.clone())
+        if h.index.lookup(entity) is .Some(i) { h.saved.entities[i].name = called.clone() }
+        h.learn(Report { entity: entity.clone(), state: "", more: [("friendly_name", quote(called))] })
+    }
+    h.fire("entity_registry_updated", "{\"action\":\"update\",\"entity_id\":${quote(entity)},\"changes\":{}}", "")
+    .Ok(now)
+}
+
+/// Changes the one of a list of objects whose `key` is `is`; `fresh` joins the list when there is none.
+fn Home.replace_in(h: Home, file: str, key: str, is: str, changes: Vec<(str, str)>, fresh: str) -> bool needs { std.sys.Fs } {
+    let all = as_list(.Some(read_json(h.file(file, "[]"))))
+    let out: Vec<str> = []
+    let met = false
+    for x in all {
+        let text = x.json(h.zone)
+        if word_at(x, key) == is { met = true; text = amended(text, changes, h.zone) }
+        out.push(text)
+    }
+    if !met { out.push(amended(fresh, changes, h.zone)) }
+    std.sys.Fs.make_dir_all("${h.dir}/registry") ?? ()
+    std.sys.Fs.write_durable("${h.dir}/$file", std.bytes.of_str("[${std.text.join(out, ",")}]"), .Stable) catch { _ => return false }
+    true
+}

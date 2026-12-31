@@ -1,0 +1,246 @@
+/// Automations and scripts as they are written: YAML read as Home Assistant reads it, blueprints filled in, and everything
+/// this server can't do refused when it is loaded, never skipped while it runs.
+namespace lava
+
+pub struct BadRecipe { why: str }
+
+pub struct Recipe {
+    entity: str,              // automation.volets_fiables, script.salon_cosy_on
+    unique: str, name: str,
+    triggers: Vec<Val>, conditions: Vec<Val>, actions: Vec<Val>,
+    variables: Vec<Member>,
+    mode: str, max: u64,
+    seen: Vec<bool>,          // what each template trigger gave last
+    due: Vec<i64>,            // when each time trigger comes next, 0 for the others
+}
+
+fn unfit(why: str) -> BadRecipe { BadRecipe { why: why.clone() } }
+
+// ---- YAML ----
+
+fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, inputs: Vec<Member>) -> Val fails { BadRecipe } {
+    let tag = match doc.tag(id) { .Some(t) => std.text.from_utf8_lossy(t), .None => "" }
+    if tag == "!input" {
+        let name = doc.as_str(id) ?? ""
+        for m in inputs { if m.key == name { return m.value.clone() } }
+        fail unfit("the blueprint needs a value for '$name'")
+    }
+    if tag.starts_with("!") && !tag.starts_with("!!") { fail unfit("$tag is not available on this server") }
+    match doc.kind(id) {
+        .Alias => { let .Some(to) = doc.resolve(id) else { fail unfit("an alias points nowhere") }; yaml_value(doc, to, inputs)? },
+        .Map => {
+            let out: Vec<Member> = []
+            let at = doc.first_child(id)
+            while at is .Some(k) {
+                let .Some(v) = doc.next_child(id, k) else { break }
+                put(mut out, doc.as_str(k) ?? "", yaml_value(doc, v, inputs)?)
+                at = doc.next_child(id, v)
+            }
+            .Dict(out)
+        },
+        .Seq => {
+            let out: Vec<Val> = []
+            let at = doc.first_child(id)
+            while at is .Some(k) { out.push(yaml_value(doc, k, inputs)?); at = doc.next_child(id, k) }
+            .List(out)
+        },
+        _ => {
+            let s = doc.as_str(id) ?? ""
+            if !(doc.scalar_style(id) is .Plain) { return .Text(s) }
+            // YAML 1.1, which Home Assistant reads: on, off, yes and no are booleans.
+            match std.text.ascii_lower_str(s) {
+                "" | "~" | "null" => return .None,
+                "true" | "yes" | "on" => return .Bool(true),
+                "false" | "no" | "off" => return .Bool(false),
+                _ => (),
+            }
+            if looks_numeric(s) { return typed(s) }
+            .Text(s)
+        },
+    }
+}
+
+pub fn read_yaml(src: str, inputs: Vec<Member>) -> Val fails { BadRecipe } {
+    let doc = yaml.parse(src) catch { yaml.Error { line, msg, .. } => fail unfit("line $line: $msg") }
+    let .Some(root) = doc.root_id() else { return .None }
+    // The root may be the document itself, which holds the first value.
+    let top = if doc.kind(root) is .Doc { match doc.first_child(root) { .Some(x) => x, .None => return .None } } else { root }
+    yaml_value(doc, top, inputs)?
+}
+
+// ---- reading a recipe ----
+
+fn as_list(v: Option<Val>) -> Vec<Val> { match v { .None => [], .Some(.None) => [], .Some(.List(xs)) => xs.clone(), .Some(x) => [x.clone()] } }
+fn as_members(v: Option<Val>) -> Vec<Member> { match v { .Some(.Dict(ms)) => ms.clone(), _ => [] } }
+fn either(v: Val, a: str, b: str) -> Option<Val> { match v.member(a) { .Some(x) => .Some(x), .None => v.member(b) } }
+fn word_at(v: Val, key: str) -> str { match v.member(key) { .Some(.Text(s)) => s, .Some(.Int(i)) => "$i", _ => "" } }
+
+pub struct Loaded { recipes: Vec<Recipe>, refused: Vec<str> }
+
+/// automations.yaml: the automations, and why some can't run here.
+pub fn Loaded.automations(mut out: Loaded, src: str, blueprints: str) needs { std.sys.Fs } fails { BadRecipe } {
+    for v in as_list(.Some(read_yaml(src, [])?)) {
+        let r = read_automation(v, blueprints) catch { BadRecipe { why } => { out.refused.push("${word_at(v, "alias")}: $why"); continue } }
+        out.recipes.push(move r)
+    }
+}
+
+/// scripts.yaml: a dictionary of scripts.
+pub fn Loaded.scripts(mut out: Loaded, src: str) fails { BadRecipe } {
+    for m in as_members(.Some(read_yaml(src, [])?)) {
+        let r = read_script(m.key, m.value) catch { BadRecipe { why } => { out.refused.push("${m.key}: $why"); continue } }
+        out.recipes.push(move r)
+    }
+}
+
+fn read_script(key: str, v: Val) -> Recipe fails { BadRecipe } {
+    let name = word_at(v, "alias")
+    let actions = as_list(v.member("sequence"))
+    check_actions(actions)?
+    recipe("script.$key", key, if name.is_empty() { key } else { name }, v, [], [], actions)?
+}
+
+fn read_automation(v: Val, blueprints: str) -> Recipe needs { std.sys.Fs } fails { BadRecipe } {
+    let body = v.clone()
+    if v.member("use_blueprint") is .Some(use) {
+        let path = word_at(use, "path")
+        if path.contains("..") || path.is_empty() { fail unfit("no blueprint '$path'") }
+        let src = std.sys.Fs.read_text("$blueprints/$path") catch { _ => fail unfit("no blueprint '$path'") }
+        // What the blueprint asks for: the automation's values, then its defaults.
+        let inputs = as_members(use.member("input"))
+        if read_yaml(src, wildcard(src))?.member("blueprint") is .Some(about) {
+            for m in as_members(about.member("input")) {
+                if use.member("input") is .Some(given) { if given.member(m.key) is .Some(_) { continue } }
+                if m.value.member("default") is .Some(d) { inputs.push(Member { key: m.key.clone(), value: d }) }
+            }
+        }
+        let filled = as_members(.Some(read_yaml(src, inputs)?))
+        for m in as_members(.Some(v.clone())) { if m.key != "use_blueprint" { put(mut filled, m.key, m.value.clone()) } }
+        body = .Dict(filled)
+    }
+    let name = word_at(body, "alias")
+    let id = word_at(body, "id")
+    let triggers = as_list(either(body, "triggers", "trigger"))
+    let conditions = as_list(either(body, "conditions", "condition"))
+    let actions = as_list(either(body, "actions", "action"))
+    for t in triggers { check_trigger(t)? }
+    for c in conditions { check_condition(c)? }
+    check_actions(actions)?
+    recipe("automation.${slug(name)}", if id.is_empty() { slug(name) } else { id }, name, body, triggers, conditions, actions)?
+}
+
+/// A value for every !input of a blueprint, to read its list of inputs before they are known.
+fn wildcard(src: str) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for line in src.lines() {
+        let at = line.find("!input ") catch { NotFound { .. } => continue }
+        out.push(Member { key: line[at + 7..].clone().trim(), value: .None })
+    }
+    out
+}
+
+fn recipe(entity: str, unique: str, name: str, v: Val, triggers: Vec<Val>, conditions: Vec<Val>, actions: Vec<Val>) -> Recipe fails { BadRecipe } {
+    let mode = word_at(v, "mode")
+    if mode.is_empty() { mode = "single" }
+    if !among(mode, ["single", "restart", "queued", "parallel"]) { fail unfit("unknown mode '$mode'") }
+    let max: u64 = match v.member("max") { .Some(.Int(i)) => if i > 0 { i.to_u64() } else { 1 }, _ => 10 }
+    if mode == "single" || mode == "restart" { max = 1 }
+    Recipe {
+        entity: entity.clone(), unique: unique.clone(), name: name.clone(), triggers: triggers.clone(), conditions: conditions.clone(), actions: actions.clone(),
+        variables: as_members(v.member("variables")), mode, max, seen: Vec.filled(triggers.len(), false), due: Vec.filled(triggers.len(), 0),
+    }
+}
+
+// ---- refusing what isn't done here ----
+
+/// Refuses a name outside `known`, so that an option is never silently ignored.
+fn only(v: Val, what: str, known: Vec<str>) fails { BadRecipe } {
+    if v is .Dict(ms) { for m in ms { if !known.contains(m.key) && !among(m.key, ["alias", "enabled", "id", "metadata", "continue_on_error"]) { fail unfit("'${m.key}' in $what is not available on this server") } } }
+}
+
+pub fn trigger_kind(t: Val) -> str { let a = word_at(t, "trigger"); if a.is_empty() { word_at(t, "platform") } else { a } }
+
+fn check_trigger(t: Val) fails { BadRecipe } {
+    match trigger_kind(t) {
+        "event" => only(t, "an event trigger", ["trigger", "platform", "event_type", "event_data", "context"])?,
+        "time" => {
+            only(t, "a time trigger", ["trigger", "platform", "at"])?
+            for a in as_list(t.member("at")) { if parse_clock(match a { .Text(s) => s, _ => "" }) is .None { fail unfit("a time trigger needs a time such as '11:00:00'") } }
+        },
+        "state" => only(t, "a state trigger", ["trigger", "platform", "entity_id", "from", "to", "attribute"])?,
+        "template" => { only(t, "a template trigger", ["trigger", "platform", "value_template"])?; check_template(t.member("value_template"))? },
+        "homeassistant" => only(t, "a start trigger", ["trigger", "platform", "event"])?,
+        k => fail unfit("the trigger '$k' is not available on this server"),
+    }
+}
+
+fn check_template(v: Option<Val>) fails { BadRecipe } {
+    if v is .Some(.Text(s)) { let _ = parse_template(s) catch { BadTemplate { why } => fail unfit("$why in ${quote(s)}") } }
+}
+
+/// Every template inside a value.
+fn check_templates(v: Val) fails { BadRecipe } {
+    match v {
+        .Text(s) => if is_template(s) { check_template(.Some(v.clone()))? },
+        .List(xs) => for x in xs { check_templates(x)? },
+        .Dict(ms) => for m in ms { check_templates(m.value)? },
+        _ => (),
+    }
+}
+
+fn check_condition(c: Val) fails { BadRecipe } {
+    if c is .Text(_) { return check_template(.Some(c.clone()))? }
+    if c is .Bool(_) { return }
+    for k in ["and", "or", "not"] { if c.member(k) is .Some(x) { only(c, "a condition", [k.clone()])?; for y in as_list(.Some(x.clone())) { check_condition(y)? }; return } }
+    // `condition: "{{ .. }}"` is a template too.
+    if is_template(word_at(c, "condition")) { only(c, "a condition", ["condition"])?; return check_template(c.member("condition"))? }
+    match word_at(c, "condition") {
+        "template" => { only(c, "a template condition", ["condition", "value_template"])?; check_template(c.member("value_template"))? },
+        "and" | "or" | "not" => { only(c, "a condition", ["condition", "conditions"])?; for y in as_list(c.member("conditions")) { check_condition(y)? } },
+        "state" => only(c, "a state condition", ["condition", "entity_id", "state", "attribute", "match"])?,
+        "numeric_state" => only(c, "a numeric condition", ["condition", "entity_id", "above", "below", "attribute"])?,
+        "zone" => only(c, "a zone condition", ["condition", "entity_id", "zone"])?,
+        "time" => only(c, "a time condition", ["condition", "after", "before", "weekday"])?,
+        "trigger" => only(c, "a trigger condition", ["condition"])?,
+        k => fail unfit("the condition '$k' is not available on this server"),
+    }
+}
+
+fn check_actions(xs: Vec<Val>) fails { BadRecipe } {
+    for a in xs {
+        if a is .Text(_) { check_condition(a)?; continue }
+        match action_kind(a) {
+            "service" => { only(a, "an action", ["action", "service", "service_template", "target", "data", "data_template", "entity_id"])?; check_templates(a)? },
+            "event" => { only(a, "an event action", ["event", "event_data", "event_data_template"])?; check_templates(a)? },
+            "delay" => { only(a, "a delay", ["delay"])?; check_templates(a)? },
+            "wait_template" => { only(a, "a wait", ["wait_template", "timeout", "continue_on_timeout"])?; check_templates(a)? },
+            "wait_for_trigger" => { only(a, "a wait", ["wait_for_trigger", "timeout", "continue_on_timeout"])?; for t in as_list(a.member("wait_for_trigger")) { check_trigger(t)? }; if a.member("timeout") is .Some(t) { check_templates(t)? } },
+            "variables" => { only(a, "variables", ["variables"])?; check_templates(a)? },
+            "if" => { only(a, "an if", ["if", "then", "else"])?; for c in as_list(a.member("if")) { check_condition(c)? }; check_actions(as_list(a.member("then")))?; check_actions(as_list(a.member("else")))? },
+            "choose" => {
+                only(a, "a choose", ["choose", "default"])?
+                for c in as_list(a.member("choose")) { only(c, "a choose", ["conditions", "sequence"])?; for x in as_list(c.member("conditions")) { check_condition(x)? }; check_actions(as_list(c.member("sequence")))? }
+                check_actions(as_list(a.member("default")))?
+            },
+            "repeat" => {
+                only(a, "a repeat", ["repeat"])?
+                let r = a.member("repeat") ?? .None
+                only(r, "a repeat", ["count", "while", "until", "for_each", "sequence"])?
+                for k in ["while", "until"] { for c in as_list(r.member(k)) { check_condition(c)? } }
+                for k in ["count", "for_each"] { if r.member(k) is .Some(x) { check_templates(x)? } }
+                check_actions(as_list(r.member("sequence")))?
+            },
+            "sequence" => { only(a, "a sequence", ["sequence"])?; check_actions(as_list(a.member("sequence")))? },
+            "stop" => only(a, "a stop", ["stop", "error"])?,
+            "condition" => check_condition(a)?,
+            _ => fail unfit("an action is not available on this server: ${std.text.join(as_members(.Some(a.clone())).map { m => m.key.clone() }, ", ")}"),
+        }
+    }
+}
+
+pub fn action_kind(a: Val) -> str {
+    for k in ["wait_for_trigger", "wait_template", "variables", "delay", "event", "if", "choose", "repeat", "sequence", "stop", "condition", "and", "or", "not"] {
+        if a.member(k) is .Some(_) { return if among(k, ["and", "or", "not"]) { "condition" } else { k.clone() } }
+    }
+    if a.member("action") is .Some(_) || a.member("service") is .Some(_) { "service" } else { "" }
+}

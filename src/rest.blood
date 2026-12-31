@@ -1,0 +1,153 @@
+/// The plain HTTP side of Home Assistant's API, for the programs that hold a token of their own.
+namespace lava
+
+fn tell_http(mut out: std.bytes.Bytes, status: str, message: str) { json(mut out, status, "{\"message\":${quote(message)}}") }
+
+/// `path` is under /api/; false when it is not one of these.
+pub fn Home.rest(mut h: Home, request: Request, user: User, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = request.path.clone()
+    let get = request.method == "GET" || request.method == "HEAD"
+    let post = request.method == "POST"
+    if path == "/api/services" && get {
+        let all: Vec<str> = []
+        for m in as_members(.Some(read_json(h.services()))) { all.push("{\"domain\":${quote(m.key)},\"services\":${m.value.json(h.zone)}}") }
+        json(mut out, "200 OK", "[${std.text.join(all, ",")}]")
+        return true
+    }
+    if path.starts_with("/api/services/") && post {
+        let rest = path[14..].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 { return false }
+        if !user.admin && for_admins(parts[0]) { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
+        let data: Val = .Dict([])
+        if !request.body.trim().is_empty() {
+            data = read_json(request.body)
+            if !(data is .Dict(_)) { tell_http(mut out, "400 Bad Request", "Data should be valid JSON."); return true }
+        }
+        let members = as_members(.Some(data))
+        // Called over the socket, the target stands apart; here it is among the data.
+        let flat: Vec<Member> = []
+        for m in members { put(mut flat, m.key, if ["entity_id", "device_id", "area_id", "floor_id", "label_id"][..].to_vec().contains(m.key) { listed_names(m.value) } else { m.value.clone() }) }
+        let context = context_id()
+        if !h.request(parts[0].clone(), parts[1].clone(), .Dict(flat.clone()), context, user.id) { answer(mut out, "400 Bad Request", "text/plain; charset=utf-8", "", std.bytes.of_str("400: Bad Request")); return true }
+        let changed: Vec<str> = []
+        for e in h.saved.entities { if e.context == context { changed.push(full_state(e)) } }
+        let body = "[${std.text.join(changed, ",")}]"
+        json(mut out, "200 OK", if "&${request.query}".contains("&return_response") { "{\"changed_states\":$body,\"service_response\":${h.response(parts[0], parts[1], .Dict(flat)) ?? "{}"}}" } else { body })
+        return true
+    }
+    if path.starts_with("/api/states/") && post {
+        if !user.admin { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
+        let id = path[12..].clone()
+        let v = read_json(request.body)
+        if !(v is .Dict(_)) { tell_http(mut out, "400 Bad Request", "State data should be a JSON object."); return true }
+        let state = (v.member("state") ?? .None).show(h.zone)
+        if v.member("state") is .None { tell_http(mut out, "400 Bad Request", "No state specified."); return true }
+        if !looks_like_entity(id) { tell_http(mut out, "400 Bad Request", "Invalid entity ID specified."); return true }
+        let fresh = h.entity(id) is .None
+        let more: Map<str, str> = Map.new()
+        // What is given replaces all that was there.
+        if h.entity(id) is .Some(e) { e.attrs.for_each({ k, _ => more.insert(k.clone(), "") }) }
+        for m in as_members(v.member("attributes")) { more.insert(m.key.clone(), m.value.json(h.zone)) }
+        if fresh { h.add(id, read_json(more.lookup("friendly_name") ?? "\"\"").show(h.zone), "", "", state, more.clone()); if more.lookup("friendly_name") is .None { more.insert("friendly_name", ""); h.set(id, state, more, context_id(), user.id) } } else { h.set(id, state, more, context_id(), user.id) }
+        if h.entity(id) is .Some(e) { answer(mut out, if fresh { "201 Created" } else { "200 OK" }, "application/json", "Location: /api/states/$id\r\n", std.bytes.of_str(full_state(e))) }
+        return true
+    }
+    if path.starts_with("/api/states/") && request.method == "DELETE" {
+        if !user.admin { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
+        let id = path[12..].clone()
+        if h.entity(id) is .None { tell_http(mut out, "404 Not Found", "Entity not found."); return true }
+        h.drop(id)
+        tell_http(mut out, "200 OK", "Entity removed.")
+        return true
+    }
+    if path == "/api/config/core/check_config" && post { json(mut out, "200 OK", "{\"result\":\"valid\",\"errors\":null,\"warnings\":null}"); return true }
+    if path == "/api/events" && get { json(mut out, "200 OK", "[{\"event\":\"state_changed\",\"listener_count\":1},{\"event\":\"call_service\",\"listener_count\":1}]"); return true }
+    if path.starts_with("/api/events/") && post {
+        if !user.admin { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
+        let name = path[12..].clone()
+        let v: Val = if request.body.trim().is_empty() { .Dict([]) } else { read_json(request.body) }
+        if !(v is .Dict(_)) { tell_http(mut out, "400 Bad Request", "Event data should be a JSON object"); return true }
+        h.fire(name, v.json(h.zone), user.id)
+        tell_http(mut out, "200 OK", "Event $name fired.")
+        return true
+    }
+    if path == "/api/core/state" && get { json(mut out, "200 OK", "{\"state\":\"RUNNING\",\"recorder_state\":{\"migration_in_progress\":false,\"migration_is_live\":false}}"); return true }
+    if path == "/api/components" && get {
+        let all: Vec<str> = []
+        for e in h.saved.entities { for c in [domain_of(e.id), e.platform.clone()] { let q = quote(c); if !c.is_empty() && !all.contains(q) { all.push(q) } } }
+        json(mut out, "200 OK", "[${std.text.join(all, ",")}]")
+        return true
+    }
+    if path == "/api/calendars" && get { json(mut out, "200 OK", "[]"); return true }
+    if (path == "/api/history/period" || path.starts_with("/api/history/period/")) && get {
+        let ids = pair(request.query, "filter_entity_id") ?? ""
+        if ids.is_empty() { tell_http(mut out, "400 Bad Request", "filter_entity_id is missing"); return true }
+        let flags = "&${request.query}&".replace("=&", "&")
+        let .Some(times) = h.period(path, 20, request.query, 86400000000000, wall() - 86400000000000) else { tell_http(mut out, "400 Bad Request", "Invalid datetime"); return true }
+        let names = name_list(ids)
+        let ask = "{\"start_time\":${quote(iso(times.0))},\"end_time\":${quote(iso(times.1))},\"entity_ids\":[${names}],\"minimal_response\":${flags.contains("&minimal_response")},\"no_attributes\":${flags.contains("&no_attributes")},\"significant_changes_only\":${!flags.contains("&significant_changes_only=0")},\"include_start_time_state\":${!flags.contains("&skip_initial_state")}}"
+        let v = std.json.Value.parse(ask) catch { _ => { tell_http(mut out, "400 Bad Request", "Invalid datetime"); return true } }
+        match h.recall("history/history_during_period", v) {
+            .Bad { why, .. } => tell_http(mut out, "400 Bad Request", why),
+            .Good(body) => {
+                let lists: Vec<str> = []
+                for m in as_members(.Some(read_json(body))) {
+                    let rows: Vec<str> = []
+                    let all = as_list(.Some(m.value.clone()))
+                    for i in 0..all.len() {
+                        let seen = ((all[i].member("lu") ?? .None).number() ?? 0.0)
+                        let moved = (all[i].member("lc") ?? .None).number() ?? seen
+                        let state = (all[i].member("s") ?? .None).json(h.zone)
+                        let whole = !flags.contains("&minimal_response") || i == 0 || i + 1 == all.len()
+                        rows.push(if whole { "{\"entity_id\":${quote(m.key)},\"state\":$state,\"attributes\":${(all[i].member("a") ?? .Dict([])).json(h.zone)},\"last_changed\":\"${iso_moment(moved)}\",\"last_updated\":\"${iso_moment(seen)}\"}" } else { "{\"state\":$state,\"last_changed\":\"${iso_moment(moved)}\"}" })
+                    }
+                    lists.push("[${std.text.join(rows, ",")}]")
+                }
+                json(mut out, "200 OK", "[${std.text.join(lists, ",")}]")
+            },
+        }
+        return true
+    }
+    if (path == "/api/logbook" || path.starts_with("/api/logbook/")) && get {
+        let now = wall()
+        let today = (midnight(h.zone, floor_div(now / 1000000000 + offset_at(h.zone, now, LOCAL), 86400)) * 1000000000.0).to_i64()
+        let .Some(times) = h.period(path, 13, request.query, 86400000000000, today) else { tell_http(mut out, "400 Bad Request", "Invalid datetime"); return true }
+        let ids = pair(request.query, "entity") ?? ""
+        let days = std.num.clamp(std.num.parse_i64(pair(request.query, "period") ?? "1") ?? 1, 1, 3650)
+        let from = if pair(request.query, "end_time") is .None { times.0 - (days - 1) * 86400000000000 } else { times.0 }
+        let ask = "{\"start_time\":${quote(iso(from))},\"end_time\":${quote(iso(times.1))}${if ids.is_empty() { "" } else { ",\"entity_ids\":[${name_list(ids)}]" }}}"
+        let v = std.json.Value.parse(ask) catch { _ => { tell_http(mut out, "400 Bad Request", "Invalid datetime"); return true } }
+        match h.recall("logbook/get_events", v) {
+            .Bad { why, .. } => tell_http(mut out, "400 Bad Request", why),
+            .Good(body) => {
+                let rows: Vec<str> = []
+                for x in as_list(.Some(read_json(body))) {
+                    let own = as_members(.Some(x.clone()))
+                    put(mut own, "when", .Text(iso_moment((x.member("when") ?? .None).number() ?? 0.0)))
+                    rows.push(Val.Dict(own).json(h.zone))
+                }
+                json(mut out, "200 OK", "[${std.text.join(rows, ",")}]")
+            },
+        }
+        return true
+    }
+    false
+}
+
+fn iso_moment(s: f64) -> str { iso((s * 1000000.0 + 0.5).to_i64() * 1000) }
+
+fn name_list(ids: str) -> str { std.text.join(std.text.ascii_lower_str(ids).split(",").map { x => quote(x.trim()) }, ",") }
+
+/// The period a question asks for: from the moment in the path, after `cut` characters, to `end_time`; `span` after it by default. None when it can't be read.
+fn Home.period(h: Home, path: str, cut: u64, query: str, span: i64, otherwise: i64) -> Option<(i64, i64)> {
+    let from = otherwise
+    if path.len() > cut {
+        let said = ""
+        std.enc.push_percent_decode_lossy(mut said, path[cut..].clone())
+        match parse_time(h.zone, said) { .Some(.Time { ns, .. }) => from = ns, _ => return .None }
+    }
+    let to = from + span
+    if pair(query, "end_time") is .Some(e) { match parse_time(h.zone, e) { .Some(.Time { ns, .. }) => to = ns, _ => return .None } }
+    .Some((from, to))
+}

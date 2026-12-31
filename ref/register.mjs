@@ -1,0 +1,12 @@
+// Renames an entity of a trial copy from its window's commands, checks who hears of it, and puts the name back. Usage: node register.mjs BASE TOKEN ENTITY
+const [B,T,E]=process.argv.slice(2),ws=new WebSocket(B.replace('http','ws')+'/api/websocket'),w={},heard=[];let id=0;const say=(n,ok,x='')=>console.log(ok?'ok  ':'FAIL',n,x);
+const ask=(type,x={})=>new Promise(r=>{w[++id]=r;ws.send(JSON.stringify({id,type,...x}))}),nap=t=>new Promise(r=>setTimeout(r,t));
+await new Promise(ok=>ws.onmessage=e=>{for(const m of [JSON.parse(e.data)].flat()){if(m.type=='auth_required')ws.send(JSON.stringify({type:'auth',access_token:T}));else if(m.type=='auth_ok')ok();else if(m.type=='result')w[m.id]?.(m);else heard.push(m)}});
+const name=async()=>(await ask('get_states')).result.find(s=>s.entity_id==E).attributes.friendly_name, shown=async()=>(await ask('config/entity_registry/list_for_display')).result.entities.filter(e=>e.ei==E), count=async()=>(await ask('config/entity_registry/list')).result.length;
+await ask('subscribe_events',{event_type:'entity_registry_updated'}); const n0=await name(),e0=(await ask('config/entity_registry/get',{entity_id:E})).result,c0=await count(),s0=await shown();
+let r=await ask('config/entity_registry/update',{entity_id:E,name:'Nom « d\'essai » "x"',icon:'mdi:lamp',hidden_by:'user'}); say('renamed',r.success&&r.result.entity_entry.name.includes('essai')); await nap(200);
+say('state says so',(await name()).includes('essai')); let s=await shown(); say('shown once',s.length==1&&s[0].en.includes('essai')&&s[0].ic=='mdi:lamp'&&s[0].hb===true); say('event heard',heard.some(h=>h.event?.data?.entity_id==E)); say('same count',c0==await count());
+r=await ask('config/entity_registry/update',{entity_id:E,name:e0.name,icon:e0.icon,hidden_by:e0.hidden_by}); await nap(200); s=await shown(); const e1=(await ask('config/entity_registry/get',{entity_id:E})).result; delete e0.modified_at; delete e1.modified_at;
+say('put back',JSON.stringify(e0)==JSON.stringify(e1)); const k=x=>JSON.stringify(Object.entries(x[0]).sort()); say('shown as before',k(s)==k(s0),k(s)==k(s0)?'':k(s0)+' / '+k(s)); say('name as before',n0==await name(),await name());
+r=await ask('config/entity_registry/update',{entity_id:E,new_entity_id:'light.other'}); say('identifier refused',!r.success,r.error?.message);
+for(const x of [E,'switch.salon_cosy','person.admin'])console.log(x,JSON.stringify((await ask('search/related',{item_type:'entity',item_id:x})).result)); process.exit();

@@ -1,0 +1,50 @@
+/// Units, as Home Assistant converts them; the table is units.blood.
+namespace lava
+
+/// How many of `unit` make one of its class's base unit, and whether it counts the other way round (km/kWh).
+fn ratio(class: str, unit: str) -> Option<(f64, bool)> {
+    for line in UNITS.split("\n") {
+        let p = line.split("|")
+        if p[0] == class && p[1] == unit { return .Some((parse_float(p[2]) ?? 1.0, p[3] == "inverse")) }
+    }
+    .None
+}
+
+/// The class a statistic converts in: its own when the unit belongs to it, else the one its unit means.
+pub fn class_of(class: Option<str>, unit: Option<str>) -> Option<str> {
+    let u = unit ?? ""
+    if class is .Some(c) { if ratio(c, u) is .Some(_) { return .Some(c.clone()) } }
+    for line in UNIT_CLASSES.split("\n") {
+        let p = line.split("|")
+        if p[0] == u { return .Some(p[1].clone()) }
+    }
+    .None
+}
+
+pub struct Convert { class: str, from: str, to: str, a: f64, b: f64, turn: bool }
+
+/// From one unit to another of `class`; none when there is nothing to do or no way to.
+pub fn converter(class: str, from: Option<str>, to: Option<str>) -> Option<Convert> {
+    let f: str = match from { .Some(x) => x.clone(), .None => "" }
+    let t: str = match to { .Some(x) => x.clone(), .None => "" }
+    if f == t { return .None }
+    let .Some(x) = ratio(class, f) else { return .None }
+    let .Some(y) = ratio(class, t) else { return .None }
+    .Some(Convert { class: class.clone(), from: f, to: t, a: x.0, b: y.0, turn: x.1 != y.1 })
+}
+
+pub fn Convert.of(c: Convert, x: f64) -> Option<f64> {
+    if c.class == "temperature" {
+        return .Some(match (c.from, c.to) {
+            ("°C", "°F") => x * 1.8 + 32.0,
+            ("°C", _) => x + 273.15,
+            ("°F", "°C") => (x - 32.0) / 1.8,
+            ("°F", _) => 273.15 + (x - 32.0) / 1.8,
+            (_, "°C") => x - 273.15,
+            _ => (x - 273.15) * 1.8 + 32.0,
+        })
+    }
+    if c.from == "Beaufort" { return .Some(0.836 * std.f64.pow(x, 1.5) * c.b) }
+    if c.to == "Beaufort" { let ms = x / c.a / 0.836; return .Some(std.f64.round_ties_even(std.f64.pow(ms * ms, 1.0 / 3.0))) }
+    if c.turn { if x == 0.0 { .None } else { .Some(c.b / (x / c.a)) } } else { .Some(x / c.a * c.b) }
+}

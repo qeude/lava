@@ -1,0 +1,546 @@
+/// The bridge to Apple Home (HomeKit Accessory Protocol): the same accessories, keys and pairings the house's bridge had, so that Apple Home sees no change.
+///
+/// DIR/bridge.json holds its keys and who is paired; DIR/accessories.json the accessories, made once by tools/homekit.py.
+namespace lava
+
+@derive(std.Json)
+pub struct Guest { id: str, key: str, admin: bool }
+@derive(std.Json)
+pub struct Bridge { name: str = "", port: u64 = 21064, mac: str = "", version: u64 = 1, setup: str = "", pin: str = "", seed: str = "", clients: Vec<Guest> = [] }
+
+/// One value Apple Home shows or sets. `kind`: its short type; `mode`: the preset a fan's switch stands for.
+pub struct Trait { aid: i64, iid: i64, service: i64, kind: str, form: str, entity: str, sort: str, mode: str, value: Val, low: f64 = 0.0, high: f64 = 0.0, step: f64 = 0.0 }
+
+pub struct Apple { bridge: Bridge, accessories: Vec<Val> = [], traits: Vec<Trait> = [], at: Map<str, u64> = Map.new(), changed: Vec<str> = [], unsaved: bool = false, failures: u64 = 0, locked: u64 = 0 }
+
+/// The state of one connection: first in clear, to prove who is there, then encrypted.
+pub struct Parley {
+    fd: i32 = 0, plain: std.bytes.Bytes, sealed: bool = false, id: str = "", admin: bool = false,
+    mine: Vec<u8> = [], theirs: Vec<u8> = [], shared: Vec<u8> = [], early: Vec<u8> = [],
+    out_key: Vec<u8> = [], in_key: Vec<u8> = [], out_count: u64 = 0, in_count: u64 = 0,
+    watched: Vec<str> = [], srp: Option<Srp> = .None,
+}
+
+// ---- small tools ----
+
+fn key32(from: [u8]) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(32, from.len()) { k[i] = from[i] }
+    k
+}
+fn derive(from: [u8], salt: str, info: str) -> Vec<u8> {
+    std.crypto.hkdf_sha512_expand(std.crypto.hkdf_sha512_extract(std.bytes.of_str(salt), from)[..], std.bytes.of_str(info), 32) catch { _ => [] }
+}
+/// A nonce is a name of 8 letters, or a count, after four zeros.
+fn named_nonce(name: str) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    let b = std.bytes.of_str(name)
+    for i in 0..8u64 { n[i + 4] = b[i] }
+    n
+}
+fn counted_nonce(count: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i in 0..8u64 { n[i + 4] = ((count >> (8 * i)) & 255).to_u8() }
+    n
+}
+fn enclose(key: [u8], nonce: [u8; 12], about: [u8], plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key32(key), nonce, about, plain, mut out) catch { _ => return [] }
+    copy(out, 0, out.len())
+}
+fn unseal(key: [u8], nonce: [u8; 12], about: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key32(key), nonce, about, sealed, mut out) catch { _ => return .None }
+    .Some(copy(out, 0, out.len()))
+}
+fn copy(from: [u8], start: u64, end: u64) -> Vec<u8> { from[start..end].to_vec() }
+fn add_all(mut to: Vec<u8>, from: [u8]) { for i in 0..from.len() { to.push(from[i]) } }
+
+/// Tag, length, value; a value over 255 bytes goes in several pieces.
+fn tlv(parts: Vec<(u8, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts {
+        let at: u64 = 0
+        while true {
+            let n = std.num.min(255, p.1.len() - at)
+            out.push(p.0)
+            out.push(n.to_u8())
+            add_all(mut out, p.1[at..at + n])
+            at += n
+            if at >= p.1.len() { break }
+        }
+    }
+    out
+}
+fn read_tlv(from: [u8]) -> Map<u64, Vec<u8>> {
+    let out: Map<u64, Vec<u8>> = Map.new()
+    let at: u64 = 0
+    while at + 2 <= from.len() {
+        let end = at + 2 + from[at + 1].to_u64()
+        if end > from.len() { break }
+        let tag = from[at].to_u64()
+        let all = out.lookup(tag) ?? []
+        let whole = all.clone()
+        add_all(mut whole, from[at + 2..end])
+        out.insert(tag, whole)
+        at = end
+    }
+    out
+}
+fn ascii(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+// ---- the first pairing: SRP-6a, 3072 bits, SHA-512 ----
+
+const SRP_PRIME: str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF"
+
+pub struct Srp { salt: Vec<u8>, secret: std.bigint.BigInt, verifier: std.bigint.BigInt, public: Vec<u8>, key: Vec<u8> = [] }
+
+fn big(b: [u8]) -> std.bigint.BigInt { std.bigint.BigInt.parse_radix("0${std.enc.hex_str(b)}", 16) ?? std.bigint.BigInt.zero() }
+fn prime() -> std.bigint.BigInt { std.bigint.BigInt.parse_radix(SRP_PRIME, 16) ?? std.bigint.BigInt.one() }
+fn small(n: std.bigint.BigInt) -> Vec<u8> { let h = n.to_str_radix(16); std.enc.hex_decode_vec(if h.len() % 2 == 1 { "0$h" } else { h }) ?? [] }
+fn padded(b: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for _ in b.len()..384 { out.push(0) }; add_all(mut out, b); out }
+fn sha(parts: Vec<Vec<u8>>) -> Vec<u8> { let all: Vec<u8> = []; for p in parts { add_all(mut all, p) }; std.crypto.sha512(all)[..].to_vec() }
+fn power(base: std.bigint.BigInt, exponent: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.one()
+    let bits = exponent.to_str_radix(2)
+    for b in std.bytes.of_str(bits) {
+        out = out.mul(out).rem(n) ?? std.bigint.BigInt.zero()
+        if b == '1' { out = out.mul(base).rem(n) ?? std.bigint.BigInt.zero() }
+    }
+    out
+}
+fn srp_start(pin: str, salt: [u8], secret: [u8]) -> Srp {
+    let n = prime()
+    let g = std.bigint.BigInt.from_u64(5)
+    let x = big(sha([salt.to_vec(), sha([ascii("Pair-Setup:$pin")])]))
+    let v = power(g, x, n)
+    let k = big(sha([small(n), padded([5u8])]))
+    let b = big(secret)
+    let public = k.mul(v).add(power(g, b, n)).rem(n) ?? std.bigint.BigInt.zero()
+    Srp { salt: salt.to_vec(), secret: b, verifier: v, public: small(public) }
+}
+/// The proof to give back when `proof` shows the other side has the code; none when it does not.
+fn Srp.meet(mut s: Srp, theirs: [u8], proof: [u8]) -> Option<Vec<u8>> {
+    let n = prime()
+    if theirs.len() > 384 { return .None }
+    let a = big(theirs)
+    if (a.rem(n) ?? std.bigint.BigInt.zero()).is_zero() { return .None }
+    let u = big(sha([padded(theirs), padded(s.public)]))
+    let shared = power(a.mul(power(s.verifier, u, n)).rem(n) ?? std.bigint.BigInt.zero(), s.secret, n)
+    s.key = small(big(sha([small(shared)])))
+    let hn = sha([small(n)])
+    let hg = sha([[5u8]])
+    let group: Vec<u8> = []
+    for i in 0..hn.len() { group.push(hn[i] ^ hg[i]) }
+    let expected = sha([group, sha([ascii("Pair-Setup")]), s.salt.clone(), theirs.to_vec(), s.public.clone(), s.key.clone()])
+    if !std.crypto.ct_eq(expected, proof) { return .None }
+    .Some(sha([theirs.to_vec(), expected, s.key.clone()]))
+}
+
+// ---- the accessories ----
+
+pub fn apple_open(bridge: Bridge, all: str) -> Apple {
+    let a = Apple { bridge: bridge.clone() }
+    for acc in as_list(.Some(read_json(all))) {
+        a.accessories.push(acc.clone())
+        let aid = whole_at(acc, "aid")
+        for s in as_list(acc.member("services")) {
+            let mode = ""
+            for c in as_list(s.member("characteristics")) { if word_at(c, "type") == "E3" { mode = word_at(c, "value") } }
+            for c in as_list(s.member("characteristics")) {
+                let t = Trait { aid, iid: whole_at(c, "iid"), service: whole_at(s, "iid"), kind: word_at(c, "type"), form: word_at(c, "format"), entity: if word_at(s, "type") == "3E" { "" } else { word_at(acc, "entity") }, sort: word_at(acc, "kind"), mode: mode.clone(), value: c.member("value") ?? .None }
+                t.low = (c.member("minValue") ?? .None).number() ?? 0.0
+                t.high = (c.member("maxValue") ?? .None).number() ?? 0.0
+                t.step = (c.member("minStep") ?? .None).number() ?? 0.0
+                a.at.insert("$aid.${t.iid}", a.traits.len())
+                a.traits.push(move t)
+            }
+        }
+    }
+    a
+}
+fn whole_at(v: Val, key: str) -> i64 { ((v.member(key) ?? .None).number() ?? 0.0).to_i64() }
+
+/// A value as its kind wants it: in its bounds, on its steps.
+fn Trait.fit(t: Trait, v: Val) -> Val {
+    if t.form == "bool" { return .Bool(v.truth()) }
+    if t.form == "string" { return v.clone() }
+    let n = v.number() ?? 0.0
+    if t.step > 0.0 { n = t.step * even(n / t.step) }
+    if t.high > 0.0 { n = std.num.max(t.low, std.num.min(t.high, n)) }
+    if t.form == "float" { .Float(n) } else { .Int(n.to_i64()) }
+}
+/// Rounds to the nearest, a half to the even side.
+fn even(n: f64) -> f64 {
+    let down = std.f64.floor(n)
+    let rest = n - down
+    if rest > 0.5 || rest == 0.5 && down.to_i64() % 2 != 0 { down + 1.0 } else { down }
+}
+
+/// Takes in the state of an entity: its values follow, and those that changed are told.
+pub fn Apple.follow(mut a: Apple, e: Entity) {
+    if e.state == "unavailable" || e.state == "unknown" { return }
+    for i in 0..a.traits.len() {
+        if a.traits[i].entity != e.id { continue }
+        let t = a.traits[i].clone()
+        let new: Val = .None
+        let on = e.state == "on"
+        match (t.sort, t.kind) {
+            ("Fan", "25") => new = .Bool(read_json(e.attrs.lookup("preset_mode") ?? "null").show(time.TimeZone.utc()) == t.mode),
+            (_, "25") => new = .Bool(on),
+            ("Light", "8") => if read_json(e.attrs.lookup("brightness") ?? "null").number() is .Some(n) { let p = even(n / 255.0 * 100.0); new = .Float(if p == 0.0 && on { 1.0 } else { p }) },
+            ("Light", "13") => { let hs = as_list(.Some(read_json(e.attrs.lookup("hs_color") ?? "null"))); if hs.len() == 2 { new = .Float(even(hs[0].number() ?? 0.0)) } },
+            ("Light", "2F") => { let hs = as_list(.Some(read_json(e.attrs.lookup("hs_color") ?? "null"))); if hs.len() == 2 { new = .Float(even(hs[1].number() ?? 0.0)) } },
+            ("Light", "CE") => if read_json(e.attrs.lookup("color_temp_kelvin") ?? "null").number() is .Some(k) { if k > 0.0 { new = .Float(std.f64.floor(1000000.0 / k)) } },
+            ("Fan", "B0") => new = .Bool(on),
+            ("Fan", "28") => { let d = read_json(e.attrs.lookup("direction") ?? "null").show(time.TimeZone.utc()); if d == "forward" || d == "reverse" { new = .Bool(d == "reverse") } },
+            ("Fan", "B6") => if e.attrs.lookup("oscillating") is .Some(o) { if o != "null" { new = .Bool(o == "true") } },
+            ("Fan", "29") => if on { if read_json(e.attrs.lookup("percentage") ?? "null").number() is .Some(p) { new = .Float(if p == 0.0 { std.num.max(1.0, t.step) } else { p }) } },
+            ("WindowCovering", "6D") => if read_json(e.attrs.lookup("current_position") ?? "null").number() is .Some(p) { new = .Float(p) },
+            ("WindowCovering", "7C") => if read_json(e.attrs.lookup("current_position") ?? "null").number() is .Some(p) {
+                // While it moves, only a target it has already passed is replaced.
+                let target = t.value.number() ?? 0.0
+                if e.state == "opening" { if target < p { new = .Int(100) } } else if e.state == "closing" { if target > p { new = .Int(0) } } else { new = .Float(p) }
+            },
+            ("WindowCovering", "72") => new = .Int(match e.state { "opening" => 1, "closing" => 0, _ => 2 }),
+            _ => (),
+        }
+        if new is .None { continue }
+        let v = t.fit(new)
+        if !equals(v, t.value) { a.traits[i].value = v; a.changed.push("${t.aid}.${t.iid}") }
+    }
+}
+
+fn Apple.list(a: Apple, zone: time.TimeZone) -> str {
+    let out: Vec<str> = []
+    for acc in a.accessories {
+        let aid = whole_at(acc, "aid")
+        let services: Vec<str> = []
+        for s in as_list(acc.member("services")) {
+            let some: Vec<str> = []
+            for m in as_members(.Some(s.clone())) {
+                if m.key != "characteristics" { some.push("${quote(m.key)}:${m.value.json(zone)}"); continue }
+                let each: Vec<str> = []
+                for c in as_list(.Some(m.value.clone())) {
+                    let pairs: Vec<str> = []
+                    for p in as_members(.Some(c.clone())) { pairs.push("${quote(p.key)}:${if p.key == "value" { a.traits[a.at.lookup("$aid.${whole_at(c, "iid")}") ?? 0].value.json(zone) } else { p.value.json(zone) }}") }
+                    each.push("{${std.text.join(pairs, ",")}}")
+                }
+                some.push("\"characteristics\":[${std.text.join(each, ",")}]")
+            }
+            services.push("{${std.text.join(some, ",")}}")
+        }
+        out.push("{\"aid\":$aid,\"services\":[${std.text.join(services, ",")}]}")
+    }
+    "{\"accessories\":[${std.text.join(out, ",")}]}"
+}
+
+/// A request to one entity.
+fn ask_home(mut h: Home, entity: str, service: str, more: str) needs { std.sys.Clock, std.sys.Random } {
+    let v = std.json.Value.parse("{\"entity_id\":${quote(entity)}$more}") catch { _ => return }
+    let none = std.json.Value.parse("{}") catch { _ => return }
+    let _ = h.call(entity.split(".")[0], service, v, none, context_id(), "")
+}
+
+/// Does what was written to the values of one service, all at once.
+fn serve_apple(mut h: Home, a: Apple, set: Map<str, Val>, t: Trait) needs { std.sys.Clock, std.sys.Random } {
+    match t.sort {
+        "Switch" | "Outlet" => if set.lookup("25") is .Some(v) { ask_home(mut h, t.entity, if v.truth() { "turn_on" } else { "turn_off" }, "") },
+        "Light" => {
+            let off = set.lookup("25") is .Some(v) && !v.truth() || set.lookup("8") is .Some(b) && b.number() == .Some(0.0)
+            if off { return ask_home(mut h, t.entity, "turn_off", "") }
+            let more = ""
+            if set.lookup("CE") is .Some(m) { more = "$more,\"color_temp_kelvin\":${(1000000.0 / std.num.max(m.number() ?? 250.0, 1.0)).to_i64()}" }
+            else if set.lookup("13") is .Some(_) || set.lookup("2F") is .Some(_) {
+                let hue = 0.0
+                let sat = 0.0
+                for x in a.traits { if x.aid == t.aid && x.service == t.service { if x.kind == "13" { hue = x.value.number() ?? 0.0 }; if x.kind == "2F" { sat = x.value.number() ?? 0.0 } } }
+                more = "$more,\"hs_color\":[$hue,$sat]"
+            }
+            if set.lookup("8") is .Some(b) { more = "$more,\"brightness_pct\":${(b.number() ?? 100.0).to_i64()}" }
+            ask_home(mut h, t.entity, "turn_on", more)
+        },
+        "Fan" => {
+            if !t.mode.is_empty() {
+                if set.lookup("25") is .Some(v) { if v.truth() { ask_home(mut h, t.entity, "set_preset_mode", ",\"preset_mode\":${quote(t.mode)}") } else { ask_home(mut h, t.entity, "turn_on", "") } }
+                return
+            }
+            if set.lookup("B0") is .Some(v) {
+                if !v.truth() { return ask_home(mut h, t.entity, "turn_off", "") }
+                // The speed turns it on by itself.
+                if set.lookup("29") is .None { ask_home(mut h, t.entity, "turn_on", "") }
+            }
+            if set.lookup("B6") is .Some(v) { ask_home(mut h, t.entity, "oscillate", ",\"oscillating\":${v.number() == .Some(1.0)}") }
+            if set.lookup("28") is .Some(v) { ask_home(mut h, t.entity, "set_direction", ",\"direction\":\"${if v.number() == .Some(1.0) { "reverse" } else { "forward" }}\"") }
+            if set.lookup("29") is .Some(v) { ask_home(mut h, t.entity, "set_percentage", ",\"percentage\":${v.number() ?? 0.0}") }
+        },
+        "WindowCovering" => {
+            if set.lookup("6F") is .Some(v) { if v.truth() { ask_home(mut h, t.entity, "stop_cover", "") } }
+            if set.lookup("7C") is .Some(v) { ask_home(mut h, t.entity, "set_cover_position", ",\"position\":${(v.number() ?? 0.0).to_i64()}") }
+        },
+        _ => (),
+    }
+}
+
+// ---- the conversation ----
+
+fn say(mut out: Vec<u8>, status: str, kind: str, body: [u8]) {
+    add_all(mut out, std.bytes.of_str("HTTP/1.1 $status\r\n"))
+    if body.len() > 0 { add_all(mut out, std.bytes.of_str("Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n")) }
+    add_all(mut out, std.bytes.of_str("\r\n"))
+    add_all(mut out, body)
+}
+fn say_tlv(mut out: Vec<u8>, parts: Vec<(u8, Vec<u8>)>) { say(mut out, "200 OK", "application/pairing+tlv8", tlv(parts)) }
+fn say_json(mut out: Vec<u8>, status: str, body: str) { say(mut out, status, "application/hap+json", std.bytes.of_str(body)) }
+/// 2: not who they say. 6: already paired. 7: too many tries.
+fn decline(mut out: Vec<u8>, step: u8, why: u8) { say_tlv(mut out, [(6u8, [step]), (7u8, [why])]) }
+
+/// Sends in blocks of at most 1024 bytes, each sealed under the next number.
+fn Parley.send(mut p: Parley, mut out: std.bytes.Bytes, what: [u8]) {
+    if !p.sealed { out.push_bytes(what); return }
+    let at: u64 = 0
+    while at < what.len() {
+        let n = std.num.min(1024, what.len() - at)
+        let size: [u8; 2] = [(n & 255).to_u8(), (n >> 8).to_u8()]
+        out.push_bytes(size[..])
+        out.push_bytes(enclose(p.out_key, counted_nonce(p.out_count), size[..], what[at..at + n]))
+        p.out_count += 1
+        at += n
+    }
+}
+/// Opens what came; false when it was not sealed by who we talk to.
+fn Parley.receive(mut p: Parley, mut rx: std.bytes.Bytes) -> bool {
+    if !p.sealed { let all = rx.len(); p.plain.push_bytes(copy(rx, 0, all)); rx.consume(all); return true }
+    while rx.len() >= 18 {
+        let n = rx.byte(0).to_u64() + rx.byte(1).to_u64() * 256
+        if rx.len() < n + 18 { return true }
+        let size: [u8; 2] = [rx.byte(0), rx.byte(1)]
+        let .Some(opened) = unseal(p.in_key, counted_nonce(p.in_count), size[..], copy(rx, 2, n + 18)) else { return false }
+        p.in_count += 1
+        p.plain.push_bytes(opened)
+        rx.consume(n + 18)
+    }
+    true
+}
+
+fn Apple.guest(a: Apple, id: str) -> Option<Guest> { for g in a.bridge.clients { if std.text.eq_ignore_ascii_case(g.id, id) { return .Some(g.clone()) } }; .None }
+fn Apple.welcome(mut a: Apple, id: str, key: [u8], admin: bool) {
+    a.bridge.clients.retain({ g => !std.text.eq_ignore_ascii_case(g.id, id) })
+    a.bridge.clients.push(Guest { id: id.clone(), key: std.enc.hex_str(key), admin })
+    a.unsaved = true
+}
+fn Apple.seed(a: Apple) -> [u8; 32] { key32(std.enc.hex_decode_vec(a.bridge.seed) ?? []) }
+
+fn verified(key: [u8], message: [u8], signature: [u8]) -> bool { key.len() == 32 && std.crypto.ed25519_verify_bytes(key32(key), message, signature) is .Valid }
+
+/// Everything that asks who is there, in clear, before the rest is sealed.
+fn Apple.verify(mut a: Apple, mut p: Parley, body: [u8], mut out: Vec<u8>) needs { std.sys.Random } {
+    let got = read_tlv(body)
+    let step = got.lookup(6) ?? []
+    if a.bridge.clients.is_empty() || step.is_empty() { return decline(mut out, 2, 2) }
+    if step[0] == 1 {
+        let theirs = (got.lookup(3) ?? []).clone()
+        if theirs.len() != 32 { return decline(mut out, 2, 2) }
+        let secret = key32(std.sys.Random.bytes(32) catch { _ => return decline(mut out, 2, 2) })
+        let mine = std.crypto.x25519_public(secret)[..].to_vec()
+        let shared = std.crypto.x25519_shared(secret, key32(theirs)) catch { _ => return decline(mut out, 2, 2) }
+        p.shared = shared[..].to_vec()
+        p.early = derive(p.shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")
+        let about = mine.clone()
+        add_all(mut about, std.bytes.of_str(a.bridge.mac))
+        add_all(mut about, theirs)
+        let proof = std.crypto.ed25519_sign_bytes(a.seed(), about)[..].to_vec()
+        let box = enclose(p.early, named_nonce("PV-Msg02"), [], tlv([(1u8, ascii(a.bridge.mac)), (10u8, proof)]))
+        p.mine = mine.clone()
+        p.theirs = theirs
+        return say_tlv(mut out, [(6u8, [2u8]), (5u8, box), (3u8, mine)])
+    }
+    if step[0] != 3 || p.early.is_empty() { return decline(mut out, 4, 2) }
+    let .Some(opened) = unseal(p.early, named_nonce("PV-Msg03"), [], got.lookup(5) ?? []) else { return decline(mut out, 4, 2) }
+    let inner = read_tlv(opened)
+    let id = std.text.from_utf8_lossy(inner.lookup(1) ?? [])
+    let .Some(g) = a.guest(id) else { return decline(mut out, 4, 2) }
+    let about = p.theirs.clone()
+    add_all(mut about, std.bytes.of_str(id))
+    add_all(mut about, p.mine)
+    if !verified(std.enc.hex_decode_vec(g.key) ?? [], about, inner.lookup(10) ?? []) { return decline(mut out, 4, 2) }
+    p.id = g.id.clone()
+    p.admin = g.admin
+    p.out_key = derive(p.shared, "Control-Salt", "Control-Read-Encryption-Key")
+    p.in_key = derive(p.shared, "Control-Salt", "Control-Write-Encryption-Key")
+    p.early = []
+    say_tlv(mut out, [(6u8, [4u8])])
+}
+
+fn Apple.pair(mut a: Apple, mut p: Parley, body: [u8], mut out: Vec<u8>) needs { std.sys.Random, std.sys.Clock } {
+    if a.locked > seconds() { return decline(mut out, 2, 7) }
+    if !a.bridge.clients.is_empty() { return decline(mut out, 2, 6) }
+    let got = read_tlv(body)
+    let step = got.lookup(6) ?? []
+    if step.is_empty() { return decline(mut out, 2, 2) }
+    match step[0] {
+        1 => {
+            let s = srp_start(a.bridge.pin, std.sys.Random.bytes(16) catch { _ => return decline(mut out, 2, 2) }, std.sys.Random.bytes(32) catch { _ => return decline(mut out, 2, 2) })
+            say_tlv(mut out, [(6u8, [2u8]), (2u8, s.salt.clone()), (3u8, s.public.clone())])
+            p.srp = .Some(move s)
+        },
+        3 => {
+            let .Some(s) = std.mem.replace(mut p.srp, .None) else { return decline(mut out, 4, 2) }
+            let .Some(back) = s.meet(got.lookup(3) ?? [], got.lookup(4) ?? []) else {
+                // Each wrong code is a guess.
+                a.failures += 1
+                if a.failures >= 10 { a.failures = 0; a.locked = seconds() + 600 }
+                return decline(mut out, 4, 2)
+            }
+            p.srp = .Some(move s)
+            say_tlv(mut out, [(6u8, [4u8]), (4u8, back)])
+        },
+        5 => {
+            let .Some(s) = std.mem.replace(mut p.srp, .None) else { return decline(mut out, 6, 2) }
+            if s.key.is_empty() { return decline(mut out, 6, 2) }
+            let key = derive(s.key, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")
+            let .Some(opened) = unseal(key, named_nonce("PS-Msg05"), [], got.lookup(5) ?? []) else { return decline(mut out, 6, 2) }
+            let inner = read_tlv(opened)
+            let id = (inner.lookup(1) ?? []).clone()
+            let theirs = (inner.lookup(3) ?? []).clone()
+            let about = derive(s.key, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")
+            add_all(mut about, id)
+            add_all(mut about, theirs)
+            if !verified(theirs, about, inner.lookup(10) ?? []) { return decline(mut out, 6, 2) }
+            let mine = std.crypto.ed25519_public(a.seed())[..].to_vec()
+            let signed = derive(s.key, "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info")
+            add_all(mut signed, std.bytes.of_str(a.bridge.mac))
+            add_all(mut signed, mine)
+            let proof = std.crypto.ed25519_sign_bytes(a.seed(), signed)[..].to_vec()
+            a.failures = 0
+            a.welcome(std.text.from_utf8_lossy(id), theirs, true)
+            say_tlv(mut out, [(6u8, [6u8]), (5u8, enclose(key, named_nonce("PS-Msg06"), [], tlv([(1u8, ascii(a.bridge.mac)), (3u8, mine), (10u8, proof)])))])
+        },
+        _ => decline(mut out, 2, 2),
+    }
+}
+
+fn Apple.pairings(mut a: Apple, p: Parley, body: [u8], mut out: Vec<u8>) {
+    if !p.sealed || !p.admin { return decline(mut out, 2, 2) }
+    let got = read_tlv(body)
+    let asked = got.lookup(0) ?? []
+    let id = std.text.from_utf8_lossy(got.lookup(1) ?? [])
+    match if asked.is_empty() { 0 } else { asked[0] } {
+        3 => { let r = got.lookup(11) ?? []; a.welcome(id, got.lookup(3) ?? [], !r.is_empty() && r[0] == 1); say_tlv(mut out, [(6u8, [2u8])]) },
+        4 => {
+            a.bridge.clients.retain({ g => !std.text.eq_ignore_ascii_case(g.id, id) })
+            // Without anyone who may decide, nobody is left.
+            let some = false
+            for g in a.bridge.clients { if g.admin { some = true } }
+            if !some { a.bridge.clients = [] }
+            a.unsaved = true
+            say_tlv(mut out, [(6u8, [2u8])])
+        },
+        5 => {
+            let parts: Vec<(u8, Vec<u8>)> = [(6u8, [2u8])]
+            for i in 0..a.bridge.clients.len() {
+                let g = a.bridge.clients[i].clone()
+                if i > 0 { parts.push((255u8, [])) }
+                parts.push((1u8, ascii(g.id)))
+                parts.push((3u8, std.enc.hex_decode_vec(g.key) ?? []))
+                parts.push((11u8, [if g.admin { 1u8 } else { 0u8 }]))
+            }
+            say_tlv(mut out, parts)
+        },
+        _ => decline(mut out, 2, 2),
+    }
+}
+
+/// What others that watch must hear of a write: (path, who wrote it).
+pub struct Echo { path: str, fd: i32 }
+
+fn Apple.write(mut a: Apple, mut h: Home, mut p: Parley, body: str, mut echoes: Vec<Echo>, mut out: Vec<u8>) needs { std.sys.Clock, std.sys.Random } {
+    let results: Vec<str> = []
+    let bad = false
+    let sets: Vec<(str, Trait, Map<str, Val>)> = []
+    for q in as_list(read_json(body).member("characteristics")) {
+        let path = "${whole_at(q, "aid")}.${whole_at(q, "iid")}"
+        let found = a.at.lookup(path)
+        if q.member("ev") is .Some(ev) { if ev.truth() { if !p.watched.contains(path) { p.watched.push(path.clone()) } } else { p.watched.retain({ x => x != path }) } }
+        let .Some(v) = q.member("value") else { continue }
+        let .Some(i) = found else { continue }
+        let t = a.traits[i].clone()
+        let gone = !t.entity.is_empty() && h.entity(t.entity) is .None
+        results.push("{\"aid\":${t.aid},\"iid\":${t.iid},\"status\":${if gone { bad = true; -70402i64 } else { 0i64 }}}")
+        if gone || t.entity.is_empty() { continue }
+        let new = t.fit(v)
+        if !equals(new, t.value) && t.kind != "6F" { a.traits[i].value = new.clone(); echoes.push(Echo { path: path.clone(), fd: p.fd }) }
+        let key = "${t.aid}.${t.service}"
+        let known = false
+        for s in mut sets { if s.0 == key { s.2.insert(t.kind.clone(), new.clone()); known = true } }
+        if !known { let m: Map<str, Val> = Map.new(); m.insert(t.kind.clone(), new); sets.push((key, t.clone(), m)) }
+    }
+    for s in sets { serve_apple(mut h, a, s.2, s.1) }
+    if bad { say_json(mut out, "207 Multi-Status", "{\"characteristics\":[${std.text.join(results, ",")}]}") } else { say(mut out, "204 No Content", "", []) }
+}
+
+fn Apple.read(a: Apple, h: Home, query: str, mut out: Vec<u8>) {
+    let some: Vec<(str, bool)> = []
+    let bad = false
+    for path in (pair(query, "id") ?? "").split(",") {
+        let two = path.split(".")
+        if two.len() != 2 { continue }
+        let there = false
+        let value = ""
+        if a.at.lookup(path) is .Some(i) {
+            let t = a.traits[i].clone()
+            there = if t.entity.is_empty() { true } else { match h.entity(t.entity) { .Some(e) => e.state != "unavailable", .None => false } }
+            value = t.value.json(h.zone)
+        }
+        if !there { bad = true }
+        some.push(("{\"aid\":${std.num.parse_i64(two[0]) ?? 0},\"iid\":${std.num.parse_i64(two[1]) ?? 0}${if there { ",\"value\":$value" } else { "" }}", there))
+    }
+    let each: Vec<str> = []
+    for s in some { each.push("${s.0}${if !bad { "" } else if s.1 { ",\"status\":0" } else { ",\"status\":-70402" }}}") }
+    say_json(mut out, if bad { "207 Multi-Status" } else { "200 OK" }, "{\"characteristics\":[${std.text.join(each, ",")}]}")
+}
+
+/// Answers every whole request received; false when the connection must end.
+pub fn Apple.digest(mut a: Apple, mut h: Home, mut p: Parley, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut echoes: Vec<Echo>) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if !p.receive(mut rx) { return false }
+    while true {
+        match parse_request(p.plain) {
+            .More => return true,
+            .Bad => return false,
+            .Got { request, used } => {
+                let size = std.num.parse_u64(header(request.head, "content-length")) ?? 0
+                let body = copy(p.plain, used - size, used)
+                p.plain.consume(used)
+                let out: Vec<u8> = []
+                let opens = false
+                match (request.method, request.path) {
+                    ("POST", "/pair-setup") => a.pair(mut p, body, mut out),
+                    ("POST", "/pair-verify") => { a.verify(mut p, body, mut out); opens = !p.sealed && !p.id.is_empty() },
+                    ("POST", "/pairings") => a.pairings(p, body, mut out),
+                    ("POST", "/identify") => say(mut out, "204 No Content", "", []),
+                    _ => if !p.sealed { say_json(mut out, "401 Unauthorized", "{\"status\":-70401}") } else { match (request.method, request.path) {
+                        ("GET", "/accessories") => say_json(mut out, "200 OK", a.list(h.zone)),
+                        ("GET", "/characteristics") => a.read(h, request.query, mut out),
+                        ("PUT", "/characteristics") => a.write(mut h, mut p, request.body, mut echoes, mut out),
+                        ("PUT", "/prepare") => say_json(mut out, "200 OK", "{\"status\":0}"),
+                        _ => say(mut out, "404 Not Found", "", []),
+                    } },
+                }
+                p.send(mut tx, out)
+                if opens { p.sealed = true }
+                // Whoever was removed has nothing more to ask.
+                if p.sealed && a.guest(p.id) is .None { return false }
+            },
+        }
+    }
+    true
+}
+
+/// Tells a connection the values it watches that changed.
+pub fn Apple.tell(a: Apple, h: Home, mut p: Parley, paths: Vec<str>, mut tx: std.bytes.Bytes) {
+    let each: Vec<str> = []
+    for path in paths { if p.watched.contains(path) { if a.at.lookup(path) is .Some(i) { let t = a.traits[i].clone(); each.push("{\"aid\":${t.aid},\"iid\":${t.iid},\"value\":${t.value.json(h.zone)}}") } } }
+    if each.is_empty() || !p.sealed { return }
+    let body = "{\"characteristics\":[${std.text.join(each, ",")}]}"
+    p.send(mut tx, std.bytes.of_str("EVENT/1.0 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+}
