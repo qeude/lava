@@ -43,7 +43,7 @@ random commands and templates each minute. It must still answer at the end.
 - `tools/try.sh`: runs a fresh server and drives it.
 - `tools/takeover.sh DIR [--trial]`: reads a house from Home Assistant into a private folder. It knows the devices listed above. A trial gives no order.
 - `ref/whole.sh DIR`: runs that trial and compares every entity with the real one.
-- `tools/switch.sh go|back|state`: gives the house to Lava, or back.
+- `tools/switch.sh go|state`: gives the house to Lava. Home Assistant is stopped, not removed.
 - `tools/matter.sh pair CODE | list | remove NODE`: Matter devices, on the machine where matterjs-server runs.
 - `tools/house.env.example`: the settings of these scripts.
 - `deploy/lava.service`: the service, on Home Assistant's own port.
