@@ -1,6 +1,7 @@
 // Takes from a running Home Assistant (with its `demo` integration) what is data, not program: the page, the texts,
 // the icons, the descriptions of services. Usage: node tools/release.mjs BASE TOKENFILE FRONTEND WEB RELEASE
 // FRONTEND is the hass_frontend folder of the same version. Rerun it for each version of Home Assistant followed.
+import { dress } from './dress.mjs';
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process'; import { fileURLToPath } from 'node:url';
 const [B, T, F, W, R] = process.argv.slice(2);
 const refresh_token = JSON.parse(fs.readFileSync(T)).refresh_token;
@@ -38,6 +39,7 @@ fs.cpSync(F, W, { recursive: true, filter: x => !/\.(gz|map|py|pyc|typed)$|LICEN
 // What Lava adds to the page.
 const page = fs.readFileSync(W + '/index.html', 'utf8'); if (!page.includes('/lava.js')) fs.writeFileSync(W + '/index.html', page.replace('</body>', '<script type="module" src="/lava.js"></script></body>'));
 fs.copyFileSync(new URL('../page/lava.js', import.meta.url), W + '/lava.js');
+dress(W);
 // The authority that signs the Freebox's certificate.
 fs.copyFileSync(new URL('../page/freebox.pem', import.meta.url), R + '/freebox.pem');
 // Who may vouch for the makers of Matter devices, and their names.

@@ -1,3 +1,5 @@
+<img src="page/icon/icon-192.png" width="96" alt="">
+
 # Lava
 
 A small home server that takes the place of Home Assistant in one house, written in [Blood](https://blood-lang.org).
@@ -36,7 +38,7 @@ random commands and templates each minute. It must still answer at the end.
 ## Where things are
 
 - `src/`: the server. `src/main.blood` says how to run it.
-- `page/`: what is added to the official interface, and the backup script.
+- `page/`: what is added to the official interface (with its icon), and the backup script.
 - `tools/build.sh`: tests, then builds for x86-64 and for a Raspberry Pi. It needs Blood 0.0.25, clang and lld.
 - `tools/release.mjs`: takes the official interface (`web/`) and its texts and icons (`release/`) from a Home Assistant of the version followed. They are
   not in this repository.

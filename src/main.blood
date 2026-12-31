@@ -205,7 +205,8 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
     if path.starts_with("/local/") { return send_file("${server.home.dir}/www", request, path[6..].clone(), true, mut c.outbox) }
     // A page of the interface draws itself; anything with an extension is a file we don't have.
     if path.contains(".") { return missing(mut c.outbox) }
-    send_file(server.web, request, "/index.html", false, mut c.outbox)
+    let page = std.sys.Fs.read_text("${server.web}/index.html") catch { _ => return missing(mut c.outbox) }
+    answer(mut c.outbox, "200 OK", "text/html; charset=utf-8", "Cache-Control: no-cache\r\n", std.bytes.of_str(page.replace("</head>", "${server.home.cards_ahead()}</head>")))
 }
 
 // ---- connections ----

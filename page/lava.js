@@ -64,6 +64,10 @@ act('#edit', () => location.assign(location.pathname + '?edit=1'));
 act('#app', () => hass().auth.external.fireMessage({ type: 'config_screen/show' }));
 act('#out', () => tell(root(), 'hass-logout'));
 
+// The interface ends the title of each page with its own name.
+const named = () => { const t = document.title.replace(/Home Assistant$/, 'Lava'); if (t !== document.title) document.title = t; };
+new MutationObserver(named).observe(document.querySelector('title'), { childList: true });
+
 async function start() {
   while (!hass()?.user || !hass().panels) await new Promise((r) => setTimeout(r, 50));
   document.body.append(box); draw();

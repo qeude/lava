@@ -1,0 +1,56 @@
+namespace lava
+
+// The house's own cards, asked for along with the page. Left alone, the interface only looks for them once it is signed in, one level of files after the other.
+
+/// The files that the module at `url` loads itself, as it writes them: from "./other.js?v=2".
+pub fn loaded_by(url: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let base = std.text.rsplit_once(url.split("?")[0], "/") catch { _ => return out }
+    let parts = text.split("from")
+    for i in 1..parts.len() {
+        let rest = parts[i].trim()
+        for q in ["\"", "'"] {
+            if !rest.starts_with("$q./") { continue }
+            let tail = rest[3..].clone()
+            let names = tail.split(q)
+            let name = names[0].clone()
+            let full = "${base.before}/$name"
+            if names.len() > 1 && !name.is_empty() && plain_address(full) && !out.contains(full) { out.push(full) }
+        }
+    }
+    out
+}
+
+/// An address of the house's cards that can be written in a page as it is.
+pub fn plain_address(url: str) -> bool {
+    if !url.starts_with("/local/") || url.contains("..") { return false }
+    for c in url.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || [0x2fu32, 0x2e, 0x5f, 0x2d, 0x3f, 0x3d, 0x26, 0x25, 0x7e].any { k => k == c }) { return false } }
+    true
+}
+
+/// The lines that make the browser fetch every card at once.
+pub fn Home.cards_ahead(h: Home) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for r in as_list(.Some(read_json(h.file("results/lovelace.resources.json", "[]")))) {
+        let url = word_at(r, "url")
+        if word_at(r, "type") == "module" && plain_address(url) && !all.contains(url) { all.push(url) }
+    }
+    let out = ""
+    let i = 0
+    while i < all.len() && i < 40 {
+        let url = all[i].clone()
+        i += 1
+        let body = std.sys.Fs.read_regular_bounded("${h.dir}/www${url.split("?")[0][6..]}", 4194304) catch { _ => continue }
+        out.push("<link rel=\"modulepreload\" href=\"$url\">")
+        // What a module loads is written at its top.
+        let top = body.view_of()[..if body.len() < 4096 { body.len() } else { 4096 }]
+        for more in loaded_by(url, std.text.from_utf8_lossy(top)) { if !all.contains(more) { all.push(more.clone()) } }
+    }
+    out
+}
+
+test "what a card loads" {
+    assert loaded_by("/local/a/card.js?v=1", "import { x } from \"./core.js?v=2\";import{y}from'./chunks/z.js';import q from \"lit\"; from \"./../up.js\"") == ["/local/a/core.js?v=2", "/local/a/chunks/z.js"]
+    assert loaded_by("/local/a/card.js", "from \"./a\\\"><script>.js\" from \"./é.js\" from \"./").len() == 0
+    assert plain_address("/local/a.js?hacstag=1&v=2") && !plain_address("/local/\"x.js") && !plain_address("https://x/a.js") && !plain_address("/local/../state.json")
+}
