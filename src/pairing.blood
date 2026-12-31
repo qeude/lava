@@ -1,0 +1,241 @@
+/// Pairing a Matter device: finding the one with this code, making sure of what it is, giving it papers of the house, and meeting it again with them.
+/// Bluetooth is not spoken: the device must already be on the network, by its cable, its maker's app or a phone.
+namespace lava
+
+/// How long a device is looked for, and how long all the rest may take.
+const LOOKING: u64 = 60
+const PAIRING: u64 = 150
+
+/// Begins to look for a device.
+fn Hub.seek(mut h: Hub, ask: u64, s: Step, now: u64) {
+    let c = Newcomer { ask, pin: 0, family: "_matterc._udp.local", until: now + LOOKING * SECOND }
+    match s {
+        .Pair { code } => {
+            let .Some(x) = code_of(code) else { h.said.push(.Refused { ask, why: "this is not a pairing code" }); return }
+            c.pin = x.pin
+            c.family = "_${if x.long { "L" } else { "S" }}${x.mark}._sub._matterc._udp.local"
+        },
+        .PairAt { pin, ip } => { if !good_pin(pin) { h.said.push(.Refused { ask, why: "this is not a pairing code" }); return }; c.pin = pin; c.ip = ip.clone() },
+        _ => return,
+    }
+    // What was heard long ago is no longer true.
+    h.ears.spots = Map.new()
+    h.newcomer = .Some(c)
+    h.pause = 0
+    h.call = now
+}
+/// Tries the devices heard of, one after the other, until one takes the code.
+fn Hub.pair_found(mut h: Hub, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.newcomer.clone() else { return }
+    if c.stage != 0 { return }
+    for s in h.ears.spots.lookup(std.text.ascii_lower_str(c.family)) ?? [] {
+        if c.tried.contains(s) { continue }
+        let spots = h.ears.where_is(s)
+        if spots.is_empty() { h.call = now; continue }
+        if !c.ip.is_empty() && !spots.any({ a => a.ip().text() == c.ip.split("%")[0] }) && ip_of(c.ip.split("%")[0]) is .Some(_) { continue }
+        c.name = s.clone()
+        c.spots = spots
+        c.turn = 0
+        h.newcomer = .Some(c)
+        h.pair_knock(now)
+        return
+    }
+}
+fn Hub.pair_knock(mut h: Hub, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.newcomer.clone() else { return }
+    let p = Pase { pin: c.pin, mine: h.mail.free_bond([]), random: h.dice(32), secret: new_key() ?? [] }
+    let .Say { code, body } = p.begin() else { return }
+    c.chat = h.mail.chat(0, c.spots[c.turn], (h.ears.paces.lookup(c.name) ?? (500, 300)).0)
+    h.mail.say(c.chat, DOOR, code, body, true, now)
+    c.pase = .Some(p)
+    c.stage = 1
+    c.until = now + LOOKING * SECOND
+    h.newcomer = .Some(c)
+}
+/// This one is not it, or not there.
+fn Hub.pair_missed(mut h: Hub, why: str, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.newcomer.clone() else { return }
+    h.mail.close(c.chat, now)
+    c.turn += 1
+    if c.turn < c.spots.len() && why == "it does not answer" { h.newcomer = .Some(c); h.pair_knock(now); return }
+    c.tried.push(c.name.clone())
+    c.why = "the device found was not paired: $why"
+    c.stage = 0
+    c.until = now + 10 * SECOND
+    let _ = h.ears.hosts.remove(c.name)
+    h.newcomer = .Some(c)
+    h.pair_found(now)
+}
+fn Hub.pair_heard(mut h: Hub, l: Letter, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.newcomer.clone() else { return }
+    let .Some(p) = c.pase.clone() else { return }
+    let turn = p.heard(l.code, l.body)
+    c.pase = .Some(p)
+    match turn {
+        .Say { code, body } => { h.newcomer = .Some(c); h.mail.say(l.chat, DOOR, code, body, true, now) },
+        .Shut { why } => { h.newcomer = .Some(c); h.pair_missed(why, now) },
+        .Wait => h.newcomer = .Some(c),
+        .Open { at } => {
+            h.mail.close(l.chat, now)
+            h.mail.bonds.push(Bond { mine: at.mine, theirs: at.theirs, hide: Aes.new(at.ours), show: Aes.new(at.others), node: 0, to: c.spots[c.turn], idle: at.idle, active: at.active, count: (h.mail.roll() & 0x0fffffff).to_u32(), heard: now })
+            c.bond = at.mine
+            c.proof = at.proof.clone()
+            c.pase = .None
+            c.chat = 0
+            c.stage = 2
+            c.until = now + PAIRING * SECOND
+            h.newcomer = .Some(c)
+            // How many houses it knows, who made it, and how it is linked.
+            h.ask(at.mine, .Pair, 2, read_body(["0/62/2", "0/62/3", "0/40/2", "0/40/4", "0/48/1", "0/48/3", "*/49/65532"]), false, now)
+        },
+    }
+}
+fn Hub.pair_tell(mut h: Hub, stage: u64, cluster: u64, command: u64, fields: Vec<(i64, Val)>, now: u64) {
+    let .Some(c) = h.newcomer.clone() else { return }
+    c.stage = stage
+    let bond = c.bond
+    h.newcomer = .Some(c)
+    h.ask(bond, .Pair, 8, invoke_body(0, cluster, command, fields, false), false, now)
+}
+fn field_bytes(f: Fruit, tag: i64) -> Vec<u8> { if f is .Fields { b, at } { bytes_in(b, at, tag) ?? [] } else { [] } }
+fn field_number(f: Fruit, tag: i64) -> u64 { if f is .Fields { b, at } { uint_in(b, at, tag) ?? 65535 } else { 65535 } }
+fn field_words(f: Fruit, tag: i64) -> str { if f is .Fields { b, at } { if under(b, at, tag) is .Some(x) { if val_of(b, x, 0) is .Text(s) { return ": $s" } } }; "" }
+/// The maker's number written in one of its certificates.
+fn maker_in(paper: [u8]) -> Option<u64> {
+    let mark = unhex("060a2b0601040182a27c02010c04")
+    let at: u64 = 0
+    while at + mark.len() + 4 <= paper.len {
+        if paper[at..at + mark.len()].to_vec() == mark { return .Some(std.num.parse_u64_radix(std.text.from_utf8_lossy(paper[at + mark.len()..at + mark.len() + 4].to_vec()), 16) ?? 0) }
+        at += 1
+    }
+    .None
+}
+/// Is this maker's certificate signed by one of the authorities that Matter recognises? `makers`: their marks and their keys.
+fn known_maker(maker: [u8], makers: str) -> bool {
+    let .Some(d) = deed_of(maker) else { return false }
+    let words = std.enc.hex_str(maker)
+    for l in makers.lines() { let w = l.split(" "); if w.len() == 2 && w[0].len() == 40 && words.contains(w[0]) && signed_p256(unhex("04${w[1]}"), d.body, d.seal) { return true } }
+    false
+}
+
+/// The device answered: what comes next. Each step is one question.
+fn Hub.pair_on(mut h: Hub, f: Fruit, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.newcomer.clone() else { return }
+    if f is .Silence { h.pair_failed("the device stopped answering", now); return }
+    if f is .Bad { status } { if c.stage != 13 { h.pair_failed("${status_words(status)}, at step ${c.stage}", now); return } }
+    match c.stage {
+        2 => {
+            let .Values { all } = f else { return }
+            let houses = bits(all.lookup("0/62/3") ?? .None)
+            if houses > 0 && houses >= bits(all.lookup("0/62/2") ?? .None) { h.pair_failed("the device already belongs to as many houses as it can: remove it from one of them", now); return }
+            c.maker = bits(all.lookup("0/40/2") ?? .None).to_u64()
+            c.product = bits(all.lookup("0/40/4") ?? .None).to_u64()
+            c.place = bits(all.lookup("0/48/3") ?? .None).to_u64()
+            // Wi-Fi or Thread: it wants to know where it is.
+            c.radio = all.keys().any({ x => x.ends_with("/49/65532") && bits(all.lookup(x) ?? .None) & 3 != 0 })
+            let most = bits((all.lookup("0/48/1") ?? .None).member("1") ?? .None)
+            h.newcomer = .Some(c)
+            h.pair_tell(3, 48, 0, [(0, .Int(if most > 0 && most < 120 { most } else { 120 })), (1, .Int(1))], now)
+        },
+        3 | 4 => {
+            if field_number(f, 0) != 0 { h.pair_failed("the device is not ready to be paired${field_words(f, 1)}", now); return }
+            if c.stage == 3 && c.radio { h.ask_place(c, now) } else { h.pair_tell(5, 62, 2, [(0, .Int(1))], now) }
+        },
+        5 => {
+            c.dac = field_bytes(f, 0)
+            h.newcomer = .Some(c)
+            h.pair_tell(6, 62, 2, [(0, .Int(2))], now)
+        },
+        6 => {
+            let maker = field_bytes(f, 0)
+            let .Some(key) = maker_key(c.dac, maker) else { h.pair_failed("the device can't show who made it", now); return }
+            let sound = known_maker(maker, h.makers) && maker_in(c.dac) == .Some(c.maker)
+            if !sound && !h.lab { h.pair_failed("the device is not certified, or its maker is not known: to pair it all the same, set \"any_maker\": true for matter in devices.json", now); return }
+            c.key = key
+            c.nonce = h.dice(32)
+            let nonce = c.nonce.clone()
+            h.newcomer = .Some(c)
+            h.pair_tell(7, 62, 0, [(0, as_bytes(nonce))], now)
+        },
+        7 | 8 => {
+            // It signs with its maker's key something only this session knows.
+            let (told, seal) = (field_bytes(f, 0), field_bytes(f, 1))
+            let .Some(r) = root_of(told) else { h.pair_failed("the device can't show who made it", now); return }
+            if bytes_in(told, r, 2) != .Some(c.nonce.clone()) || !signed_p256(c.key, joined([told.clone(), c.proof.clone()]), seal) { h.pair_failed("the device can't show who made it", now); return }
+            if c.stage == 7 {
+                c.nonce = h.dice(32)
+                let nonce = c.nonce.clone()
+                h.newcomer = .Some(c)
+                h.pair_tell(8, 62, 4, [(0, as_bytes(nonce))], now)
+                return
+            }
+            let .Some(point) = key_requested(bytes_in(told, r, 1) ?? []) else { h.pair_failed("the device asks for papers it can't use", now); return }
+            c.key = point
+            h.newcomer = .Some(c)
+            h.pair_tell(9, 62, 11, [(0, as_bytes(h.realm.root_paper))], now)
+        },
+        9 => {
+            // Its number is kept before it is given: it must never serve twice.
+            c.id = h.vault.next
+            h.vault.next += 1
+            h.dirty = true
+            let paper = h.realm.paper_for(c.key, c.id)
+            h.newcomer = .Some(c)
+            h.pair_tell(10, 62, 6, [(0, as_bytes(paper)), (2, as_bytes(h.realm.shared)), (3, .Int(SELF_NODE.to_i64())), (4, .Int(65521))], now)
+        },
+        10 => {
+            let status = field_number(f, 0)
+            if status != 0 { h.pair_failed(match status { 5 => "the device already belongs to as many houses as it can: remove it from one of them", 9 => "the device already belongs to this house", _ => "the device refuses its papers (status $status)${field_words(f, 2)}" }, now); return }
+            c.index = field_number(f, 1)
+            c.stage = 11
+            let p = Peer { id: c.id, new: true, spots: [c.spots[c.turn]] }
+            h.vault.nodes.push(Tenant { id: c.id })
+            h.dirty = true
+            h.peers.push(p)
+            h.newcomer = .Some(c)
+            h.pause = 0
+            h.call = now
+            h.knock(h.peers.len() - 1, now)
+        },
+        12 => {
+            if field_number(f, 0) != 0 { h.pair_failed("the device did not finish${field_words(f, 1)}", now); return }
+            h.pair_tell(13, 62, 9, [(0, .Tuple([.Text(h.label.clone())]))], now)
+        },
+        13 => {
+            // A name it refuses changes nothing else.
+            let (id, old) = (c.id, c.bond)
+            h.newcomer = .None
+            h.pause = 0
+            let .Some(k) = h.peer_at(id) else { return }
+            let _ = old
+            h.peers[k].new = false
+            h.peers[k].late = now + 60 * SECOND
+            h.peers[k].looks.push(c.ask)
+            h.fill(k, now)
+        },
+        _ => (),
+    }
+}
+/// Indoors, outdoors or either, as it can; no country, since nobody asks.
+fn Hub.ask_place(mut h: Hub, c: Newcomer, now: u64) { h.pair_tell(4, 48, 2, [(0, .Int(c.place.to_i64())), (1, .Tuple([.Text("XX")])), (2, .Int(2))], now) }
+
+/// It came back with its papers: all that is left is to say so.
+fn Hub.pair_met(mut h: Hub, k: u64, now: u64) {
+    let .Some(c) = h.newcomer.clone() else { return }
+    h.mail.drop_bond(c.bond)
+    c.bond = h.peers[k].bond
+    h.peers[k].stage = .Filling
+    h.peers[k].until = now + PAIRING * SECOND
+    h.newcomer = .Some(c)
+    h.pair_tell(12, 48, 4, [], now)
+}
+/// It stops there. A device that began to be paired is told to forget it.
+fn Hub.pair_failed(mut h: Hub, why: str, now: u64) {
+    let .Some(c) = h.newcomer.clone() else { return }
+    h.mail.close(c.chat, now)
+    h.newcomer = .None
+    h.pause = 0
+    if c.bond != 0 && c.stage < 12 { h.quests.retain({ q => q.bond != c.bond }); h.ask(c.bond, .Nothing, 8, invoke_body(0, 48, 0, [(0, .Int(0)), (1, .Int(0))], false), false, now) }
+    if c.stage > 10 { if h.peer_at(c.id) is .Some(k) { h.forget(k, now); h.said.retain({ s => !(s is .Left { id } && id == c.id) }) } }
+    h.said.push(.Refused { ask: c.ask, why: why.clone() })
+}

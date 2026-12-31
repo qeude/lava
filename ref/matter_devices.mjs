@@ -78,6 +78,7 @@ http.createServer(async (ask, answer) => {
       else if (cluster === 'delete') { await one.ends[end].delete(); delete one.ends[end]; }
       else if (cluster === 'stop') { await one.n.cancel(); }
       else if (cluster === 'start') { await one.n.start(); }
+      else if (cluster === 'reset') { await one.n.erase(); }
       else if (cluster === 'press') for (let i = 0; i < values; i++) { await one.ends[end].setStateOf('switch', { rawPosition: 1 }); await wait(60); await one.ends[end].setStateOf('switch', { rawPosition: 0 }); await wait(60); }
       else await one.ends[end].setStateOf(cluster, values);
       return answer.end('{}');

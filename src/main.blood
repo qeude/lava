@@ -565,7 +565,7 @@ fn furnish(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
 }
 
 pub fn main() -> u8 needs { std.os.Libc } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Wires } {
         let args = std.os.args()
         if (args.len() == 4 || args.len() == 5) && args[0] == "user" {
             return try {
@@ -669,7 +669,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let vault_hands = fork { work_vault(gear.vault, dir, args[3], zone, mute, orders[7], reports, bell) }
                 let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
                 let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
-                let matter_hands = fork { work_matter(gear.matter, orders[10], words, bell) }
+                let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }
                 let cover_ears = fork { hear_covers(passes, orders[6]) }
                 try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
                 // Asked to stop: what is not kept yet is kept first.

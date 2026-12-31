@@ -126,10 +126,10 @@ for x in entries:
     d=x['data']; own=[e for e in alive(x) if e['entity_id'].startswith('climate.')]
     out['midea']={'host':d['ip_address'],'port':d['port'],'device':d['device_id'],'token':d['token'],'key':d['key'],'model':d['model'],'subtype':d['subtype'],'entity':own[0]['entity_id'] if own else ''}
     for e in own: placed(e)
-# Matter: its server keeps the keys and the nodes, and the entities come from them. Their entries are already in the registries.
+# Matter: Lava has keys of its own, so each device is to be paired again. Their entries are already in the registries.
 for x in entries:
     if x['disabled_by'] or x['domain']!='matter': continue
-    out['matter']={'url':x['data']['url']}
+    out['matter']={'on':True}
 # Zigbee: the dongle keeps the network and its keys; the last known values come from ZHA's own memory.
 ROLES={'1':'light','1-3':'identify','1-1':'battery','1-25-firmware_update':'firmware','1-8-on_off_transition_time':'on_off_transition_time','1-8-on_level':'on_level','1-8-start_up_current_level':'start_up_current_level','1-768-start_up_color_temperature':'start_up_color_temperature','1-6-StartUpOnOff':'start_up_behavior',**{'1-button_'+x:'button_'+x for x in('on','off','left','right')}}
 for x in entries:

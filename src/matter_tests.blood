@@ -1,18 +1,12 @@
 namespace lava
 
-// What a whole house of devices gives is checked against the real server and the real Home Assistant (ref/matter_test.mjs). Here: what those
-// devices don't have, and what the server may say at a bad moment.
+// What a whole house of devices gives is checked against the real Home Assistant (ref/matter_test.mjs). Here: what those devices don't have,
+// and what they may say at a bad moment.
 
 const LAMP: str = "{\"node_id\":5,\"available\":true,\"attributes\":{\"0/29/0\":[{\"0\":22,\"1\":1}],\"0/40/1\":\"Lab\",\"0/40/2\":4660,\"0/40/3\":\"Lamp\",\"0/40/4\":7,\"0/40/15\":\"S1\",\"1/29/0\":[{\"0\":257,\"1\":2}],\"1/6/0\":false,\"1/6/65532\":1,\"1/8/0\":10,\"1/8/2\":1,\"1/8/3\":254,\"1/8/65532\":3}}"
 fn node_of(attributes: str) -> Val { read_json("{\"node_id\":1,\"available\":true,\"attributes\":{\"0/29/0\":[{\"0\":22,\"1\":1}],\"0/40/2\":1,\"0/40/3\":\"Thing\",\"0/40/4\":1,$attributes}}") }
 fn entrant_of(s: Shape, key: str) -> Option<(Entrant, Fixture, bool)> { for x in s.discover() { if row_key(MATTER_ROWS[x.0.row]) == key { return .Some(x.clone()) } }; .None }
 fn fixed_in(e: Entrant, key: str) -> str { for f in e.fixed { if f.0 == key { return f.1.clone() } }; "" }
-
-test "a Matter server is an address" {
-    assert matter_place("ws://127.0.0.1:5580/ws") == .Some(("127.0.0.1", 5580u16, "/ws"))
-    assert matter_place("ws://localhost") == .Some(("127.0.0.1", 80u16, "/"))
-    assert matter_place("wss://127.0.0.1:5580/ws") is .None && matter_place("ws://homeassistant:5580/ws") is .None && matter_place("") is .None
-}
 
 test "a Matter node says what it is" {
     let s = shape_of(read_json(LAMP), "00000000000000AB")
@@ -39,11 +33,12 @@ test "a value missing for now does not take an entity away" {
     assert !sure
 }
 
-/// A line whose server has told its nodes.
+/// A link that was told of one node.
 fn line_with(node: str) -> Link needs { std.sys.Clock } {
-    let l = Link {}
-    l.hear("{\"compressed_fabric_id\":171,\"schema_version\":11}", 0)
-    l.hear("{\"message_id\":\"1\",\"result\":[$node]}", 0)
+    let l = Link { fabric: "00000000000000AB" }
+    let all: Map<str, Val> = Map.new()
+    for m in as_members(read_json(node).member("attributes")) { all.insert(m.key.clone(), m.value.clone()) }
+    l.hear(.There { id: 5, all }, 0)
     l
 }
 fn states_of(l: Link) -> str { let out: Vec<str> = []; for w in l.said { if w is .Said { state, .. } { out.push(state.clone()) } }; std.text.join(out, " ") }
@@ -52,41 +47,61 @@ fn order_for(service: str, data: str) -> Order { Order { entity: "00000000000000
 test "orders to a Matter node wait for one another" {
     provide { std.sys.Host } {
         let l = line_with(LAMP)
-        assert l.ready && states_of(l).starts_with("off")
-        l.tx = []
+        assert states_of(l).starts_with("off") && l.ids == ["5"]
         l.take(order_for("turn_on", "{\"brightness\":255}"), 0)
         l.take(order_for("turn_off", "{}"), 0)
-        l.pump(0)
-        assert l.tx.len() == 1 && l.tx[0].contains("MoveToLevelWithOnOff") && l.tx[0].contains("\"level\":254")
-        l.pump(0)
+        l.pump()
+        assert l.tx.len() == 1 && l.tx[0].node == "5" && l.tx[0].step is .Tell { cluster, command, fields, .. } && cluster == 8 && command == 4 && int_of(fields[0].1) == .Some(254)
+        l.pump()
         assert l.tx.len() == 1
-        l.hear("{\"message_id\":\"${l.awaited[0].id}\",\"result\":null}", 0)
-        l.pump(0)
-        assert l.tx.len() == 2 && l.tx[1].contains("\"Off\"")
+        l.hear(.Done { ask: l.awaited[0].id, result: .None }, 0)
+        l.pump()
+        assert l.tx.len() == 2 && l.tx[1].step is .Tell { cluster, command, .. } && cluster == 6 && command == 0
         // What changes just after is the doing of who asked.
         l.said = []
-        l.hear("{\"event\":\"attribute_updated\",\"data\":[5,\"1/6/0\",true]}", 1)
+        l.hear(.Told { id: 5, path: "1/6/0", value: .Bool(true) }, 1)
         let .Said { state, context, user, .. } = l.said[0].clone() else { assert false; return }
         assert state == "on" && context == "C" && user == "U"
         l.said = []
-        l.hear("{\"event\":\"attribute_updated\",\"data\":[5,\"1/6/0\",false]}", 6 * SECOND)
+        l.hear(.Told { id: 5, path: "1/6/0", value: .Bool(false) }, 6 * SECOND)
         let .Said { state: later, context: own, .. } = l.said[0].clone() else { assert false; return }
         assert later == "off" && own.is_empty()
     }
 }
 
-test "a Matter server that hangs up leaves nobody waiting" {
+test "a Matter device that goes leaves nobody waiting" {
     provide { std.sys.Host } {
         let l = line_with(LAMP)
         l.take(Order { entity: "matter", service: "ping_node", data: "{}", context: "T", user: "5" }, 0)
         l.take(order_for("turn_on", "{}"), 0)
+        l.take(order_for("turn_off", "{}"), 0)
+        l.pump()
         l.said = []
-        l.cut(0)
-        assert states_of(l) == "unavailable" && l.awaited.is_empty() && l.queue.is_empty()
-        assert l.said.any({ w => w is .Answer { ticket, code, .. } && ticket == "T" && code == "not_connected" })
+        l.hear(.Lost { id: 5 }, 0)
+        assert states_of(l) == "unavailable"
+        for a in l.awaited.clone() { l.hear(.Refused { ask: a.id, why: "the device does not answer" }, 0) }
+        assert l.said.any({ w => w is .Answer { ticket, code, body } && ticket == "T" && !code.is_empty() && body == "the device does not answer" })
         assert l.said.any({ w => w is .Trouble { .. } })
-        // Words that make no sense change nothing.
-        for x in ["", "[]", "{\"event\":\"attribute_updated\",\"data\":[5]}", "{\"event\":\"node_event\",\"data\":null}", "{\"message_id\":\"99\",\"result\":{}}", "{\"event\":\"node_added\",\"data\":{\"node_id\":6}}"] { l.hear(x, 0) }
+        // The other order is still to be tried, and is dropped with its node.
+        assert l.awaited.is_empty() && l.queue.len() == 1
+        l.said = []
+        l.hear(.Left { id: 5 }, 0)
+        assert l.queue.is_empty() && l.nodes.is_empty() && l.ids.is_empty() && l.said.any({ w => w is .Gone { id } && id == "5" })
+        // What is not known changes nothing.
+        l.hear(.Told { id: 5, path: "1/6/0", value: .Bool(true) }, 0)
+        l.hear(.Happened { id: 6, end: 1, cluster: 59, event: 1, data: .None }, 0)
+        l.hear(.Done { ask: 99, result: .None }, 0)
+        assert l.nodes.is_empty()
+    }
+}
+
+test "what a Matter node says at a bad moment changes nothing" {
+    provide { std.sys.Host } {
+        let l = line_with(LAMP)
+        for path in ["", "1", "1/6", "1/6/0/3", "x/y/z", "99/6/0", "1/8/0"] { for value in [Val.None, Val.Text("é"), Val.List([]), Val.Int(-9223372036854775807), Val.Float(1e300), Val.Dict([])] { l.hear(.Told { id: 5, path: path.clone(), value: value.clone() }, 0) } }
+        for event in 0..9u64 { l.hear(.Happened { id: 5, end: 1, cluster: 59, event, data: .Text("x") }, 0); l.hear(.Happened { id: 5, end: 1, cluster: 257, event, data: .None }, 0) }
+        assert l.nodes.len() == 1
+        l.hear(.There { id: 7, all: Map.new() }, 0)
         assert l.nodes.len() == 1
     }
 }

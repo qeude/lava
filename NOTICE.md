@@ -21,7 +21,7 @@ It was written by following how these projects behave, and it carries some of th
 | [govee-ble](https://github.com/Bluetooth-Devices/govee-ble) | the thermometer | Apache-2.0 |
 | [SoCo](https://github.com/SoCo/SoCo) | Sonos | MIT |
 | [freebox-api](https://github.com/hacf-fr/freebox-api) | the Freebox, and its public certificate | GPL-3.0 |
-| [matterjs-server](https://github.com/matter-js/matterjs-server) | Matter: a separate program Lava talks to | Apache-2.0 |
+| [matter.js](https://github.com/matter-js/matter.js) | Matter: the virtual devices of the tests, what they answer, and the list of makers in `page/makers.txt` | Apache-2.0 |
 | [Jinja](https://github.com/pallets/jinja) | templates | BSD-3-Clause |
 
 The licences above are those their repositories state. Names of products and companies belong to their owners.

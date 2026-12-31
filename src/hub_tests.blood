@@ -1,0 +1,484 @@
+namespace lava
+
+// Lava's side of Matter against a toy device that lives in this file: it holds the other end of each conversation, and says anything when asked to.
+// Whole houses of real implementations are in ref/matter_test.mjs.
+
+/// Numbers that look random and are the same each time.
+struct Whim { x: u64 = 88172645463325252 }
+fn Whim.roll(mut w: Whim, below: u64) -> u64 { w.x = w.x ^ (w.x << 13); w.x = w.x ^ (w.x >> 7); w.x = w.x ^ (w.x << 17); w.x % below }
+/// The same message with a few bytes changed, or cut, or longer.
+fn Whim.spoil(mut w: Whim, b: Vec<u8>) -> Vec<u8> {
+    let out = b.clone()
+    if out.is_empty() { return [w.roll(256).to_u8()] }
+    for _ in 0..w.roll(4) + 1 { let i = w.roll(out.len()); out[i] = match w.roll(4) { 0 => 255, 1 => 0, 2 => out[i] ^ (1u8 << w.roll(8).to_u8()), _ => w.roll(256).to_u8() } }
+    if w.roll(4) == 0 { out = out[..w.roll(out.len())].to_vec() }
+    if w.roll(8) == 0 { for _ in 0..w.roll(9) { out.push(w.roll(256).to_u8()) } }
+    out
+}
+
+test "values are written and read back" {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    for (tag, n) in [(0i64, 0u64), (1i64, 255u64), (2i64, 256u64), (3i64, 65536u64), (4i64, 4294967296u64), (5i64, 18446744073709551615u64)] { t.uint(tag, n) }
+    for (tag, n) in [(10i64, -1i64), (11i64, -128i64), (12i64, -129i64), (13i64, 32767i64), (14i64, -40000i64), (15i64, -9223372036854775807i64)] { t.int(tag, n) }
+    t.bool(20, true)
+    t.null(21)
+    t.real(22, 1.5)
+    t.text(23, "é")
+    t.bytes(24, Vec.filled(300, 7u8))
+    t.open(25, ARRAY)
+    t.uint(NO_TAG, 3)
+    t.end()
+    t.end()
+    let .Some(r) = root_of(t.b) else { assert false; return }
+    assert uint_in(t.b, r, 5) == .Some(18446744073709551615u64) && uint_in(t.b, r, 0) == .Some(0u64) && uint_in(t.b, r, 20) is .None
+    let v = val_of(t.b, r, 0)
+    for (key, n) in [("4", 4294967296i64), ("10", -1i64), ("11", -128i64), ("12", -129i64), ("13", 32767i64), ("14", -40000i64), ("15", -9223372036854775807i64)] { assert int_of(v.member(key) ?? .None) == .Some(n) }
+    assert as_json(.List([v.member("20") ?? .Int(9), v.member("21") ?? .Int(9), v.member("22") ?? .Int(9), v.member("23") ?? .Int(9), v.member("25") ?? .Int(9)])) == "[true,null,1.5,\"é\",[3]]"
+    assert (bytes_in(t.b, r, 24) ?? []).len() == 300
+    // From the examples of the standard: 42 in one signed byte, -170000 in four, "Hello!", an empty structure.
+    for (hex, json) in [("002a", "42"), ("02f067fdff", "-170000"), ("0c0648656c6c6f21", "\"Hello!\""), ("1518", "{}"), ("160000000100020003000418", "[0,1,2,3,4]"), ("172c0548656c6c6f18", "-"), ("15200032000101ff", "-"), ("0a0000803f", "1.0")] {
+        let b = unhexed(hex)
+        match root_of(b) { .Some(p) => assert as_json(val_of(b, p, 0)) == json, .None => assert json == "-" }
+    }
+    // Cut anywhere, it is refused; changed anywhere, it stops nobody.
+    for n in 0..t.b.len() { assert root_of(t.b[..n]) is .None }
+    let w = Whim {}
+    for _ in 0..4000u64 { let b = w.spoil(t.b); if root_of(b) is .Some(p) { let _ = val_of(b, p, 0); let _ = far_under(b, p, [25, 1]) } }
+    let deep: Vec<u8> = Vec.filled(4000, STRUCT)
+    assert root_of(deep) is .None
+    for _ in 0..4000u64 { deep.push(0x18) }
+    let .Some(p) = root_of(deep) else { assert false; return }
+    let _ = val_of(deep, p, 0)
+}
+
+test "pairing codes are those of matter.js" {
+    for (pin, mark, digits, qr) in [(20202021u64, 3840u64, "34970112332", "MT:-24J0AFN00KA0648G00"), (1u64, 0u64, "00000100007", "MT:-24J0AFN00ID0000000"), (99999997u64, 4095u64, "35759761034", "MT:-24J0SO527L.P36B420"), (34567890u64, 1234u64, "11403421099", "MT:-24J0Q1212MGVH7SR00"), (70003u64, 777u64, "05361900041", "MT:-24J0IRV01JZP312000"), (16384u64, 256u64, "01638400018", "MT:-24J0AFN00QBX040000")] {
+        assert digits_for(pin, mark) == digits && qr_for(pin, mark, 65521, 32769) == qr
+        assert code_of(digits) == .Some(Slip { pin, mark: mark >> 8, long: false })
+        assert code_of(qr) == .Some(Slip { pin, mark, long: true })
+        assert code_of(" ${digits[..4]}-${digits[4..7]}-${digits[7..]} ") == code_of(digits)
+        // One wrong digit is always seen.
+        for i in 0..11u64 { let bad = std.bytes.of_str(digits); bad[i] = 48 + (bad[i] - 48 + 1) % 10; assert code_of(std.text.from_utf8_lossy(bad)) is .None }
+    }
+    for bad in ["", "MT:", "MT:-24J0AFN00KA0648G0é", "12345678901", "é", "MT:0000000000000000000", "00000000000", "3497011233", "9999999999999999999999999"] { assert code_of(bad) is .None }
+    let w = Whim {}
+    for _ in 0..3000u64 { let _ = code_of(std.text.from_utf8_lossy(w.spoil(std.bytes.of_str(if w.roll(2) == 0 { "MT:-24J0AFN00KA0648G00" } else { "34970112332" })))) }
+}
+
+const SALT: str = "5350414b453250204b65792053616c74"
+/// The device's side of a pairing by code, from the verifier alone. Gives its answer to X, and the secret of the session.
+fn covered(verifier: Vec<u8>, y: Vec<u8>, x: Vec<u8>, context: Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (w0, l) = (verifier[..32].to_vec(), verifier[32..].to_vec())
+    let shown = mixed(y, curve_base(), w0, unhex(PAIR_N), false) ?? []
+    let z = mixed(y, x, scalar_times(y, w0), unhex(PAIR_M), true) ?? []
+    let v = mixed(y, l, Vec.filled(32, 0u8), curve_base(), false) ?? shared_point(y, l)
+    let keys = pase_keys(context, x, shown, z, v, w0)
+    (shown, keys.0.clone(), keys.1.clone(), keys.2.clone())
+}
+/// y·L, when a product by nothing is not allowed: (y-1)·L + 1·L.
+fn shared_point(y: Vec<u8>, l: Vec<u8>) -> Vec<u8> { let less = y.clone(); less[31] -= 1; let one = Vec.filled(32, 0u8); one[31] = 1; mixed(less, l, one, l, false) ?? [] }
+
+fn pase_reply(first: Vec<u8>) -> Vec<u8> {
+    let .Some(r) = root_of(first) else { return [] }
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, bytes_in(first, r, 1) ?? [])
+    t.bytes(2, Vec.filled(32, 9u8))
+    t.uint(3, 77)
+    t.open(4, STRUCT)
+    t.uint(1, 1000)
+    t.bytes(2, unhexed(SALT))
+    t.end()
+    t.open(5, STRUCT)
+    t.uint(1, 4000)
+    t.uint(2, 320)
+    t.end()
+    t.end()
+    t.b
+}
+fn two_bytes_of(tag: i64, a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { let t = Tlv {}; t.open(NO_TAG, STRUCT); t.bytes(tag, a); t.bytes(tag + 1, b); t.end(); t.b }
+
+test "a device takes the right code and no other" {
+    // From Python's own pbkdf2 and OpenSSL's curve.
+    assert std.enc.hex_str(verifier_for(20202021, unhexed(SALT), 1000)) == "b96170aae803346884724fe9a3b287c30330c2a660375d17bb205a8cf1aecb350457f8ab79ee253ab6a8e46bb09e543ae422736de501e3db37d441fe344920d09548e4c18240630c4ff4913c53513839b7c07fcc0627a1b8573a149fcd1fa466cf"
+    let y = unhexed(CURVE_ROWS[2].split(" ")[0])
+    for pin in [20202021u64, 20202022] {
+        let p = Pase { pin, mine: 5, random: Vec.filled(32, 3u8), secret: unhexed(CURVE_ROWS[3].split(" ")[0]) }
+        let .Say { code, body } = p.begin() else { assert false; return }
+        let reply = pase_reply(body)
+        let .Say { code: second, body: shown } = p.heard(0x21, reply) else { assert false; return }
+        assert code == 0x20 && second == 0x22
+        let .Some(r) = root_of(shown) else { assert false; return }
+        let x = bytes_in(shown, r, 1) ?? []
+        let context = hashed(joined([std.bytes.of_str("CHIP PAKE V1 Commissioning"), body.clone(), reply]))
+        let (own, key, mark_of_lava, mark_of_device) = covered(verifier_for(20202021, unhexed(SALT), 1000), y, x, context)
+        let before = p.clone()
+        let end = p.heard(0x23, two_bytes_of(1, own, std.crypto.hmac_sha256(mark_of_device, x)[..].to_vec()))
+        if pin != 20202021 { assert end is .Shut { why } && why == "the code is wrong"; continue }
+        let .Say { code: third, body: mark } = end else { assert false; return }
+        assert third == 0x24
+        let .Some(m) = root_of(mark) else { assert false; return }
+        assert bytes_in(mark, m, 1) == .Some(std.crypto.hmac_sha256(mark_of_lava, own)[..].to_vec())
+        let .Open { at } = p.heard(REPORT, status_body(0, 0, 0)) else { assert false; return }
+        assert at.theirs == 77 && at.idle == 4000 && at.active == 320 && at.ours == derived(key, [], "SessionKeys", 48)[..16].to_vec()
+        // A session is never open before the device proved it has the code.
+        let hasty = before.clone()
+        assert hasty.heard(REPORT, status_body(0, 0, 0)) is .Shut { .. }
+        let w = Whim {}
+        let fair = two_bytes_of(1, own, std.crypto.hmac_sha256(mark_of_device, x)[..].to_vec())
+        for _ in 0..60u64 { let q = before.clone(); let bad = w.spoil(fair); let e = q.heard(0x23, bad); assert bad == fair || !(e is .Open { .. }) }
+        for _ in 0..200u64 { let q = Pase { pin, mine: 5, random: Vec.filled(32, 3u8), secret: p.secret.clone() }; let _ = q.begin(); let _ = q.heard(0x21, w.spoil([0x15, 0x30, 1, 2, 3, 4, 0x18])) }
+    }
+}
+
+fn place_of(last: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr { hi: 0xfe80000000000000, lo: last }, 5540, 2) }
+fn bond_for(mine: u16, theirs: u16, a: u8, b: u8) -> Bond { Bond { mine, theirs, hide: Aes.new(Vec.filled(16, a)), show: Aes.new(Vec.filled(16, b)), node: SELF_NODE, to: place_of(1), count: 100 } }
+
+test "a message is said again until it is heard, and heard once" {
+    let (a, b) = (new_mail(Vec.filled(16, 1u8)), new_mail(Vec.filled(16, 2u8)))
+    a.bonds.push(bond_for(1, 2, 7, 8))
+    b.bonds.push(bond_for(2, 1, 8, 7))
+    let c = a.chat(1, place_of(1), 500)
+    a.say(c, DEVICE, 2, [1, 2, 3], true, 0)
+    assert a.sent.len() == 1
+    let packet = a.sent[0].1.clone()
+    a.sent = []
+    let t: u64 = 0
+    // Four more times, further and further apart, then it gives up.
+    let gaps: Vec<u64> = []
+    while a.lost.is_empty() { let next = a.next(); assert next > t; gaps.push(next - t); t = next; a.tick(t) }
+    assert a.sent.len() == 4 && a.sent.all({ x => x.1 == packet }) && gaps.len() == 5 && gaps[4] > gaps[1] * 2 && t < 20 * SECOND && a.lost == [c]
+    // The other end: once, then only acknowledged.
+    let .Some(l) = b.open(packet, place_of(1), 0) else { assert false; return }
+    assert l.theirs && l.family == DEVICE && l.code == 2 && l.body == [1u8, 2, 3]
+    assert b.open(packet, place_of(1), 1) is .None && b.sent.len() == 1
+    b.say(l.chat, DEVICE, 5, [9], true, 2)
+    let .Some(back) = a.open(b.sent[1].1, place_of(1), 3) else { assert false; return }
+    assert back.chat == c && !back.theirs && back.body == [9u8] && a.chats[0].flight is .None
+    a.close(c, 4)
+    // It is acknowledged on closing, and that is enough for the other.
+    assert b.open(a.sent[4].1, place_of(1), 5) is .None && b.chats[0].flight is .None
+    a.tick(60 * SECOND)
+    assert a.chats.is_empty() && a.next() == 0
+    // Changed on the way, for someone else, or without a session: nothing.
+    let w = Whim {}
+    for _ in 0..3000u64 { let bad = w.spoil(packet); if bad != packet { let l = b.open(bad, place_of(1), 6); assert l is .None } }
+    for n in 0..packet.len() { assert b.open(packet[..n], place_of(1), 6) is .None }
+}
+
+/// An answer to who looks for names: where `name` is.
+fn told_place(name: str, host: str, port: u16, last: u8) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0]
+    push_name(mut b, name)
+    let (body, words) = (Vec.new<u8>(), "\u{7}SII=900\u{7}SAI=400")
+    body.push_u32_be(0)
+    body.push_u16_be(port)
+    push_name(mut body, host)
+    b.push_u16_be(SRV.to_u16()); b.push_u16_be(1); b.push_u32_be(120); b.push_u16_be(body.len().to_u16()); b.push_bytes(body)
+    // The same name, as a mark to where it was written first.
+    b.push_u16_be(0xc00c); b.push_u16_be(TXT.to_u16()); b.push_u16_be(1); b.push_u32_be(120); b.push_u16_be(16); b.push_bytes(std.bytes.of_str(words))
+    push_name(mut b, host)
+    b.push_u16_be(AAAA.to_u16()); b.push_u16_be(1); b.push_u32_be(120); b.push_u16_be(16)
+    b.push_bytes([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last])
+    b
+}
+test "names heard on the network lead to devices" {
+    let name = "0000000000000001-0000000000000002._matter._tcp.local"
+    let e = Ears {}
+    assert e.missing(name) == (name.clone(), SRV)
+    let b = told_place("0000000000000001-0000000000000002._Matter._tcp.local", "ABC.local", 5540, 9)
+    assert e.hear(b, 4) && e.where_is(name) == [std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr { hi: 0xfe80000000000000, lo: 9 }, 5540, 4)] && e.paces.lookup(name) == .Some((900u64, 400u64))
+    assert e.missing(name) == ("abc.local", AAAA) && !e.hear(name_asks([(name, SRV)]), 4)
+    // Two names that send to each other, and all that is not a packet.
+    let loop_ears = Ears {}
+    assert !loop_ears.hear([0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xc0, 12, 0, 1], 1)
+    let w = Whim {}
+    for _ in 0..6000u64 { let bad = w.spoil(b); let _ = e.hear(bad, 4) }
+    for i in 0..900u64 { let _ = e.hear(told_place("x$i._matter._tcp.local", "h$i.local", 1, 1), 4) }
+    assert e.hosts.len() < 700 && e.places.len() < 700
+}
+
+// ---- a device ----
+
+/// It has the number Lava has, so that both ends of a session are written the same way. `heard`: what it was told and has not answered.
+struct Toy { mail: Mail, realm: Realm, key: Vec<u8>, secret: Vec<u8>, alias: u64 = 0, first: Vec<u8> = [], second: Vec<u8> = [], shared: Vec<u8> = [], heard: Vec<Letter> = [], other: u16 = 0, closed: bool = false, met: u64 = 0 }
+fn toy_of(v: Vaulted) -> Toy { let r = v.realm() ?? Realm {}; Toy { mail: new_mail(Vec.filled(16, 5u8)), realm: r, key: unhexed(CURVE_ROWS[4].split(" ")[0]), secret: unhexed(CURVE_ROWS[5].split(" ")[0]) } }
+/// The second message of a meeting, from a device that has papers of the house.
+fn Toy.shows(mut t: Toy, b: Vec<u8>) -> Vec<u8> {
+    let .Some(r) = root_of(b) else { return [] }
+    let point = bytes_in(b, r, 4) ?? []
+    t.other = (uint_in(b, r, 2) ?? 0).to_u16()
+    t.first = b.clone()
+    t.shared = shared_secret(t.secret, point) ?? []
+    let (own, random) = (public_key(t.secret), Vec.filled(32, 6u8))
+    let paper = t.realm.paper_for(public_key(t.key), SELF_NODE)
+    let plain = Tlv {}
+    plain.open(NO_TAG, STRUCT)
+    plain.bytes(1, paper)
+    plain.bytes(3, sign_p256(t.key, signed_part(paper, own, point)))
+    plain.bytes(4, Vec.filled(16, 1u8))
+    plain.end()
+    let hidden: Vec<u8> = []
+    Aes.new(derived(t.shared, joined([t.realm.group.clone(), random.clone(), own.clone(), hashed(b)]), "Sigma2", 16)).ccm_hide(std.bytes.of_str("NCASE_Sigma2N"), [], plain.b, mut hidden)
+    let out = Tlv {}
+    out.open(NO_TAG, STRUCT)
+    out.bytes(1, random)
+    out.uint(2, 50 + t.met)
+    out.bytes(3, own)
+    out.bytes(4, hidden)
+    out.end()
+    t.second = out.b.clone()
+    out.b
+}
+/// One packet of Lava; what must be said to open a session is said at once.
+fn Toy.hears(mut t: Toy, b: Vec<u8>, now: u64) {
+    let bare = b[1] == 0 && b[2] == 0
+    if bare {
+        t.alias = little(b, 8, 8)
+        let id = little(b, 18, 2).to_u16()
+        if !t.mail.chats.any({ c => c.bond == 0 && c.id == id }) { t.mail.chats.push(Chat { key: 1000 + id.to_u64(), id, ours: false, bond: 0, to: place_of(1) }) }
+    }
+    let .Some(l) = t.mail.open(b, place_of(1), now) else { return }
+    if l.family == DOOR && l.code == 0x30 { t.mail.say(l.chat, DOOR, 0x31, t.shows(l.body), true, now) }
+    else if l.family == DOOR && l.code == 0x32 {
+        let keys = derived(t.shared, joined([t.realm.group.clone(), hashed(joined([t.first.clone(), t.second.clone(), l.body.clone()]))]), "SessionKeys", 48)
+        t.mail.bonds.push(Bond { mine: (50 + t.met).to_u16(), theirs: t.other, hide: Aes.new(keys[16..32]), show: Aes.new(keys[..16]), node: SELF_NODE, to: place_of(1), count: 7 })
+        t.met += 1
+        t.mail.say(l.chat, DOOR, REPORT, status_body(0, 0, 0), true, now)
+    }
+    else if l.family == DOOR && l.code == REPORT && little(l.body, 6, 2) == 3 { t.closed = true }
+    else { t.heard.push(l) }
+}
+/// What it says, addressed as it must be.
+fn Toy.says(mut t: Toy) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for m in std.mem.take(mut t.mail.sent) {
+        let b = m.1.clone()
+        if b[1] == 0 && b[2] == 0 { b[0] = 1; let to: Vec<u8> = []; to.push_u64_le(t.alias); for i in 0..8u64 { b[8 + i] = to[i] } }
+        out.push(b)
+    }
+    out
+}
+/// Lets both talk until neither has anything to say.
+fn converse(mut h: Hub, mut t: Toy, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    for _ in 0..40u64 {
+        let (to, from) = (std.mem.take(mut h.mail.sent), t.says())
+        if to.is_empty() && from.is_empty() { return }
+        for m in to { t.hears(m.1, now) }
+        for b in from { h.packet(b, place_of(1), now) }
+    }
+}
+/// The one thing it was told and did not answer yet.
+fn Toy.last(mut t: Toy) -> Letter { t.heard.pop() ?? Letter { chat: 0, bond: 0, theirs: true, family: 0, code: 0, body: [] } }
+
+fn report_of(sub: u64, values: Vec<(str, i64)>, more: bool, quiet: bool) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.uint(0, sub)
+    t.open(1, ARRAY)
+    for v in values { t.open(NO_TAG, STRUCT); t.open(1, STRUCT); t.uint(0, 1); path_out(mut t, 1, v.0); t.int(2, v.1); t.end(); t.end() }
+    t.end()
+    if more { t.bool(3, true) }
+    if quiet { t.bool(4, true) }
+    sealed(mut t)
+}
+fn agreed_to(sub: u64, span: u64) -> Vec<u8> { let t = Tlv {}; t.open(NO_TAG, STRUCT); t.uint(0, sub); t.uint(2, span); sealed(mut t) }
+fn done_with(status: u64) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT); t.bool(0, false); t.open(1, ARRAY); t.open(NO_TAG, STRUCT); t.open(1, STRUCT)
+    t.open(0, LIST); t.uint(0, 1); t.uint(1, 6); t.uint(2, 1); t.end()
+    t.open(1, STRUCT); t.uint(0, status); t.end()
+    t.end(); t.end(); t.end()
+    sealed(mut t)
+}
+const KEYS: Vaulted = Vaulted { root: "0cb1e29c658cda1495e60af593bd04cf0fd630f1f29d0da9953f48f1a09f76b6", own: "6b4cb2424a23d5962217beaddbc496cb8e81973e0becd7b03898d190f9ebdacd", shared: "000102030405060708090a0b0c0d0e0f", next: 200000, nodes: [] }
+/// A house of one node, which told all it has.
+fn settled_house(now: u64) -> (Hub, Toy) needs { std.sys.Random, std.sys.Clock } {
+    let v = KEYS.clone()
+    v.nodes.push(Tenant { id: SELF_NODE, at: "fe80::1", port: 5540, scope: 2 })
+    let t = toy_of(v)
+    let h = new_hub(v, Vec.filled(16, 4u8), now) ?? Hub { vault: v, realm: Realm {}, mail: new_mail(Vec.filled(16, 4u8)) }
+    h.tick(now)
+    converse(mut h, mut t, now)
+    let ask = t.last()
+    assert ask.code == 3 && h.peers[0].stage is .Filling
+    t.mail.say(ask.chat, DEVICE, 5, report_of(8, [("0/62/5", 1), ("1/6/0", 0)], true, false), true, now)
+    converse(mut h, mut t, now)
+    t.mail.say(ask.chat, DEVICE, 5, report_of(8, [("1/8/0", -5)], false, false), true, now)
+    converse(mut h, mut t, now)
+    t.mail.say(ask.chat, DEVICE, 4, agreed_to(8, 60), true, now)
+    converse(mut h, mut t, now)
+    t.heard = []
+    (h, t)
+}
+const ON: Step = .Tell { end: 1, cluster: 6, command: 1, fields: [] }
+
+test "a node is met, tells all, obeys, falls silent and comes back" {
+    provide { std.sys.Host } {
+        let (h, t) = settled_house(1)
+        let .There { id, all } = h.said[0].clone() else { assert false; return }
+        assert id == SELF_NODE && all.len() == 3 && int_of(all.lookup("1/8/0") ?? .None) == .Some(-5) && h.peers[0].stage is .Here && !h.listens() && h.said.len() == 1
+        h.said = []
+        // What changes.
+        let c = t.mail.chat(50, place_of(1), 500)
+        t.mail.say(c, DEVICE, 5, report_of(8, [("1/6/0", 1)], false, false), true, 2)
+        converse(mut h, mut t, 2)
+        assert h.said.len() == 1 && h.said[0] is .Told { path, .. } && path == "1/6/0" && t.last().body == status_said(0)
+        h.said = []
+        // Another subscription is told to stop.
+        t.mail.say(t.mail.chat(50, place_of(1), 500), DEVICE, 5, report_of(9, [("1/6/0", 0)], false, false), true, 2)
+        converse(mut h, mut t, 2)
+        assert h.said.is_empty() && t.last().body == status_said(125)
+        // Orders, taken or refused.
+        for (status, well) in [(0u64, true), (129u64, false)] {
+            h.start(3, SELF_NODE, ON, 3)
+            converse(mut h, mut t, 3)
+            let o = t.last()
+            assert o.code == 8 && o.body == invoke_body(1, 6, 1, [], false)
+            t.mail.say(o.chat, DEVICE, 9, done_with(status), true, 3)
+            converse(mut h, mut t, 3)
+            assert h.said.len() == 1 && (if well { h.said[0] is .Done { ask, .. } && ask == 3 } else { h.said[0] is .Refused { why, .. } && why.contains("it can't do that") })
+            h.said = []
+        }
+        // It loses its power: an order given then is given again when it is back, and the house never knew.
+        let now = 100 * SECOND
+        let news = t.mail.chat(50, place_of(1), 500)
+        t.mail.say(news, DEVICE, 5, report_of(8, [], false, true), false, now)
+        converse(mut h, mut t, now)
+        h.start(4, SELF_NODE, ON, now)
+        h.mail.sent = []
+        while h.peers[0].stage is .Here { now = h.next(); h.tick(now); if h.peers[0].stage is .Here { h.mail.sent = [] } }
+        assert now < 108 * SECOND && h.said.is_empty()
+        converse(mut h, mut t, now)
+        // The session it had is closed, and only that one.
+        assert t.closed && h.mail.bonds.len() == 1
+        let again = t.last()
+        assert again.code == 3
+        t.mail.say(again.chat, DEVICE, 5, report_of(8, [("0/62/5", 1), ("1/6/0", 0)], false, false), true, now)
+        t.heard = []
+        converse(mut h, mut t, now)
+        t.heard = []
+        t.mail.say(again.chat, DEVICE, 4, agreed_to(8, 60), true, now)
+        converse(mut h, mut t, now)
+        let o = t.last()
+        assert o.code == 8
+        t.mail.say(o.chat, DEVICE, 9, done_with(0), true, now)
+        converse(mut h, mut t, now)
+        assert !h.said.any({ s => s is .Lost { .. } || s is .Refused { .. } }) && h.said.any({ s => s is .Done { ask, .. } && ask == 4 })
+        h.said = []
+        // Gone for good: it is told once, and an order is refused in the end.
+        let start = now
+        h.start(5, SELF_NODE, ON, now)
+        while now < start + 300 * SECOND { h.mail.sent = []; now = std.num.max(h.next(), now + 1); h.tick(now) }
+        assert h.said.filter { s => s is .Lost { .. } }.len() == 1 && h.said.filter { s => s is .Refused { .. } }.len() == 1 && h.listens() && !h.calls.is_empty() && h.calls.len() < 20
+        // Then heard of again, elsewhere.
+        h.said = []
+        t.mail.bonds = []
+        t.mail.chats = []
+        h.mail.sent = []
+        h.names_heard(told_place(node_name(h.realm, SELF_NODE), "lamp.local", 5541, 1), 2, now)
+        assert h.mail.sent[0].0.port() == 5541
+        converse(mut h, mut t, now)
+        assert t.last().code == 3
+    }
+}
+
+test "a device let go is told that its session is over" {
+    provide { std.sys.Host } {
+        let (h, t) = settled_house(1)
+        h.said = []
+        h.start(6, SELF_NODE, .Drop, 2)
+        converse(mut h, mut t, 2)
+        let o = t.last()
+        assert o.body == invoke_body(0, 62, 10, [(0, .Int(1))], false)
+        t.mail.say(o.chat, DEVICE, 9, done_with(0), true, 2)
+        converse(mut h, mut t, 2)
+        h.polish(2)
+        converse(mut h, mut t, 2)
+        assert t.closed && h.peers.is_empty() && h.vault.nodes.is_empty() && h.mail.bonds.is_empty() && h.dirty && h.said.any({ s => s is .Left { .. } }) && h.said.any({ s => s is .Done { .. } })
+    }
+}
+
+test "a device let go while it is silent is waited for a little" {
+    provide { std.sys.Host } {
+        for back in [true, false] {
+            let (h, t) = settled_house(1)
+            h.leave(0, 2)
+            h.said = []
+            h.mail.sent = []
+            h.start(6, SELF_NODE, .Drop, 3)
+            assert h.said.is_empty() && h.peers.len() == 1
+            let now: u64 = 3
+            if back {
+                // It is there again: it is told, then forgotten.
+                h.missed(0, now)
+                while h.peers[0].stage is .Away { now = std.num.max(h.next(), now + 1); h.tick(now) }
+                converse(mut h, mut t, now)
+                let again = t.last()
+                t.mail.say(again.chat, DEVICE, 5, report_of(9, [("0/62/5", 1)], false, false), true, now)
+                converse(mut h, mut t, now)
+                t.mail.say(again.chat, DEVICE, 4, agreed_to(9, 60), true, now)
+                converse(mut h, mut t, now)
+                let o = t.last()
+                assert o.body == invoke_body(0, 62, 10, [(0, .Int(1))], false)
+                t.mail.say(o.chat, DEVICE, 9, done_with(0), true, now)
+                converse(mut h, mut t, now)
+                h.polish(now)
+            } else { while now < 14 * SECOND && !h.peers.is_empty() { now = std.num.max(h.next(), now + 1); h.tick(now); h.mail.sent = []; h.polish(now) } }
+            assert h.peers.is_empty() && now < 13 * SECOND && h.said.filter { s => s is .Done { ask, .. } && ask == 6 }.len() == 1 && !h.said.any({ s => s is .Refused { .. } })
+        }
+    }
+}
+
+test "someone else in the place of a device gets nothing" {
+    provide { std.sys.Host } {
+        let v = KEYS.clone()
+        v.nodes.push(Tenant { id: SELF_NODE, at: "fe80::1", port: 5540, scope: 2 })
+        let other = KEYS.clone()
+        other.root = "ae97ba94d0eda82f8f6d05584ef8aa38922766581e27a1c08a6a63ec24ede6a5"
+        // It knows everything of the house but the key of its authority.
+        let t = toy_of(other)
+        t.realm.group = (v.realm() ?? Realm {}).group.clone()
+        let h = new_hub(v, Vec.filled(16, 4u8), 1) ?? settled_house(1).0
+        h.tick(1)
+        converse(mut h, mut t, 1)
+        assert h.peers[0].bond == 0 && h.peers[0].stage is .Away && h.mail.bonds.is_empty()
+    }
+}
+
+test "a device that says anything stops nobody" {
+    provide { std.sys.Host } {
+        let w = Whim {}
+        let (h, t) = settled_house(1)
+        let now: u64 = 1
+        let fair: Vec<(u8, Vec<u8>)> = [(5, report_of(8, [("1/6/0", 1), ("0/29/0", 2), ("1/8/17", -7)], false, false)), (9, done_with(0)), (7, done_with(1)), (4, agreed_to(8, 60)), (1, status_said(0)), (5, unhexed("15360115350126000100000037012402002403372404001817"))]
+        for i in 0..2500u64 {
+            now += SECOND / 100
+            if t.mail.bonds.is_empty() || h.peers.is_empty() || !(h.peers[0].stage is .Here) { let (a, b) = settled_house(now); h = a; t = b }
+            let m = fair[w.roll(fair.len())].clone()
+            let bond = t.mail.bonds[t.mail.bonds.len() - 1].mine
+            // By itself, or as the answer to an order.
+            let chat: u64 = 0
+            if i % 2 == 0 { chat = t.mail.chat(bond, place_of(1), 500) } else { h.start(10, SELF_NODE, if w.roll(2) == 0 { ON } else { .Write { path: "1/6/16385", value: .Int(1) } }, now); converse(mut h, mut t, now); chat = t.last().chat }
+            t.mail.say(chat, if w.roll(12) == 0 { DOOR } else { DEVICE }, if w.roll(9) == 0 { w.roll(256).to_u8() } else { m.0 }, w.spoil(m.1), w.roll(3) > 0, now)
+            converse(mut h, mut t, now)
+            h.polish(now)
+            h.tick(now)
+            t.heard = []
+            h.said = []
+            h.calls = []
+        }
+        // Nor does one that is not known, during a meeting.
+        let v = KEYS.clone()
+        v.nodes.push(Tenant { id: SELF_NODE, at: "fe80::1", port: 5540, scope: 2 })
+        for i in 0..60u64 {
+            let toy = toy_of(v)
+            let hub = new_hub(v, Vec.filled(16, i.to_u8() + 1), 1) ?? h.clone()
+            hub.tick(1)
+            for m in std.mem.take(mut hub.mail.sent) { toy.hears(m.1, 1) }
+            for b in toy.says() { let bad = b[..16].to_vec(); bad.push_bytes(w.spoil(b[16..].to_vec())); hub.packet(bad, place_of(1), 1); hub.packet(w.spoil(b), place_of(1), 1) }
+            assert hub.mail.bonds.is_empty()
+        }
+    }
+}

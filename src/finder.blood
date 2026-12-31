@@ -1,0 +1,151 @@
+/// Where Matter devices are on the local network: Lava asks everyone (mDNS, over IPv6) and listens to who answers, only while it looks for one.
+namespace lava
+
+shareable extern service Wires { fn turn(fd: i32, level: i32, name: i32, value: [u8]) -> i32 fails { std.os.Errno } = "setsockopt" }
+
+const NAMES_PORT: u16 = 5353
+const PTR: u64 = 12
+const TXT: u64 = 16
+const AAAA: u64 = 28
+const SRV: u64 = 33
+
+/// What was heard of the names asked for, all in small letters. `spots`: the names under a family of them.
+pub struct Ears { spots: Map<str, Vec<str>> = Map.new(), hosts: Map<str, (str, u16)> = Map.new(), places: Map<str, Vec<std.sys.SocketAddr>> = Map.new(), paces: Map<str, (u64, u64)> = Map.new() }
+
+fn push_name(mut b: Vec<u8>, name: str) { for part in name.split(".") { if !part.is_empty() { b.push(part.len().to_u8()); b.push_bytes(std.bytes.of_str(part)) } }; b.push(0) }
+/// One packet that asks for all of these: a name, and which of its records.
+pub fn name_asks(names: Vec<(str, u64)>) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 0]
+    b.push_u16_be(names.len().to_u16())
+    for _ in 0..6u64 { b.push(0) }
+    for n in names { push_name(mut b, n.0); b.push_u16_be(n.1.to_u16()); b.push_u16_be(1) }
+    b
+}
+fn two_be(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+/// The name at `at` and what follows it. A name may end with that of another place in the packet, always an earlier one.
+fn name_at(b: [u8], at: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = []
+    let (p, after, limit) = (at, 0u64, at)
+    while p < b.len {
+        let n = b[p].to_u64()
+        if n == 0 { return .Some((std.text.ascii_lower_str(std.text.from_utf8_lossy(out)), if after == 0 { p + 1 } else { after })) }
+        if n >= 192 {
+            if p + 2 > b.len { return .None }
+            let to = two_be(b, p) & 16383
+            if to >= limit { return .None }
+            if after == 0 { after = p + 2 }
+            p = to
+            limit = to
+            continue
+        }
+        if n > 63 || p + 1 + n > b.len || out.len() > 255 { return .None }
+        if !out.is_empty() { out.push(46) }
+        out.push_bytes(b[p + 1..p + 1 + n])
+        p += 1 + n
+    }
+    .None
+}
+fn may_reach(ip: [u8; 16]) -> bool { ip[0] != 255 && !(ip[0] == 0 && ip[1] == 0) }
+/// Takes in one packet. `scope`: the network card it came by, without which an address of the link means nothing. True when it said something.
+pub fn Ears.hear(mut s: Ears, b: [u8], scope: u32) -> bool {
+    if b.len < 12 || b[2] & 0x80 == 0 { return false }
+    let at: u64 = 12
+    for _ in 0..two_be(b, 4) { let .Some((_, next)) = name_at(b, at) else { return false }; at = next + 4 }
+    let useful = false
+    for _ in 0..(two_be(b, 6) + two_be(b, 8) + two_be(b, 10)) {
+        let .Some((name, p)) = name_at(b, at) else { return useful }
+        if p + 10 > b.len { return useful }
+        let kind = two_be(b, p)
+        let dead = two_be(b, p + 4) == 0 && two_be(b, p + 6) == 0
+        let len = two_be(b, p + 8)
+        let from = p + 10
+        if from + len > b.len { return useful }
+        at = from + len
+        if !name.contains("._matter") && !name.ends_with(".local") { continue }
+        // Nobody keeps the whole network in mind.
+        if s.spots.len() + s.hosts.len() + s.places.len() > 600 { s.spots = Map.new(); s.hosts = Map.new(); s.places = Map.new(); s.paces = Map.new() }
+        if kind == PTR && name.contains("_matterc._udp") {
+            let .Some((spot, _)) = name_at(b, from) else { continue }
+            let all = s.spots.remove(name) ?? []
+            all.retain({ x => x != spot })
+            if !dead && all.len() < 64 { all.push(spot) }
+            s.spots.insert(name, all)
+            useful = true
+        } else if kind == SRV && len > 6 && name.contains("._matter") {
+            let .Some((host, _)) = name_at(b, from + 6) else { continue }
+            if dead { let _ = s.hosts.remove(name) } else { s.hosts.insert(name, (host, two_be(b, from + 4).to_u16())) }
+            useful = true
+        } else if kind == TXT && name.contains("._matter") {
+            let (idle, active, q) = (500u64, 300u64, from)
+            while q < at {
+                let n = b[q].to_u64()
+                if q + 1 + n > at { break }
+                let word = std.text.from_utf8_lossy(b[q + 1..q + 1 + n].to_vec())
+                if word.starts_with("SII=") { idle = std.num.clamp(std.num.parse_u64(word[4..]) ?? 500, 100, 3600000) }
+                if word.starts_with("SAI=") { active = std.num.clamp(std.num.parse_u64(word[4..]) ?? 300, 100, 60000) }
+                q += 1 + n
+            }
+            s.paces.insert(name, (idle, active))
+        } else if kind == AAAA && len == 16 {
+            let ip: [u8; 16] = [0; 16]
+            for i in 0..16u64 { ip[i] = b[from + i] }
+            if !may_reach(ip) { continue }
+            let near = ip[0] == 0xfe && ip[1] & 0xc0 == 0x80
+            let to = std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(ip), 0, if near { scope } else { 0 })
+            let all = s.places.remove(name) ?? []
+            all.retain({ x => x != to })
+            // The nearest first: it needs no route.
+            if !dead && all.len() < 8 { all.push(to); if near { all = joined_places(all.filter { x => x.scope_id() != 0 }, all.filter { x => x.scope_id() == 0 }) } }
+            s.places.insert(name, all)
+            useful = true
+        }
+    }
+    useful
+}
+fn joined_places(a: Vec<std.sys.SocketAddr>, b: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> { let out = a.clone(); for x in b { out.push(x) }; out }
+/// Where a name answers, when all of it is known.
+pub fn Ears.where_is(s: Ears, name: str) -> Vec<std.sys.SocketAddr> {
+    let .Some((host, port)) = s.hosts.lookup(name) else { return [] }
+    (s.places.lookup(host) ?? []).map { a => a.with_port(port) }
+}
+/// What to ask to know more of a name.
+pub fn Ears.missing(s: Ears, name: str) -> (str, u64) { match s.hosts.lookup(name) { .Some(h) => (h.0.clone(), AAAA), .None => (name.clone(), SRV) } }
+
+/// The network cards a device of the house may be behind, by number: not those of containers nor of tunnels.
+fn cards() -> Vec<u32> needs { std.sys.Fs } {
+    let out: Vec<u32> = []
+    for l in (std.sys.Fs.read_text("/proc/net/if_inet6") ?? "").lines() {
+        let w = l.split(" ").filter { x => !x.is_empty() }
+        // 20: it has an address of its link.
+        if w.len() < 6 || w[3] != "20" || ["veth", "br-", "docker", "tailscale", "tun", "wg", "virbr"].any({ x => w[5].starts_with(x) }) { continue }
+        let n = std.num.parse_u64_radix(w[1], 16) catch { _ => continue }
+        if !out.contains(n.to_u32()) { out.push(n.to_u32()) }
+    }
+    out
+}
+fn everyone(card: u32) -> std.sys.SocketAddr { std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr { hi: 0xff02000000000000, lo: 0xfb }, NAMES_PORT, card) }
+
+/// Opens the common line, beside any other that listens to it on this machine.
+fn open_ears(all: Vec<u32>) -> std.os.Fd needs { std.sys.Net, Wires } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Net.socket(.V6, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let yes: Vec<u8> = [1, 0, 0, 0]
+    let raw = std.os.BorrowedFd.raw_fd(fd.borrow())
+    let _ = Wires.turn(raw, 1, 2, yes)?
+    let _ = Wires.turn(raw, 1, 15, yes)?
+    // Only IPv6: each device of Matter has it.
+    let _ = Wires.turn(raw, 41, 26, yes)?
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified_v6(NAMES_PORT))?
+    for card in all {
+        let group = everyone(card)
+        let .V6 { ip, .. } = group else { continue }
+        let who = ip.octets()[..].to_vec()
+        who.push_u32_le(card)
+        let _ = Wires.turn(raw, 41, 20, who) catch { _ => 0 }
+        // Heard only on this link, by whoever is two rooms away.
+    }
+    let far: Vec<u8> = [255, 0, 0, 0]
+    let _ = Wires.turn(raw, 41, 18, far)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}

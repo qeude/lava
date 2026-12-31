@@ -1,11 +1,12 @@
-/// AES (FIPS 197) in CBC mode, which some devices of the house speak on the local network. Checked in tests.blood.
+/// AES (FIPS 197): in CBC mode, which some devices of the house speak on the local network, and in CCM mode, for Matter. Checked in tests.blood.
 /// Table lookups take a time that depends on the key: good enough at home, not for the internet.
 namespace lava
 
-/// The rounds' keys and both substitution tables.
-pub struct Aes { keys: Vec<u8>, there: Vec<u8>, back: Vec<u8>, turns: u64 }
+/// The rounds' keys.
+pub struct Aes { keys: Vec<u8>, turns: u64 }
 
-fn doubled(x: u8) -> u8 { ((x.to_u32() << 1) ^ (if x >= 128 { 0x11b } else { 0 }) & 0x1ff).to_u8() }
+@overflow(wrap)
+fn doubled(x: u8) -> u8 { (x << 1) ^ ((0 - (x >> 7)) & 0x1b) }
 
 fn times(x: u8, n: u8) -> u8 {
     let out: u8 = 0
@@ -15,10 +16,9 @@ fn times(x: u8, n: u8) -> u8 {
     out
 }
 
-/// `key`: 16, 24 or 32 bytes.
-pub fn Aes.new(key: Vec<u8>) -> Aes {
-    let there: Vec<u8> = Vec.zeroed_u8(256)
-    let back: Vec<u8> = Vec.zeroed_u8(256)
+/// The substitution table, and the one that undoes it.
+fn substitutes(back: bool) -> [u8; 256] {
+    let there: [u8; 256] = [0; 256]
     // Powers of 3 give every byte but 0; `q` runs the other way and stays the inverse of `p`.
     let p: u8 = 1
     let q: u8 = 1
@@ -26,46 +26,66 @@ pub fn Aes.new(key: Vec<u8>) -> Aes {
         p = p ^ doubled(p)
         q = times(q, 0xf6)
         let x = q.to_u32() | (q.to_u32() << 8)
-        let s = (((x ^ (x >> 7) ^ (x >> 6) ^ (x >> 5) ^ (x >> 4)) & 255) ^ 0x63).to_u8()
-        there[p.to_u64()] = s
+        there[p.to_u64()] = (((x ^ (x >> 7) ^ (x >> 6) ^ (x >> 5) ^ (x >> 4)) & 255) ^ 0x63).to_u8()
     }
     there[0] = 0x63
-    for i in 0..256u64 { back[there[i].to_u64()] = i.to_u8() }
-    let n = key.len() / 4
+    if !back { return there }
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[there[i].to_u64()] = i.to_u8() }
+    out
+}
+const THERE: [u8; 256] = substitutes(false)
+const BACK: [u8; 256] = substitutes(true)
+
+/// `key`: 16, 24 or 32 bytes.
+pub fn Aes.new(key: [u8]) -> Aes {
+    let n = key.len / 4
     let turns = n + 6
-    let keys = key.clone()
+    let keys: Vec<u8> = Vec.with_capacity((turns + 1) * 16)
+    for b in key { keys.push(b) }
     let ring: u8 = 1
     for i in n..(turns + 1) * 4 {
-        let w: Vec<u8> = keys[keys.len() - 4..].to_vec()
+        let at = keys.len() - 4
+        let w: [u8; 4] = [keys[at], keys[at + 1], keys[at + 2], keys[at + 3]]
         if i % n == 0 {
-            w = [there[w[1].to_u64()] ^ ring, there[w[2].to_u64()], there[w[3].to_u64()], there[w[0].to_u64()]]
+            w = [THERE[w[1].to_u64()] ^ ring, THERE[w[2].to_u64()], THERE[w[3].to_u64()], THERE[w[0].to_u64()]]
             ring = doubled(ring)
-        } else if n > 6 && i % n == 4 { for k in 0..4u64 { w[k] = there[w[k].to_u64()] } }
+        } else if n > 6 && i % n == 4 { for k in 0..4u64 { w[k] = THERE[w[k].to_u64()] } }
         for k in 0..4u64 { keys.push(keys[(i - n) * 4 + k] ^ w[k]) }
     }
-    Aes { keys, there, back, turns }
+    Aes { keys, turns }
 }
 
 fn Aes.mask(a: Aes, mut b: Vec<u8>, turn: u64) { for i in 0..16u64 { b[i] = b[i] ^ a.keys[turn * 16 + i] } }
 
-fn Aes.hide(a: Aes, mut b: Vec<u8>) {
-    a.mask(mut b, 0)
+/// One block of 16 bytes.
+fn Aes.cover(a: Aes, mut b: [u8; 16]) {
+    for i in 0..16u64 { b[i] = b[i] ^ a.keys[i] }
     for turn in 1..a.turns + 1 {
-        let c: Vec<u8> = Vec.zeroed_u8(16)
-        for i in 0..16u64 { c[i] = a.there[b[(i * 5) % 16].to_u64()] }
-        if turn < a.turns { for k in 0..4u64 { mix(mut c, k * 4, 2, 3, 1, 1) } }
-        b = move c
-        a.mask(mut b, turn)
+        let c: [u8; 16] = [0; 16]
+        for i in 0..16u64 { c[i] = THERE[b[(i * 5) % 16].to_u64()] }
+        if turn < a.turns {
+            for k in 0..4u64 {
+                let (w, x, y, z) = (c[k * 4], c[k * 4 + 1], c[k * 4 + 2], c[k * 4 + 3])
+                let all = w ^ x ^ y ^ z
+                c[k * 4] = w ^ all ^ doubled(w ^ x)
+                c[k * 4 + 1] = x ^ all ^ doubled(x ^ y)
+                c[k * 4 + 2] = y ^ all ^ doubled(y ^ z)
+                c[k * 4 + 3] = z ^ all ^ doubled(z ^ w)
+            }
+        }
+        for i in 0..16u64 { b[i] = c[i] ^ a.keys[turn * 16 + i] }
     }
 }
 
+fn Aes.hide(a: Aes, mut b: Vec<u8>) { let c: [u8; 16] = [0; 16]; for i in 0..16u64 { c[i] = b[i] }; a.cover(mut c); for i in 0..16u64 { b[i] = c[i] } }
 fn Aes.show(a: Aes, mut b: Vec<u8>) {
     for left in 0..a.turns {
         let turn = a.turns - left
         a.mask(mut b, turn)
         if turn < a.turns { for k in 0..4u64 { mix(mut b, k * 4, 14, 11, 13, 9) } }
         let c: Vec<u8> = Vec.zeroed_u8(16)
-        for i in 0..16u64 { c[(i * 5) % 16] = a.back[b[i].to_u64()] }
+        for i in 0..16u64 { c[(i * 5) % 16] = BACK[b[i].to_u64()] }
         b = move c
     }
     a.mask(mut b, 0)
@@ -79,10 +99,11 @@ fn mix(mut b: Vec<u8>, at: u64, x: u8, y: u8, z: u8, t: u8) {
 /// `data` must be whole blocks of 16 bytes; what is over is left out.
 pub fn Aes.cbc_hide(a: Aes, start: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(data.len())
-    let last = start.clone()
+    let last: [u8; 16] = [0; 16]
+    for i in 0..16u64 { last[i] = start[i] }
     for n in 0..data.len() / 16 {
         for i in 0..16u64 { last[i] = last[i] ^ data[n * 16 + i] }
-        a.hide(mut last)
+        a.cover(mut last)
         for i in 0..16u64 { out.push(last[i]) }
     }
     out
@@ -99,4 +120,62 @@ pub fn Aes.cbc_show(a: Aes, start: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
         last = move c
     }
     out
+}
+
+// ---- CCM (RFC 3610), as Matter uses it: a nonce of 13 bytes, a mark of 16, less than 64 kB ----
+
+pub const CCM_MARK: u64 = 16
+/// What proves nobody changed `extra` (sent in clear) nor `data`.
+fn Aes.ccm_mark(a: Aes, nonce: [u8], extra: [u8], data: [u8]) -> [u8; 16] {
+    let x: [u8; 16] = [0; 16]
+    x[0] = if extra.len > 0 { 0x79 } else { 0x39 }
+    for i in 0..13u64 { x[i + 1] = nonce[i] }
+    x[14] = (data.len >> 8).to_u8()
+    x[15] = (data.len & 255).to_u8()
+    a.cover(mut x)
+    if extra.len > 0 {
+        x[0] = x[0] ^ (extra.len >> 8).to_u8()
+        x[1] = x[1] ^ (extra.len & 255).to_u8()
+        let at: u64 = 2
+        for b in extra { x[at] = x[at] ^ b; at += 1; if at == 16 { a.cover(mut x); at = 0 } }
+        if at > 0 { a.cover(mut x) }
+    }
+    let at: u64 = 0
+    for b in data { x[at] = x[at] ^ b; at += 1; if at == 16 { a.cover(mut x); at = 0 } }
+    if at > 0 { a.cover(mut x) }
+    x
+}
+/// The bytes that hide the block `n`; number 0 hides the mark.
+fn Aes.ccm_veil(a: Aes, nonce: [u8], n: u64) -> [u8; 16] {
+    let x: [u8; 16] = [0; 16]
+    x[0] = 1
+    for i in 0..13u64 { x[i + 1] = nonce[i] }
+    x[14] = (n >> 8).to_u8()
+    x[15] = (n & 255).to_u8()
+    a.cover(mut x)
+    x
+}
+fn Aes.ccm_turn(a: Aes, nonce: [u8], data: [u8], mut out: Vec<u8>) {
+    let veil: [u8; 16] = [0; 16]
+    for i in 0..data.len { if i % 16 == 0 { veil = a.ccm_veil(nonce, i / 16 + 1) }; out.push(data[i] ^ veil[i % 16]) }
+}
+/// Adds to `out` what `data` becomes, then its mark.
+pub fn Aes.ccm_hide(a: Aes, nonce: [u8], extra: [u8], data: [u8], mut out: Vec<u8>) {
+    if nonce.len != 13 || extra.len >= 65280 || data.len > 65535 { return }
+    let mark = a.ccm_mark(nonce, extra, data)
+    a.ccm_turn(nonce, data, mut out)
+    let veil = a.ccm_veil(nonce, 0)
+    for i in 0..16u64 { out.push(mark[i] ^ veil[i]) }
+}
+/// None when it was not written with this key, or was changed on the way.
+pub fn Aes.ccm_show(a: Aes, nonce: [u8], extra: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if nonce.len != 13 || extra.len >= 65280 || data.len < CCM_MARK || data.len > 65535 { return .None }
+    let end = data.len - CCM_MARK
+    let out: Vec<u8> = Vec.with_capacity(end)
+    a.ccm_turn(nonce, data[..end], mut out)
+    let mark = a.ccm_mark(nonce, extra, out)
+    let veil = a.ccm_veil(nonce, 0)
+    let off: u8 = 0
+    for i in 0..16u64 { off = off | (mark[i] ^ veil[i] ^ data[end + i]) }
+    if off == 0 { .Some(out) } else { .None }
 }

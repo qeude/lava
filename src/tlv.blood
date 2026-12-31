@@ -1,0 +1,130 @@
+/// The way Matter writes everything it says (TLV): each value comes with its kind and, in a structure, its number.
+namespace lava
+
+// ---- writing ----
+
+pub const NO_TAG: i64 = -1
+pub const STRUCT: u8 = 0x15
+pub const ARRAY: u8 = 0x16
+pub const LIST: u8 = 0x17
+
+pub struct Tlv { b: Vec<u8> = [] }
+
+fn Tlv.head(mut t: Tlv, tag: i64, kind: u8) {
+    if tag < 0 { t.b.push(kind); return }
+    t.b.push(kind | 0x20)
+    t.b.push((tag & 255).to_u8())
+}
+/// Begins a structure, an array or a list, which `end` closes.
+pub fn Tlv.open(mut t: Tlv, tag: i64, kind: u8) { t.head(tag, kind) }
+pub fn Tlv.end(mut t: Tlv) { t.b.push(0x18) }
+pub fn Tlv.uint(mut t: Tlv, tag: i64, n: u64) {
+    if n < 256 { t.head(tag, 4); t.b.push(n.to_u8()) }
+    else if n < 65536 { t.head(tag, 5); t.b.push_u16_le(n.to_u16()) }
+    else if n < 4294967296 { t.head(tag, 6); t.b.push_u32_le(n.to_u32()) }
+    else { t.head(tag, 7); t.b.push_u64_le(n) }
+}
+pub fn Tlv.int(mut t: Tlv, tag: i64, n: i64) {
+    let size: u64 = if n >= -128 && n < 128 { 0 } else if n >= -32768 && n < 32768 { 1 } else if n >= -2147483648 && n < 2147483648 { 2 } else { 3 }
+    t.head(tag, size.to_u8())
+    for i in 0..(1u64 << size) { t.b.push(((n >> (i * 8).to_i64()) & 255).to_u8()) }
+}
+pub fn Tlv.bool(mut t: Tlv, tag: i64, yes: bool) { t.head(tag, if yes { 9 } else { 8 }) }
+pub fn Tlv.real(mut t: Tlv, tag: i64, x: f64) { t.head(tag, 10); t.b.push_u32_le(std.f32.to_bits(x.to_f32())) }
+pub fn Tlv.null(mut t: Tlv, tag: i64) { t.head(tag, 0x14) }
+fn Tlv.long(mut t: Tlv, tag: i64, kind: u8, b: [u8]) {
+    if b.len < 256 { t.head(tag, kind); t.b.push(b.len.to_u8()) } else { t.head(tag, kind + 1); t.b.push_u16_le(b.len.to_u16()) }
+    t.b.push_bytes(b)
+}
+pub fn Tlv.bytes(mut t: Tlv, tag: i64, b: [u8]) { t.long(tag, 0x10, b) }
+pub fn Tlv.text(mut t: Tlv, tag: i64, s: str) { t.long(tag, 0x0c, std.bytes.of_str(s)) }
+
+// ---- reading ----
+
+/// One value: where it lies in the message. `n`: a whole number, or the bits of a fraction. A structure lies between its beginning and its end.
+@derive(Copy)
+pub struct Grain { tag: i64, kind: u8, n: u64 = 0, at: u64 = 0, len: u64 = 0 }
+
+fn little(b: [u8], at: u64, len: u64) -> u64 { let n: u64 = 0; for i in 0..len { n = n | (b[at + i].to_u64() << (i * 8)) }; n }
+
+/// The value that begins at `at`, and where the next one does; none when the message is cut or makes no sense.
+fn grain_at(b: [u8], at: u64) -> Option<(Grain, u64)> {
+    if at >= b.len { return .None }
+    let kind = b[at] & 31
+    let wide: u64 = match b[at] >> 5 { 0 => 0, 1 => 1, 2 | 4 => 2, 3 | 5 => 4, 6 => 6, _ => 8 }
+    let p = at + 1
+    if p + wide > b.len { return .None }
+    // Of a long number only the last part matters: no two values of a structure differ by the rest.
+    let tag = if wide == 0 { NO_TAG } else if wide > 4 { little(b, p + wide - (wide - 4), wide - 4).to_i64() } else { little(b, p, wide).to_i64() }
+    p += wide
+    if kind == 8 || kind == 9 { return .Some((Grain { tag, kind, n: (kind - 8).to_u64() }, p)) }
+    if kind == 0x14 || kind == 0x18 || kind >= STRUCT && kind <= LIST { return .Some((Grain { tag, kind, at: p }, p)) }
+    if kind > 0x14 { return .None }
+    let size = 1u64 << (if kind == 10 { 2u64 } else if kind == 11 { 3u64 } else { (kind & 3).to_u64() })
+    if p + size > b.len { return .None }
+    let n = little(b, p, size)
+    p += size
+    if kind < 12 { return .Some((Grain { tag, kind, n, at: p - size, len: size }, p)) }
+    if n > b.len - p { return .None }
+    .Some((Grain { tag, kind, at: p, len: n }, p + n))
+}
+/// The end of what `open` began.
+fn past(b: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let at = from
+    while true {
+        let .Some((p, next)) = grain_at(b, at) else { return .None }
+        at = next
+        if p.kind == 0x18 { depth -= 1; if depth == 0 { return .Some(at) } }
+        if p.kind >= STRUCT && p.kind <= LIST { depth += 1 }
+    }
+    .None
+}
+fn whole_grain(b: [u8], at: u64) -> Option<(Grain, u64)> {
+    let .Some((p, next)) = grain_at(b, at) else { return .None }
+    if p.kind == 0x18 { return .None }
+    if p.kind < STRUCT { return .Some((p, next)) }
+    let .Some(end) = past(b, next) else { return .None }
+    p.len = end - 1 - p.at
+    .Some((p, end))
+}
+/// The one value a message is made of.
+pub fn root_of(b: [u8]) -> Option<Grain> { match whole_grain(b, 0) { .Some(x) => .Some(x.0), .None => .None } }
+/// What a structure, an array or a list holds; nothing for any other value.
+pub fn grains(b: [u8], p: Grain) -> Vec<Grain> {
+    let out: Vec<Grain> = []
+    if p.kind < STRUCT || p.kind > LIST { return out }
+    let at = p.at
+    while at < p.at + p.len { let .Some((x, next)) = whole_grain(b, at) else { break }; out.push(x); at = next }
+    out
+}
+/// What a structure holds under a number.
+pub fn under(b: [u8], p: Grain, tag: i64) -> Option<Grain> {
+    if p.kind < STRUCT || p.kind > LIST { return .None }
+    let at = p.at
+    while at < p.at + p.len { let .Some((x, next)) = whole_grain(b, at) else { break }; if x.tag == tag { return .Some(x) }; at = next }
+    .None
+}
+/// The same, going down one number after the other.
+pub fn far_under(b: [u8], p: Grain, tags: [i64]) -> Option<Grain> { let at = p; for t in tags { let .Some(x) = under(b, at, t) else { return .None }; at = x }; .Some(at) }
+pub fn uint_in(b: [u8], p: Grain, tag: i64) -> Option<u64> { let .Some(x) = under(b, p, tag) else { return .None }; if x.kind >= 4 && x.kind < 8 { .Some(x.n) } else { .None } }
+pub fn bool_in(b: [u8], p: Grain, tag: i64) -> bool { match under(b, p, tag) { .Some(x) => x.kind == 9, .None => false } }
+pub fn bytes_in(b: [u8], p: Grain, tag: i64) -> Option<Vec<u8>> { let .Some(x) = under(b, p, tag) else { return .None }; if x.kind >= 0x10 && x.kind < 0x14 { .Some(b[x.at..x.at + x.len].to_vec()) } else { .None } }
+
+/// A value as the rest of the house reads it: the fields of a structure go by their number, bytes are in base64.
+pub fn val_of(b: [u8], p: Grain, depth: u64) -> Val {
+    if p.kind < 4 {
+        let size = p.len * 8
+        return .Int(if size < 64 && (p.n >> (size - 1)) & 1 == 1 { p.n.to_i64() - (1i64 << size.to_i64()) } else { if p.n >> 63 == 1 { 0 - (~p.n).to_i64() - 1 } else { p.n.to_i64() } })
+    }
+    if p.kind < 8 { return if p.n > 9223372036854775807 { .Float(p.n.to_f64()) } else { .Int(p.n.to_i64()) } }
+    if p.kind < 10 { return .Bool(p.kind == 9) }
+    if p.kind == 10 { return .Float(std.f32.from_bits(p.n.to_u32()).to_f64()) }
+    if p.kind == 11 { return .Float(std.f64.from_bits(p.n)) }
+    if p.kind < 0x10 { return .Text(std.text.from_utf8_lossy(b[p.at..p.at + p.len].to_vec())) }
+    if p.kind < 0x14 { return .Text(std.enc.base64_str(b[p.at..p.at + p.len], .Standard)) }
+    if p.kind == 0x14 || depth > 12 { return .None }
+    let all = grains(b, p)
+    if p.kind == ARRAY || all.any({ x => x.tag == NO_TAG }) { return .List(all.map { x => val_of(b, x, depth + 1) }) }
+    .Dict(all.map { x => Member { key: "${x.tag}", value: val_of(b, x, depth + 1) } })
+}

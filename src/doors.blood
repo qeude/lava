@@ -1,0 +1,257 @@
+/// How Lava and a Matter device open a session: with the pairing code the first time (PASE), with the papers of the house after that (CASE).
+/// Nothing here touches the network: each function reads one message and gives the next.
+namespace lava
+
+/// What a session needs once it is open. `mine` and `theirs`: its number on each side. `proof`: what the maker's key signs with, while pairing.
+pub struct Opened { mine: u16, theirs: u16, ours: Vec<u8>, others: Vec<u8>, proof: Vec<u8>, idle: u64 = 500, active: u64 = 300 }
+/// What to do after a message.
+pub enum Knock { Say { code: u8, body: Vec<u8> }, Open { at: Opened }, Wait, Shut { why: str } }
+
+const REPORT: u8 = 0x40
+const PAIR_M: str = "04886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f5ff355163e43ce224e0b0e65ff02ac8e5c7be09419c785e0ca547d55a12e2d20"
+const PAIR_N: str = "04d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b4907d60aa6bfade45008a636337f5168c64d9bd36034808cd564490b1e656edbe7"
+
+/// A status, as either side ends an exchange: 0 is well.
+pub fn status_body(general: u16, family: u32, code: u16) -> Vec<u8> { let b: Vec<u8> = []; b.push_u16_le(general); b.push_u32_le(family); b.push_u16_le(code); b }
+/// The code of a status, None when it is well.
+fn trouble_in(b: [u8]) -> Option<u64> { if b.len < 8 { return .Some(65535) }; if little(b, 0, 2) == 0 { .None } else { .Some(little(b, 6, 2)) } }
+/// How long the other may sleep, when it says so.
+fn paces(b: [u8], p: Grain, tag: i64) -> (u64, u64) {
+    let .Some(s) = under(b, p, tag) else { return (500, 300) }
+    (std.num.clamp(uint_in(b, s, 1) ?? 500, 100, 3600000), std.num.clamp(uint_in(b, s, 2) ?? 300, 100, 60000))
+}
+fn hashed(b: [u8]) -> Vec<u8> { std.crypto.sha256(b)[..].to_vec() }
+
+// ---- the pairing code ----
+
+/// The two numbers a code stands for, w0 and w1.
+pub fn code_numbers(pin: u64, salt: [u8], turns: u64) -> (Vec<u8>, Vec<u8>) {
+    let word: Vec<u8> = []
+    word.push_u32_le(pin.to_u32())
+    let both = std.crypto.pbkdf2_hmac_sha256(word, salt, turns.to_u32(), 80) catch { _ => return ([], []) }
+    (scalar_of(both[..40]), scalar_of(both[40..80]))
+}
+
+/// `random`, `secret`: made by who calls, 32 bytes and a key.
+pub struct Pase { pin: u64, mine: u16, random: Vec<u8>, secret: Vec<u8>, theirs: u16 = 0, first: Vec<u8> = [], point: Vec<u8> = [], w0: Vec<u8> = [], w1: Vec<u8> = [], context: Vec<u8> = [], key: Vec<u8> = [], stage: u64 = 0, idle: u64 = 500, active: u64 = 300 }
+
+pub fn Pase.begin(mut p: Pase) -> Knock {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, p.random)
+    t.uint(2, p.mine.to_u64())
+    t.uint(3, 0)
+    t.bool(4, false)
+    t.end()
+    p.first = t.b.clone()
+    p.stage = 1
+    .Say { code: 0x20, body: t.b }
+}
+pub fn Pase.heard(mut p: Pase, code: u8, b: [u8]) -> Knock {
+    if code == REPORT {
+        if p.stage == 3 && trouble_in(b) is .None {
+            let keys = derived(p.key, [], "SessionKeys", 48)
+            return .Open { at: Opened { mine: p.mine, theirs: p.theirs, ours: keys[..16].to_vec(), others: keys[16..32].to_vec(), proof: keys[32..48].to_vec(), idle: p.idle, active: p.active } }
+        }
+        // 4: busy, and it will tell when it no longer is.
+        return .Shut { why: if p.stage == 3 { "the code is wrong" } else if trouble_in(b) == .Some(4) { "it is busy" } else { "it refuses to pair" } }
+    }
+    let .Some(r) = root_of(b) else { return .Shut { why: "it answers nonsense" } }
+    if code == 0x21 && p.stage == 1 {
+        let (.Some(back), .Some(theirs), .Some(terms)) = (bytes_in(b, r, 1), uint_in(b, r, 3), under(b, r, 4)) else { return .Shut { why: "it answers nonsense" } }
+        let (.Some(turns), .Some(salt)) = (uint_in(b, terms, 1), bytes_in(b, terms, 2)) else { return .Shut { why: "it answers nonsense" } }
+        if back != p.random || theirs == 0 || theirs > 65535 || turns < 1000 || turns > 100000 || salt.len() < 16 || salt.len() > 32 { return .Shut { why: "it answers nonsense" } }
+        let (idle, active) = paces(b, r, 5)
+        p.idle = idle
+        p.active = active
+        p.theirs = theirs.to_u16()
+        let (w0, w1) = code_numbers(p.pin, salt, turns)
+        p.w0 = w0
+        p.w1 = w1
+        p.context = hashed(joined([std.bytes.of_str("CHIP PAKE V1 Commissioning"), p.first.clone(), b.to_vec()]))
+        let .Some(x) = mixed(p.secret, curve_base(), p.w0, unhex(PAIR_M), false) else { return .Shut { why: "the code can't be used" } }
+        p.point = x
+        p.stage = 2
+        let t = Tlv {}
+        t.open(NO_TAG, STRUCT)
+        t.bytes(1, p.point)
+        t.end()
+        return .Say { code: 0x22, body: t.b }
+    }
+    if code == 0x23 && p.stage == 2 {
+        let (.Some(y), .Some(mark)) = (bytes_in(b, r, 1), bytes_in(b, r, 2)) else { return .Shut { why: "it answers nonsense" } }
+        if !is_point(y) { return .Shut { why: "it answers nonsense" } }
+        // What both sides share if they have the same code: the other's point without its cover.
+        let (.Some(z), .Some(v)) = (uncovered(y, p.w0, p.secret), uncovered(y, p.w0, p.w1)) else { return .Shut { why: "the code is wrong" } }
+        let keys = pase_keys(p.context, p.point, y, z, v, p.w0)
+        if !std.crypto.hmac_sha256_verify(keys.2, p.point, mark) { return .Shut { why: "the code is wrong" } }
+        p.key = keys.0.clone()
+        p.stage = 3
+        let t = Tlv {}
+        t.open(NO_TAG, STRUCT)
+        t.bytes(1, std.crypto.hmac_sha256(keys.1, y))
+        t.end()
+        return .Say { code: 0x24, body: t.b }
+    }
+    .Shut { why: "it says something else" }
+}
+/// k(Y - w0 N), in one go: kY - (k w0)N.
+fn uncovered(y: [u8], w0: [u8], k: [u8]) -> Option<Vec<u8>> { mixed(k, y, scalar_times(k, w0), unhex(PAIR_N), true) }
+/// The session's secret and the keys of the two marks, ours then theirs.
+pub fn pase_keys(context: [u8], x: [u8], y: [u8], z: [u8], v: [u8], w0: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let all: Vec<u8> = []
+    for part in [context.to_vec(), [], [], unhex(PAIR_M), unhex(PAIR_N), x.to_vec(), y.to_vec(), z.to_vec(), v.to_vec(), w0.to_vec()] { all.push_u64_le(part.len()); all.push_bytes(part) }
+    let sum = hashed(all)
+    let marks = derived(sum[..16], [], "ConfirmationKeys", 32)
+    (sum[16..32].to_vec(), marks[..16].to_vec(), marks[16..32].to_vec())
+}
+
+// ---- the papers of the house ----
+
+pub struct Case { node: u64, mine: u16, random: Vec<u8>, secret: Vec<u8>, theirs: u16 = 0, first: Vec<u8> = [], second: Vec<u8> = [], third: Vec<u8> = [], key: Vec<u8> = [], stage: u64 = 0, idle: u64 = 500, active: u64 = 300 }
+
+pub fn Case.begin(mut c: Case, r: Realm) -> Knock {
+    let whom: Vec<u8> = c.random.clone()
+    whom.push_bytes(r.root_point)
+    whom.push_u64_le(FABRIC)
+    whom.push_u64_le(c.node)
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, c.random)
+    t.uint(2, c.mine.to_u64())
+    t.bytes(3, std.crypto.hmac_sha256(r.group, whom))
+    t.bytes(4, public_key(c.secret))
+    t.end()
+    c.first = t.b.clone()
+    c.stage = 1
+    .Say { code: 0x30, body: t.b }
+}
+/// The part both sign: their own certificate, then the two points of the moment.
+fn signed_part(paper: [u8], own: [u8], other: [u8]) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, paper)
+    t.bytes(3, own)
+    t.bytes(4, other)
+    t.end()
+    t.b
+}
+pub fn Case.heard(mut c: Case, r: Realm, code: u8, b: [u8]) -> Knock {
+    if code == REPORT {
+        if c.stage == 2 && trouble_in(b) is .None {
+            let salt = joined([r.group.clone(), hashed(joined([c.first.clone(), c.second.clone(), c.third.clone()]))])
+            let keys = derived(c.key, salt, "SessionKeys", 48)
+            return .Open { at: Opened { mine: c.mine, theirs: c.theirs, ours: keys[..16].to_vec(), others: keys[16..32].to_vec(), proof: [], idle: c.idle, active: c.active } }
+        }
+        return .Shut { why: match trouble_in(b) { .Some(4) => "it is busy", .Some(1) => "it no longer knows this house", _ => "it refuses the session" } }
+    }
+    let .Some(p) = root_of(b) else { return .Shut { why: "it answers nonsense" } }
+    if code != 0x31 || c.stage != 1 { return .Shut { why: "it says something else" } }
+    let (.Some(random), .Some(theirs), .Some(point), .Some(hidden)) = (bytes_in(b, p, 1), uint_in(b, p, 2), bytes_in(b, p, 3), bytes_in(b, p, 4)) else { return .Shut { why: "it answers nonsense" } }
+    let .Some(shared) = shared_secret(c.secret, point) else { return .Shut { why: "it answers nonsense" } }
+    if theirs == 0 || theirs > 65535 { return .Shut { why: "it answers nonsense" } }
+    let own = public_key(c.secret)
+    let salt = joined([r.group.clone(), random, point.clone(), hashed(c.first)])
+    let .Some(plain) = Aes.new(derived(shared, salt, "Sigma2", 16)).ccm_show(std.bytes.of_str("NCASE_Sigma2N"), [], hidden) else { return .Shut { why: "it is not the one it says" } }
+    let .Some(q) = root_of(plain) else { return .Shut { why: "it answers nonsense" } }
+    let (.Some(paper), .Some(seal)) = (bytes_in(plain, q, 1), bytes_in(plain, q, 3)) else { return .Shut { why: "it answers nonsense" } }
+    // Only this house gives papers here, and it never lets another sign in its place.
+    let .Some(key) = r.reads(paper, c.node) else { return .Shut { why: "its papers are not from this house" } }
+    if under(plain, q, 2) is .Some(_) || !signed_p256(key, signed_part(paper, point, own), seal) { return .Shut { why: "it is not the one it says" } }
+    let (idle, active) = paces(b, p, 5)
+    c.idle = idle
+    c.active = active
+    c.theirs = theirs.to_u16()
+    c.key = shared
+    c.second = b.to_vec()
+    let mine = Tlv {}
+    mine.open(NO_TAG, STRUCT)
+    mine.bytes(1, r.own_paper)
+    mine.bytes(3, sign_p256(r.own, signed_part(r.own_paper, own, point)))
+    mine.end()
+    let veiled: Vec<u8> = []
+    let salt3 = joined([r.group.clone(), hashed(joined([c.first.clone(), c.second.clone()]))])
+    Aes.new(derived(c.key, salt3, "Sigma3", 16)).ccm_hide(std.bytes.of_str("NCASE_Sigma3N"), [], mine.b, mut veiled)
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, veiled)
+    t.end()
+    c.third = t.b.clone()
+    c.stage = 2
+    .Say { code: 0x32, body: t.b }
+}
+
+// ---- the code people type ----
+
+/// What a pairing code says. `long`: the whole of `mark`, twelve bits, not only its four first.
+@derive(Eq)
+pub struct Slip { pin: u64, mark: u64, long: bool }
+
+const BASE38: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-."
+/// The eleven or twenty-one digits printed on the device, or the text of its QR code.
+pub fn code_of(typed: str) -> Option<Slip> {
+    let s = typed.trim()
+    if s.starts_with("MT:") {
+        let (body, bits) = (std.bytes.of_str(s[3..]), Vec.new<u8>())
+        let i: u64 = 0
+        while i < body.len() {
+            let n = std.num.min(body.len() - i, 5)
+            let whole: u64 = 0
+            let turn: u64 = 0
+            for k in 0..n {
+                let .Some(d) = std.bytes.of_str(BASE38).find_index({ c => c == body[i + k] }) else { return .None }
+                let by: u64 = 1
+                for _ in 0..k { by = by * 38 }
+                whole += d * by
+                turn += 1
+            }
+            for k in 0..(match turn { 5 => 3u64, 4 => 2, 2 => 1, _ => return .None }) { bits.push(((whole >> (k * 8)) & 255).to_u8()) }
+            i += n
+        }
+        if bits.len() < 11 { return .None }
+        let c = Slip { mark: bits_at(bits, 45, 12), pin: bits_at(bits, 57, 27), long: true }
+        return if bits_at(bits, 0, 3) == 0 && good_pin(c.pin) { .Some(c) } else { .None }
+    }
+    let digits: Vec<u64> = []
+    for x in std.bytes.of_str(s) { if x >= 48 && x <= 57 { digits.push((x - 48).to_u64()) } else if x != 45 && x != 32 { return .None } }
+    if digits.len() != 11 && digits.len() != 21 || !verhoeff(digits) { return .None }
+    let (one, two, three) = (digits[0], digits_at(digits, 1, 5), digits_at(digits, 6, 4))
+    if one > 7 || (one & 4 != 0) != (digits.len() == 21) { return .None }
+    let c = Slip { mark: ((one & 3) << 2) | (two >> 14), pin: (two & 16383) | (three << 14), long: false }
+    if good_pin(c.pin) { .Some(c) } else { .None }
+}
+fn bits_at(b: [u8], from: u64, len: u64) -> u64 { let n: u64 = 0; for k in 0..len { n = n | (((b[(from + k) / 8] >> ((from + k) % 8).to_u8()) & 1).to_u64() << k) }; n }
+fn digits_at(d: Vec<u64>, from: u64, len: u64) -> u64 { let n: u64 = 0; for k in 0..len { n = n * 10 + d[from + k] }; n }
+fn padded_to(n: u64, len: u64) -> str { let t = "$n"; while t.len() < len { t = "0$t" }; t }
+fn good_pin(n: u64) -> bool { n > 0 && n < 99999999 && n % 11111111 != 0 && n != 12345678 && n != 87654321 }
+
+/// The product of two moves of a pentagon, by which the last digit of a code is worked out.
+fn spun(a: u64, b: u64) -> u64 { if a < 5 { if b < 5 { (a + b) % 5 } else { 5 + (a + b) % 5 } } else if b < 5 { 5 + (a - b) % 5 } else { (a + 5 - b) % 5 } }
+fn stirred(n: u64, turns: u64) -> u64 { let x = n; for _ in 0..turns % 8 { x = [1u64, 5, 7, 6, 2, 8, 3, 0, 9, 4][x] }; x }
+fn verhoeff(digits: Vec<u64>) -> bool { let c: u64 = 0; for i in 0..digits.len() { c = spun(c, stirred(digits[digits.len() - 1 - i], i)) }; c == 0 }
+/// The eleven digits for a device whose window Lava opened.
+pub fn digits_for(pin: u64, mark: u64) -> str {
+    let s: str = "${mark >> 10}"
+    s.push(padded_to(((mark & 0x300) << 6) | (pin & 16383), 5))
+    s.push(padded_to(pin >> 14, 4))
+    for d in 0..10u64 { let all: Vec<u64> = std.bytes.of_str(s).map { x => (x - 48).to_u64() }; all.push(d); if verhoeff(all) { s.push("$d"); break } }
+    s
+}
+/// The text of the QR code for the same.
+pub fn qr_for(pin: u64, mark: u64, maker: u64, product: u64) -> str {
+    let bits: Vec<u8> = Vec.filled(11, 0u8)
+    let at: u64 = 0
+    // Version, maker, product, the ordinary way, found on the network.
+    for part in [(0u64, 3u64), (maker, 16), (product, 16), (0, 2), (4, 8), (mark, 12), (pin, 27), (0, 4)] { for k in 0..part.1 { if (part.0 >> k) & 1 == 1 { bits[at / 8] = bits[at / 8] | (1u8 << (at % 8).to_u8()) }; at += 1 } }
+    let s: str = "MT:"
+    let i: u64 = 0
+    while i < 11 {
+        let n = std.num.min(11 - i, 3)
+        let whole = little(bits, i, n)
+        for _ in 0..(if n == 3 { 5u64 } else { 4 }) { s.push(BASE38[whole % 38..whole % 38 + 1].clone()); whole = whole / 38 }
+        i += n
+    }
+    s
+}
+/// What a device must keep to know the code without holding it, to open its window: w0 and the point of w1.
+pub fn verifier_for(pin: u64, salt: [u8], turns: u64) -> Vec<u8> { let (w0, w1) = code_numbers(pin, salt, turns); joined([w0, public_key(w1)]) }

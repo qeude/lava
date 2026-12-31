@@ -40,6 +40,8 @@ const page = fs.readFileSync(W + '/index.html', 'utf8'); if (!page.includes('/la
 fs.copyFileSync(new URL('../page/lava.js', import.meta.url), W + '/lava.js');
 // The authority that signs the Freebox's certificate.
 fs.copyFileSync(new URL('../page/freebox.pem', import.meta.url), R + '/freebox.pem');
+// Who may vouch for the makers of Matter devices, and their names.
+fs.copyFileSync(new URL('../page/makers.txt', import.meta.url), R + '/makers.txt');
 // The nightly backup.
 fs.copyFileSync(new URL('../page/backup.sh', import.meta.url), R + '/backup.sh');
 // What Matter's entities are called, even when that Home Assistant has none.

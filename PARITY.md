@@ -25,7 +25,7 @@
 | Govee thermometer | yes | none to give |
 | Zigbee bulb and remote | the dongle opens; both were already silent under Home Assistant | simulator: 192 steps against ZHA (`ref/zigbee_test.py`) |
 | Midea air conditioner | no, it is unplugged | simulator, against the original integration (`ref/midea_test.py`) |
-| Matter | none in the house yet | 12 virtual devices on a real matterjs-server, against Home Assistant (`ref/matter_test.mjs`) |
+| Matter | none in the house yet | 12 virtual devices made with matter.js, against Home Assistant (`ref/matter_test.mjs`); the official sample application |
 
 ## With a real phone
 
@@ -38,5 +38,6 @@ The app connects, shows the dashboard, gives orders and sends its sensors. A not
 - Updates of integrations and firmware
 - The voice assistant and speech
 - The vacuum's maps, HomeKit cameras
-- Matter: vacuums, valves, water heaters, chargers, pumps, appliances, closures, sirens, chimes, cameras, lock users and codes, the network map, and entities that
+- Matter: pairing over Bluetooth, updates of the devices, the signature of a device's certification and the list of withdrawn makers (its maker's
+  certificate is checked), vacuums, valves, water heaters, chargers, pumps, appliances, closures, sirens, chimes, cameras, lock users and codes, the network map, and entities that
   are off by default. A power strip is one device with numbered entities

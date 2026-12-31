@@ -1,4 +1,4 @@
-// Checks Lava's Matter driver against a real matterjs-server and virtual devices (ref/matter_devices.mjs), and holds what it shows and
+// Checks how Lava speaks Matter against virtual devices made with matter.js (ref/matter_devices.mjs), and holds what it shows and
 // what the devices become against ref/matter_ha.json, which the real Home Assistant gave with the same devices and the same orders.
 //   node ref/matter_test.mjs                         about 3 minutes; needs docker, sudo, build/lava, web/ and release/
 //   node ref/matter_test.mjs record BASE USER PASS   writes ref/matter_ha.json from the Home Assistant at BASE, in the same network as the devices
@@ -7,7 +7,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync, spawn, spawnSync } from 'node:child_process'; import { fileURLToPath } from 'node:url';
 import { STEPS, SETTINGS, SAID } from './matter_steps.mjs';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url))), W = ROOT + '/build/matter_test', GOLD = ROOT + '/ref/matter_ha.json', IMAGE = 'ghcr.io/matter-js/matterjs-server:stable';
-const DEV = 'lava-matter-test-dev', SRV = 'lava-matter-test', NET = 'lava-matter-test-net', URL_ = 'ws://127.0.0.1:5581/ws', PORT = 18140, PASS = 'a-long-password';
+const DEV = 'lava-matter-test-dev', NET = 'lava-matter-test-net', PORT = 18140, PASS = 'a-long-password';
 const docker = (...a) => execFileSync('sudo', ['docker', ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const until = async (f, ms = 20000) => { const end = Date.now() + ms; for (;;) { let v; try { v = await f(); } catch { } if (v) return v; if (Date.now() > end) return v; await wait(200); } };
@@ -16,15 +16,14 @@ const inside = (...a) => ['nsenter', '-t', docker('inspect', '-f', '{{.State.Pid
 // ---- outside: the containers, then this file again inside their network ----
 if (!process.env.MATTER_INSIDE) {
   const record = process.argv[2] === 'record', again = process.argv[2] === 'again', keep = process.env.KEEP || record || again;
-  const down = () => { for (const c of [SRV, DEV]) spawnSync('sudo', ['docker', 'rm', '-f', c]); spawnSync('sudo', ['docker', 'network', 'rm', NET]); spawnSync('sudo', ['rm', '-rf', W + '/srv', W + '/dev']); };
+  const down = () => { spawnSync('sudo', ['docker', 'rm', '-f', DEV]); spawnSync('sudo', ['docker', 'network', 'rm', NET]); spawnSync('sudo', ['rm', '-rf', W + '/dev']); };
   if (!record && !again) {
     if (spawnSync('sudo', ['docker', 'container', 'inspect', DEV]).status === 0 && !process.env.KEEP) { console.error(`${DEV} exists already: remove it, or use KEEP=1`); process.exit(2); }
-    down(); for (const d of ['srv', 'dev']) fs.mkdirSync(W + '/' + d, { recursive: true });
+    down(); fs.mkdirSync(W + '/dev', { recursive: true });
     docker('network', 'create', '--internal', '--ipv6', NET);
     docker('run', '-d', '--name', DEV, '--network', NET, '-v', ROOT + '/ref/matter_devices.mjs:/app/t/matter_devices.mjs:ro', '-v', W + '/dev:/s', '-e', 'STORAGE_PATH=/s', '-e', 'MATTER_STORAGE_PATH=/s', '-e', 'MATTER_LOG_LEVEL=warn', '--entrypoint', 'node', IMAGE, '/app/t/matter_devices.mjs');
-    docker('run', '-d', '--name', SRV, '--network', 'container:' + DEV, '-v', W + '/srv:/data', '-e', 'PORT=5581', '-e', 'LISTEN_ADDRESS=127.0.0.1', '-e', 'DCL_OFFLINE=true', '-e', 'DISABLE_OTA=true', '-e', 'ENABLE_TEST_NET_DCL=true', IMAGE);
   }
-  const r = spawnSync('sudo', inside('MATTER_INSIDE=1', process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)), { stdio: 'inherit' });
+  const r = spawnSync('sudo', inside('MATTER_INSIDE=1', ...(process.env.LAVA ? ['LAVA=' + process.env.LAVA] : []), ...(process.env.LOUD ? ['LOUD=1'] : []), process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)), { stdio: 'inherit' });
   if (!keep) down();
   process.exit(r.status ?? 1);
 }
@@ -95,19 +94,20 @@ const start = async (set, fresh) => {
     fs.writeFileSync(D + '/home.json', JSON.stringify({ time_zone: 'Europe/Paris', version: '2026.12.4', place: { name: 'Home', latitude: 48.8, longitude: 2.3, elevation: 35, radius: 100 }, ...set.home }));
     fs.writeFileSync(D + '/registry/integrations.json', JSON.stringify([{ entry_id: '01MATTERTESTENTRY000000000', domain: 'matter', title: 'Matter' }]));
     fs.mkdirSync(D + '/results'); fs.writeFileSync(D + '/results/config.area_registry.list.json', JSON.stringify([{ area_id: 'salon', name: 'Salon', floor_id: null }]));
-    for (const u of [['Test', 'test'], ['Guest', 'guest', 'guest']]) execFileSync(ROOT + '/build/lava', ['user', D, ...u], { input: PASS + '\n' }); }
+    for (const u of [['Test', 'test'], ['Guest', 'guest', 'guest']]) execFileSync((process.env.LAVA ?? ROOT + '/build/lava'), ['user', D, ...u], { input: PASS + '\n' }); }
   if (set) fs.writeFileSync(D + '/devices.json', JSON.stringify({ names: {}, ...set.gear }));
-  child = spawn(ROOT + '/build/lava', ['serve', D, ROOT + '/web', ROOT + '/release', String(PORT)]); child.stderr.on('data', x => { log += x; });
+  child = spawn((process.env.LAVA ?? ROOT + '/build/lava'), ['serve', D, ROOT + '/web', ROOT + '/release', String(PORT)]); child.on('exit', (c, sig) => { if (c || sig) console.log('lava ended', c, sig); }); child.stderr.on('data', x => { log += x; if (process.env.LOUD) process.stderr.write(x); });
   await until(async () => (await fetch(`http://127.0.0.1:${PORT}/manifest.json`)).ok, 10000);
   return new House(`http://127.0.0.1:${PORT}`).login('test', PASS);
 };
 const stop = async () => { const gone = new Promise(r => child.once('exit', r)); child.kill('SIGTERM'); await gone; };
 const memory = () => Number(fs.readFileSync(`/proc/${child.pid}/status`, 'utf8').match(/VmRSS:\s+(\d+)/)[1]);
-const tool = (...a) => spawnSync(ROOT + '/tools/matter.sh', a, { env: { ...process.env, MATTER_URL: URL_ }, encoding: 'utf8' });
-const server = (...a) => execFileSync('sudo', ['docker', ...a, SRV], { stdio: 'ignore' });
+const tool = (...a) => spawnSync(ROOT + '/tools/matter.sh', a, { env: { ...process.env, LAVA_HOUSE: D, LAVA_PORT: String(PORT) }, encoding: 'utf8' });
+// Nothing passes any more between Lava and the devices, as when they have no power: what is said meanwhile is lost.
+const freeze = on => execFileSync('sudo', ['ip6tables', on ? '-I' : '-D', 'INPUT', '-p', 'udp', '-j', 'DROP']);
 const again = process.argv[2] === 'again', only = again ? process.argv.slice(3) : [];
 const group = async (name, f) => { if (again && (only.length ? !only.includes(name) : ['without Matter', 'pairing'].includes(name))) return; const g = good, b = bad, t = Date.now(); try { await f(); } catch (e) { bad++; console.log('FAIL', name, e.stack); } console.log(`${name}: ${good - g} right, ${bad - b} wrong (${((Date.now() - t) / 1000).toFixed(0)} s)`); };
-const E = 'light.color_lamp', N = 'number.color_lamp_niveau_a_l_allumage', gear = { matter: { url: URL_ } };
+const E = 'light.color_lamp', N = 'number.color_lamp_niveau_a_l_allumage', gear = { matter: { on: true, any_maker: true } };
 let h, without;
 process.on('exit', () => child?.kill('SIGKILL'));
 
@@ -119,9 +119,9 @@ await group('without Matter', async () => {
   h = await start({ gear, home: { mute: true } }, true); await wait(500); ok((await h.ask('matter/commission', { code: '1' })).error?.code === 'not_loaded', 'mute: no Matter'); await stop();
 });
 await group('pairing', async () => {
-  const all = await until(async () => { const x = await devices(); return Object.keys(x).length === 12 && x; }, 40000); await until(() => tool('list').status === 0, 20000);
+  const all = await until(async () => { const x = await devices(); return Object.keys(x).length === 12 && x; }, 40000);
   h = await start({ gear }, true); await h.ask('subscribe_events', { event_type: 'device_registry_updated' });
-  const r = tool('pair', all.color.code); ok(r.status === 0 && r.stdout.includes('Color Lamp'), 'tools/matter.sh pair', r.stdout + r.stderr);
+  ok(await until(() => tool('list').stdout.includes('no device')), 'none yet'); const r = tool('pair', all.color.code); ok(r.status === 0 && r.stdout.includes('Color Lamp'), 'tools/matter.sh pair', r.stdout + r.stderr);
   ok(await until(() => h.state(E)), 'the lamp is there without a restart'); ok(h.events.some(e => e.data.action === 'create'), 'the page is told');
   const guest = await new House(h.base).login('guest', PASS);
   ok((await guest.ask('matter/commission', { code: all.white.code })).error?.code === 'unauthorized', 'a guest pairs nothing');
@@ -151,11 +151,12 @@ await group('names that last', async () => {
   ok((await h.state('event.two_buttons_bouton_1')).state.length > 20, 'the last press is not forgotten');
   await dset({ name_by_user: null }); await set(E, { name: null, icon: null }); ok((await h.state(E)).attributes.friendly_name === 'Color Lamp', 'its own name again');
 });
-await group('the server goes and comes back', async () => {
-  const before = await h.states(); server('stop', '-t', '3'); ok(await until(async () => (await h.state(E)).state === 'unavailable'), 'unavailable');
+await group('devices that go and come back', async () => {
+  const before = await h.states(); freeze(true); for (const e of Object.keys(STEPS)) h.call(STEPS[e].entity, 'turn_off'); h.call('cover.volet_salon', 'stop_cover'); h.call('lock.front_lock', 'lock'); h.call('switch.volet_salon_inverser_le_sens_du_moteur', 'turn_off');
+  ok(await until(async () => Object.entries(await h.states()).every(([e, s]) => !gold.states[e] || s.state === 'unavailable'), 110000), 'unavailable');
   const all = await h.states(); for (const e of Object.keys(gold.states)) ok(all[e].state === 'unavailable', e + ' is unavailable'); ok(!('brightness' in all[E].attributes) && all[E].attributes.supported_color_modes, 'only what lasts stays');
-  const r = await h.ask('matter/ping_node', { device_id: await h.device('Prise') }); ok(r.error?.code === 'not_connected', 'a question is refused', JSON.stringify(r));
-  await h.call('switch.prise', 'toggle'); server('start'); ok(await until(async () => (await h.state('switch.prise')).state !== 'unavailable', 60000), 'back');
+  const r = await h.ask('matter/ping_node', { device_id: await h.device('Prise') }); ok(!Object.values(r.result).includes(true), 'it does not answer', JSON.stringify(r));
+  freeze(false); ok(await until(async () => (await h.state('switch.prise')).state !== 'unavailable', 60000), 'back');
   await until(async () => Object.values(await h.states()).every(s => s.state !== 'unavailable' || !gold.states[s.entity_id]), 60000);
   const now = await h.states(); for (const e of Object.keys(gold.states)) same(face(now[e]), face(before[e]), 'again ' + e);
   await h.call(E, 'turn_on', { brightness: 77 }); ok(await until(async () => (await h.state(E)).attributes.brightness === 77, 10000), 'orders pass again');
@@ -171,8 +172,10 @@ await group('removal', async () => {
   const list = tool('list').stdout, node = n => list.split('\n').find(l => l.includes(n)).trim().split(' ')[0];
   ok(tool('remove', node('Color Lamp')).status === 0, 'tools/matter.sh remove'); ok(await until(async () => !(await h.state(E)) && !(await h.device('Color Lamp'))), 'the lamp leaves');
   ok(!(await h.list('entity')).some(e => e.entity_id.includes('color_lamp')) && !fs.existsSync(`${D}/registry/${E}.json`), 'its entries too');
-  await wait(1200); await stop(); tool('remove', node('Prise')); h = await start(); ok(await until(async () => !(await h.state('switch.prise')), 10000), 'one removed while Lava was off leaves'); ok(await until(async () => (await h.state('light.dim_lamp')).state !== 'unavailable'), 'the others stay');
-  ok(await until(async () => !(await devices()).color.paired), 'the device is free'); const r = tool('pair', (await devices()).color.code); ok(r.status === 0, 'paired again', r.stderr); ok(await until(() => h.state(E)), 'and back under the same name');
+  tool('remove', node('Prise')); await wait(1200); await stop(); h = await start(); ok(await until(async () => !(await h.state('switch.prise')), 10000), 'one removed stays away'); ok(await until(async () => (await h.state('light.dim_lamp')).state !== 'unavailable'), 'the others stay');
+  ok(await until(async () => !(await devices()).color.paired), 'the device is free'); 
+  // matter.js 0.18.2 keeps a session that the other side closed, and only lets itself be found again without any: its button is pressed.
+  await devices(['color', '1', 'reset']); const r = tool('pair', (await devices()).color.code); ok(r.status === 0, 'paired again', r.stderr); ok(await until(() => h.state(E)), 'and back under the same name');
 });
 await stop(); console.log(log.split('\n').filter(l => l && !/server went away|no server at/.test(l)).slice(0, 12).join('\n'));
 console.log(`memory: ${without} kB without Matter, ${full} kB with 12 nodes, 14 devices and ${Object.keys(gold.states).length} entities`);

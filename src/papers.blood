@@ -1,0 +1,185 @@
+/// The papers of a Matter house: its own authority, the certificate each node gets from it, and what makers sign for their devices.
+/// Matter sends certificates in its own form (TLV), but signs the X.509 one (DER): both are written here.
+namespace lava
+
+/// A node the house knows. `at`: where it answered last; `port`: 0 when that was never known.
+@derive(std.Json, Eq)
+pub struct Tenant { id: u64, at: str = "", port: u64 = 0, scope: u64 = 0 }
+/// What must never be lost: without these keys every device must be paired again. In hexadecimal.
+@derive(std.Json)
+pub struct Vaulted { root: str, own: str, shared: str, next: u64 = 1, nodes: Vec<Tenant> = [] }
+
+/// The authority of the house and Lava's own papers, worked out from the keys.
+pub struct Realm { root: Vec<u8> = [], root_point: Vec<u8> = [], root_paper: Vec<u8> = [], own: Vec<u8> = [], own_paper: Vec<u8> = [], shared: Vec<u8> = [], group: Vec<u8> = [], name: Vec<u8> = [] }
+
+pub const FABRIC: u64 = 1
+/// Lava's own number among the nodes, as Home Assistant's server has it.
+pub const SELF_NODE: u64 = 112233
+const ROOT_NODE: u64 = 1
+/// 1 January 2024, in seconds since 2000: nothing depends on the clock being right. No end.
+const SINCE: u64 = 757382400
+
+pub fn derived(secret: [u8], salt: [u8], purpose: str, len: u64) -> Vec<u8> {
+    std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(salt, secret), std.bytes.of_str(purpose), len) catch { _ => [] }
+}
+pub fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for p in parts { out.push_bytes(p) }; out }
+
+pub fn new_vault() -> Vaulted needs { std.sys.Random } fails { std.os.Errno } {
+    Vaulted { root: std.enc.hex_str(new_key()?), own: std.enc.hex_str(new_key()?), shared: std.enc.hex_str(std.sys.Random.bytes(16)?) }
+}
+/// None when the keys are not usable.
+pub fn Vaulted.realm(v: Vaulted) -> Option<Realm> {
+    let (root, own, shared) = (unhex(v.root), unhex(v.own), unhex(v.shared))
+    let (root_point, own_point) = (public_key(root), public_key(own))
+    if root_point.is_empty() || own_point.is_empty() || shared.len() != 16 { return .None }
+    let salt: Vec<u8> = []
+    salt.push_u64_be(FABRIC)
+    let name = derived(root_point[1..], salt, "CompressedFabric", 8)
+    let root_paper = paper(root, root_point, root_point, 0, ROOT_NODE)
+    let own_paper = paper(root, root_point, own_point, SELF_NODE, SELF_NODE)
+    .Some(Realm { group: derived(shared, name, "GroupKey v1.0", 16), root, root_point, root_paper, own, own_paper, shared, name })
+}
+/// The number of the house among those a device may belong to, in hexadecimal.
+pub fn Realm.label(r: Realm) -> str { hex16(words_be(r.name)) }
+
+fn words_be(b: [u8]) -> u64 { let n: u64 = 0; for x in b { n = (n << 8) | x.to_u64() }; n }
+
+// ---- X.509 ----
+
+fn der(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    if body.len < 128 { out.push(body.len.to_u8()) } else if body.len < 256 { out.push(0x81); out.push(body.len.to_u8()) } else { out.push(0x82); out.push_u16_be(body.len.to_u16()) }
+    out.push_bytes(body)
+    out
+}
+fn der_all(kind: u8, parts: Vec<Vec<u8>>) -> Vec<u8> { der(kind, joined(parts)) }
+/// One name of a certificate: Matter's own `field`, sixteen hexadecimal digits.
+fn der_name(field: u8, n: u64) -> Vec<u8> {
+    let kind: Vec<u8> = unhex("2b0601040182a27c01")
+    kind.push(field)
+    der(0x31, der_all(0x30, [der(6, kind), der(12, std.bytes.of_str(hex16(n)))]))
+}
+/// What the signature of a certificate of this house covers. `node` 0: the authority itself.
+fn paper_der(root_point: [u8], point: [u8], node: u64, serial: [u8], since: u64) -> Vec<u8> {
+    let whom: Vec<Vec<u8>> = if node == 0 { [der_name(4, ROOT_NODE)] } else { [der_name(1, node), der_name(5, FABRIC)] }
+    let signed = der(0x30, der(6, unhex("2a8648ce3d040302")))
+    let marks: Vec<Vec<u8>> = [
+        // Whether it may sign others, what it is for, and which keys are meant.
+        der_all(0x30, [unhex("0603551d13"), unhex("0101ff"), der(4, if node == 0 { unhex("30030101ff") } else { unhex("3000") })]),
+        der_all(0x30, [unhex("0603551d0f"), unhex("0101ff"), der(4, if node == 0 { unhex("03020106") } else { unhex("03020780") })]),
+    ]
+    if node != 0 { marks.push(der_all(0x30, [unhex("0603551d25"), unhex("0101ff"), der(4, unhex("301406082b0601050507030206082b06010505070301"))])) }
+    marks.push(der_all(0x30, [unhex("0603551d0e"), der(4, der(4, std.crypto.sha1(point)))]))
+    marks.push(der_all(0x30, [unhex("0603551d23"), der(4, der(0x30, der(0x80, std.crypto.sha1(root_point))))]))
+    let when = iso(((since + 946684800) * 1000000000).to_i64())
+    let digits = "${when[2..4]}${when[5..7]}${when[8..10]}${when[11..13]}${when[14..16]}${when[17..19]}Z"
+    der_all(0x30, [
+        unhex("a003020102"), der(2, serial), signed, der_all(0x30, [der_name(4, ROOT_NODE)]),
+        der_all(0x30, [der(0x17, std.bytes.of_str(digits)), der(0x18, std.bytes.of_str("99991231235959Z"))]),
+        der_all(0x30, whom), der_all(0x30, [unhex("301306072a8648ce3d020106082a8648ce3d030107"), der_all(3, [[0], point.to_vec()])]),
+        der(0xa3, der_all(0x30, marks)),
+    ])
+}
+/// A certificate of this house, as Matter sends it.
+fn paper(root: [u8], root_point: [u8], point: [u8], node: u64, number: u64) -> Vec<u8> {
+    let serial: Vec<u8> = []
+    // A leading zero keeps it positive; DER wants no other.
+    serial.push(1)
+    serial.push_u64_be(number)
+    let seal = sign_p256(root, paper_der(root_point, point, node, serial, SINCE))
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bytes(1, serial)
+    t.uint(2, 1)
+    t.open(3, LIST)
+    t.uint(20, ROOT_NODE)
+    t.end()
+    t.uint(4, SINCE)
+    t.uint(5, 0)
+    t.open(6, LIST)
+    if node == 0 { t.uint(20, ROOT_NODE) } else { t.uint(17, node); t.uint(21, FABRIC) }
+    t.end()
+    t.uint(7, 1)
+    t.uint(8, 1)
+    t.bytes(9, point)
+    t.open(10, LIST)
+    t.open(1, STRUCT)
+    t.bool(1, node == 0)
+    t.end()
+    t.uint(2, if node == 0 { 0x60 } else { 1 })
+    if node != 0 { t.open(3, ARRAY); t.uint(NO_TAG, 2); t.uint(NO_TAG, 1); t.end() }
+    t.bytes(4, std.crypto.sha1(point))
+    t.bytes(5, std.crypto.sha1(root_point))
+    t.end()
+    t.bytes(11, seal)
+    t.end()
+    t.b
+}
+/// The certificate of a new node.
+pub fn Realm.paper_for(r: Realm, point: [u8], node: u64) -> Vec<u8> { paper(r.root, r.root_point, point, node, node) }
+
+/// The public key of node `node`, from the certificate it shows; none unless this house gave it that certificate.
+pub fn Realm.reads(r: Realm, shown: [u8], node: u64) -> Option<Vec<u8>> {
+    let .Some(p) = root_of(shown) else { return .None }
+    let .Some(whom) = under(shown, p, 6) else { return .None }
+    if uint_in(shown, whom, 17) != .Some(node) || uint_in(shown, whom, 21) != .Some(FABRIC) { return .None }
+    let (.Some(serial), .Some(point), .Some(seal), .Some(since)) = (bytes_in(shown, p, 1), bytes_in(shown, p, 9), bytes_in(shown, p, 11), uint_in(shown, p, 4)) else { return .None }
+    if since > 4000000000 || serial.len() > 20 { return .None }
+    if signed_p256(r.root_point, paper_der(r.root_point, point, node, serial, since), seal) { .Some(point) } else { .None }
+}
+
+// ---- what a maker signs ----
+
+/// The parts of a DER value: where the body of each begins and ends, and where it begins itself.
+@derive(Copy)
+struct Leaf { kind: u8, from: u64, at: u64, end: u64 }
+fn leaves(b: [u8], from: u64, end: u64) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    let at = from
+    while at + 2 <= end && end <= b.len {
+        let start = at
+        let kind = b[at]
+        let len = b[at + 1].to_u64()
+        at += 2
+        if len > 128 {
+            let n = len - 128
+            if n > 2 || at + n > end { return [] }
+            len = 0
+            for _ in 0..n { len = len * 256 + b[at].to_u64(); at += 1 }
+        }
+        if len > end - at { return [] }
+        out.push(Leaf { kind, from: start, at, end: at + len })
+        at += len
+    }
+    if at == end { out } else { [] }
+}
+/// The key a certificate or a request speaks for: the last point of the curve in the part that is signed.
+fn point_in(b: [u8], from: u64, end: u64) -> Option<Vec<u8>> {
+    for l in leaves(b, from, end) {
+        if l.kind != 0x30 { continue }
+        let inner = leaves(b, l.at, l.end)
+        if inner.len() == 2 && inner[1].kind == 3 && inner[1].end - inner[1].at == 66 { let p = b[inner[1].at + 1..inner[1].end].to_vec(); if is_point(p) { return .Some(p) } }
+    }
+    .None
+}
+/// A certificate, or a request for one: its key, what is signed and by which signature.
+struct Deed { point: Vec<u8>, body: Vec<u8>, seal: Vec<u8> }
+fn deed_of(b: [u8]) -> Option<Deed> {
+    let top = leaves(b, 0, b.len)
+    if top.len() != 1 || top[0].kind != 0x30 { return .None }
+    let parts = leaves(b, top[0].at, top[0].end)
+    if parts.len() != 3 || parts[2].kind != 3 || parts[2].end <= parts[2].at { return .None }
+    let .Some(point) = point_in(b, parts[0].at, parts[0].end) else { return .None }
+    let .Some(seal) = signature_of_der(b[parts[2].at + 1..parts[2].end]) else { return .None }
+    .Some(Deed { point, body: b[parts[0].from..parts[0].end].to_vec(), seal })
+}
+/// The key a device asks a certificate for; none when it does not prove it has it.
+pub fn key_requested(b: [u8]) -> Option<Vec<u8>> {
+    let .Some(d) = deed_of(b) else { return .None }
+    if signed_p256(d.point, d.body, d.seal) { .Some(d.point) } else { .None }
+}
+/// The key of a device, from its maker's certificate and the one that signed it; none when they don't belong together.
+pub fn maker_key(device: [u8], maker: [u8]) -> Option<Vec<u8>> {
+    let (.Some(d), .Some(m)) = (deed_of(device), deed_of(maker)) else { return .None }
+    if signed_p256(m.point, d.body, d.seal) { .Some(d.point) } else { .None }
+}

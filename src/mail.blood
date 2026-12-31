@@ -1,0 +1,195 @@
+/// How messages travel between Lava and a Matter device: numbered, hidden, acknowledged, and sent again when nothing comes back (MRP).
+/// Nothing here touches the network: packets come in, others go in `sent`.
+namespace lava
+
+/// The two families of messages: opening a session, and talking of what a device is and does.
+pub const DOOR: u16 = 0
+pub const DEVICE: u16 = 1
+const ACK: u8 = 0x10
+const TRIES: u64 = 5
+const MS: u64 = 1000000
+
+/// An open session. `mine` and `theirs`: its number on each side. `node`: who is there, 0 while pairing. `idle` and `active`: how long to wait
+/// for an answer, in milliseconds, when the device may sleep and when it was just heard.
+pub struct Bond { mine: u16, theirs: u16, hide: Aes, show: Aes, node: u64, to: std.sys.SocketAddr, idle: u64 = 500, active: u64 = 300, count: u32, top: u32 = 0, past: u64 = 0, begun: bool = false, heard: u64 = 0 }
+
+struct Flight { packet: Vec<u8>, count: u32, tries: u64 = 1, due: u64 }
+/// One conversation. `bond` 0: outside of any session. `alias`: the name Lava takes there. `gone`: over, kept to acknowledge what is said again.
+struct Chat { key: u64, id: u16, ours: bool, bond: u16, to: std.sys.SocketAddr, alias: u64 = 0, idle: u64 = 500, flight: Option<Flight> = .None, owed: Option<u32> = .None, by: u64 = 0, last: Option<u32> = .None, gone: bool = false, until: u64 = 0 }
+
+pub struct Letter { chat: u64, bond: u16, theirs: bool, family: u16, code: u8, body: Vec<u8> }
+
+pub struct Mail { bonds: Vec<Bond> = [], chats: Vec<Chat> = [], sent: Vec<(std.sys.SocketAddr, Vec<u8>)> = [], lost: Vec<u64> = [], count: u32 = 0, keys: u64 = 0, dice: u64 = 88172645463325252 }
+
+/// Something different each time, for what need not be secret.
+fn Mail.roll(mut m: Mail) -> u64 { let x = m.dice; x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); m.dice = x; x }
+/// `seed`: 16 random bytes.
+pub fn new_mail(seed: [u8]) -> Mail { let n = words_be(seed[..8]); Mail { dice: if n == 0 { 1 } else { n }, count: (words_be(seed[8..12]) & 0x0fffffff).to_u32() } }
+
+/// A number for a session to come, that no other has.
+pub fn Mail.free_bond(mut m: Mail, taken: Vec<u16>) -> u16 { while true { let n = (m.roll() & 0xffff).to_u16(); if n != 0 && !taken.contains(n) && !m.bonds.any({ t => t.mine == n }) { return n } }; 0 }
+pub fn Mail.drop_bond(mut m: Mail, mine: u16) { m.bonds.retain({ t => t.mine != mine }); m.drop_chats(mine) }
+pub fn Mail.drop_chats(mut m: Mail, bond: u16) { m.chats.retain({ c => c.bond != bond || bond == 0 }) }
+pub fn Mail.bond_at(m: Mail, mine: u16) -> Option<u64> { m.bonds.find_index({ t => t.mine == mine && mine != 0 }) }
+
+/// Begins a conversation. `bond` 0: outside of any session, with who is at `to`.
+pub fn Mail.chat(mut m: Mail, bond: u16, to: std.sys.SocketAddr, idle: u64) -> u64 {
+    m.keys += 1
+    let id = (m.roll() & 0xffff).to_u16()
+    let alias = m.roll() >> 1
+    m.chats.push(Chat { key: m.keys, id, ours: true, bond, to, alias, idle })
+    m.keys
+}
+/// Ends one: what it owes is said at once, what flies still lands.
+pub fn Mail.close(mut m: Mail, key: u64, now: u64) {
+    let .Some(i) = m.chats.find_index({ c => c.key == key }) else { return }
+    if m.chats[i].owed is .Some(_) { m.post(i, DOOR, ACK, [], false, now) }
+    m.chats[i].gone = true
+    m.chats[i].until = now + 10 * SECOND
+}
+
+fn Mail.patience(mut m: Mail, i: u64, tries: u64, now: u64) -> u64 {
+    let base = m.chats[i].idle
+    if m.bond_at(m.chats[i].bond) is .Some(t) { base = if m.bonds[t].heard + 4 * SECOND > now { m.bonds[t].active } else { m.bonds[t].idle } }
+    let wait = base * MS / 10 * 11
+    for _ in 1..tries { wait = wait / 10 * 16 }
+    wait + wait / 1024 * (m.roll() % 256)
+}
+
+fn Mail.post(mut m: Mail, i: u64, family: u16, code: u8, body: [u8], sure: bool, now: u64) {
+    let c = m.chats[i].clone()
+    let plain: Vec<u8> = Vec.with_capacity(body.len + 12)
+    let owed: u8 = if c.owed is .Some(_) { 2 } else { 0 }
+    plain.push((if c.ours { 1u8 } else { 0u8 }) | owed | (if sure { 4u8 } else { 0u8 }))
+    plain.push(code)
+    plain.push_u16_le(c.id)
+    plain.push_u16_le(family)
+    if c.owed is .Some(n) { plain.push_u32_le(n) }
+    plain.push_bytes(body)
+    let packet: Vec<u8> = Vec.with_capacity(plain.len() + 32)
+    let (count, to) = (0u32, c.to)
+    if c.bond == 0 {
+        m.count += 1
+        count = m.count
+        packet.push(4)
+        packet.push_u16_le(0)
+        packet.push(0)
+        packet.push_u32_le(count)
+        packet.push_u64_le(c.alias)
+        packet.append_move(move plain)
+    } else {
+        let .Some(t) = m.bond_at(c.bond) else { return }
+        m.bonds[t].count += 1
+        count = m.bonds[t].count
+        to = m.bonds[t].to
+        packet.push(0)
+        packet.push_u16_le(m.bonds[t].theirs)
+        packet.push(0)
+        packet.push_u32_le(count)
+        let head = packet.clone()
+        m.bonds[t].hide.ccm_hide(nonce_of(0, count, if m.bonds[t].node == 0 { 0 } else { SELF_NODE }), head, plain, mut packet)
+    }
+    m.chats[i].owed = .None
+    if sure { let due = now + m.patience(i, 1, now); m.chats[i].flight = .Some(Flight { packet: packet.clone(), count, due }) }
+    m.sent.push((to, move packet))
+}
+fn nonce_of(flags: u8, count: u32, node: u64) -> Vec<u8> { let n: Vec<u8> = [flags]; n.push_u32_le(count); n.push_u64_le(node); n }
+
+/// Says something in a conversation. `sure`: again and again until the other has it, or `lost` tells it never did.
+pub fn Mail.say(mut m: Mail, key: u64, family: u16, code: u8, body: [u8], sure: bool, now: u64) {
+    let .Some(i) = m.chats.find_index({ c => c.key == key }) else { return }
+    m.post(i, family, code, body, sure, now)
+}
+
+/// Has this number been heard already? If not, it is from now on.
+fn Bond.repeated(mut t: Bond, n: u32) -> bool {
+    if !t.begun { t.begun = true; t.top = n; t.past = 0; return false }
+    if n > t.top {
+        let ahead = (n - t.top).to_u64()
+        t.past = if ahead > 63 { 0 } else { (t.past << ahead) | (1u64 << (ahead - 1)) }
+        t.top = n
+        return false
+    }
+    if n == t.top { return true }
+    let behind = (t.top - n).to_u64()
+    if behind > 64 || (t.past >> (behind - 1)) & 1 == 1 { return true }
+    t.past = t.past | (1u64 << (behind - 1))
+    false
+}
+
+/// Reads a packet. None: not for us, changed on the way, heard already, or a mere acknowledgement.
+pub fn Mail.open(mut m: Mail, b: [u8], from: std.sys.SocketAddr, now: u64) -> Option<Letter> {
+    if b.len < 8 || b[0] >> 4 != 0 { return .None }
+    let (mine, flags, count) = (little(b, 1, 2).to_u16(), b[3], little(b, 4, 4).to_u32())
+    // Groups, and what hides who speaks, are not for a house.
+    if flags & 0xc3 != 0 { return .None }
+    let at: u64 = 8
+    if b[0] & 4 != 0 { at += 8 }
+    let whom: u64 = 0
+    match b[0] & 3 { 1 => { if at + 8 > b.len { return .None }; whom = little(b, at, 8); at += 8 }, 2 => at += 2, _ => () }
+    if flags & 0x20 != 0 { if at + 2 > b.len { return .None }; at += 2 + little(b, at, 2) }
+    if at > b.len { return .None }
+    let plain: Vec<u8> = []
+    let again = false
+    if mine == 0 { plain = b[at..].to_vec() } else {
+        let .Some(t) = m.bond_at(mine) else { return .None }
+        let .Some(p) = m.bonds[t].show.ccm_show(nonce_of(flags, count, m.bonds[t].node), b[..at], b[at..]) else { return .None }
+        plain = p
+        again = m.bonds[t].repeated(count)
+        m.bonds[t].heard = now
+        // A device may change address without warning.
+        if !again { m.bonds[t].to = from }
+    }
+    if plain.len() < 6 { return .None }
+    let (how, code, id, family) = (plain[0], plain[1], little(plain, 2, 2).to_u16(), little(plain, 4, 2).to_u16())
+    let p: u64 = 6
+    if how & 16 != 0 { p += 2 }
+    let heard: Option<u32> = .None
+    if how & 2 != 0 { if p + 4 > plain.len() { return .None }; heard = .Some(little(plain, p, 4).to_u32()); p += 4 }
+    if how & 8 != 0 { if p + 2 > plain.len() { return .None }; p += 2 + little(plain, p, 2) }
+    if p > plain.len() || how & 16 != 0 { return .None }
+    let theirs = how & 1 != 0
+    let sure = how & 4 != 0
+    let found = m.chats.find_index({ c => c.bond == mine && c.id == id && c.ours != theirs && (mine != 0 || c.alias == whom) })
+    if found is .None {
+        // Outside of a session nobody begins with us.
+        if mine == 0 || code == ACK && family == DOOR { return .None }
+        m.keys += 1
+        m.chats.push(Chat { key: m.keys, id, ours: !theirs, bond: mine, to: from, gone: !theirs || again, until: now + 10 * SECOND })
+        found = .Some(m.chats.len() - 1)
+    }
+    let .Some(i) = found else { return .None }
+    if mine == 0 { again = m.chats[i].last == .Some(count); m.chats[i].last = .Some(count) }
+    if heard is .Some(n) { if m.chats[i].flight is .Some(f) { if f.count == n { m.chats[i].flight = .None } } }
+    if code == ACK && family == DOOR { return .None }
+    if sure { m.chats[i].owed = .Some(count); m.chats[i].by = now + 200 * MS }
+    if again || m.chats[i].gone { if sure { m.post(i, DOOR, ACK, [], false, now) }; return .None }
+    .Some(Letter { chat: m.chats[i].key, bond: mine, theirs, family, code, body: plain[p..].to_vec() })
+}
+
+/// Acknowledges what waited too long, says again what got no answer, forgets what is over.
+pub fn Mail.tick(mut m: Mail, now: u64) {
+    for i in 0..m.chats.len() {
+        if m.chats[i].owed is .Some(_) { if m.chats[i].by <= now { m.post(i, DOOR, ACK, [], false, now) } }
+        let .Some(f) = m.chats[i].flight.clone() else { continue }
+        if f.due > now { continue }
+        if f.tries >= TRIES { m.chats[i].flight = .None; if !m.chats[i].gone { m.lost.push(m.chats[i].key) }; continue }
+        let to = m.chats[i].to
+        if m.bond_at(m.chats[i].bond) is .Some(t) { to = m.bonds[t].to }
+        f.tries += 1
+        f.due = now + m.patience(i, f.tries, now)
+        m.sent.push((to, f.packet.clone()))
+        m.chats[i].flight = .Some(f)
+    }
+    m.chats.retain({ c => !c.gone || c.until > now || c.flight is .Some(_) })
+}
+/// When something must be done next; 0: never.
+pub fn Mail.next(m: Mail) -> u64 {
+    let next: u64 = 0
+    for c in m.chats {
+        if c.owed is .Some(_) { next = sooner(next, c.by) }
+        if c.flight is .Some(f) { next = sooner(next, f.due) } else if c.gone { next = sooner(next, c.until) }
+    }
+    next
+}
+pub fn sooner(a: u64, b: u64) -> u64 { if a == 0 || b != 0 && b < a { b } else { a } }

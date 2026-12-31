@@ -98,6 +98,8 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         return
     }
     let id = match v.get_view("id") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    // Home Assistant removes a Matter device that way.
+    if kind == "config/device_registry/remove_config_entry" { kind = "matter/remove_node" }
     if kind.starts_with("matter/") {
         if !user.admin && kind != "matter/node_diagnostics" && kind != "matter/ping_node" { return s.error(id, "unauthorized", "Unauthorized") }
         let ticket = random_hex(8)

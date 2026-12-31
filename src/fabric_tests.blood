@@ -1,0 +1,63 @@
+namespace lava
+
+// What the Matter driver is made of, against the answers of other programs (Python's cryptography, matter.js) and of the standards.
+
+fn unhexed(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+fn hexed(b: Option<Vec<u8>>) -> str { match b { .Some(x) => std.enc.hex_str(x), .None => "-" } }
+
+/// Two keys a and b, their points A and B, their secret, the signature of "message N" by b in both forms, a·B + b·A, and a·A - b·B.
+const CURVE_ROWS: Vec<str> = [
+    "0000000000000000000000000000000000000000000000000000000000000001 ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550 046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5 046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a 6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296 240ace31c4262265f8f79509dc01f85707968c775b736f5a193cfc84db73c88cebd8e63955f35eb4d251d950f7d31ea3e85a50db73452bb28e989b5e06bc723a 30450220240ace31c4262265f8f79509dc01f85707968c775b736f5a193cfc84db73c88c022100ebd8e63955f35eb4d251d950f7d31ea3e85a50db73452bb28e989b5e06bc723a 047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978f888aaee24712fc0d6c26539608bcf244582521ac3167dd661fb4862dd878c2e -",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550 0000000000000000000000000000000000000000000000000000000000000002 046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a 047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1 7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978 035a16974c9197ae9084990de303558a93b80de2ab7884e49de247d38cc80a279e2bb038103d3412ee5eda9a225e3157f2e6587ec7f5a7945f9b5c85b232ffb4 30450220035a16974c9197ae9084990de303558a93b80de2ab7884e49de247d38cc80a270221009e2bb038103d3412ee5eda9a225e3157f2e6587ec7f5a7945f9b5c85b232ffb4 04e2534a3532d08fbba02dde659ee62bd0031fe2db785596ef509302446b0308521f0ea8a4b39cc339e62011a02579d289b103693d0cf11ffaa3bd3dc0e7b12739 045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c78cb9bf2b6670082c8b4f931e59b5d1327d54fcac7b047c265864ed85d82afcd",
+    "0cb1e29c658cda1495e60af593bd04cf0fd630f1f29d0da9953f48f1a09f76b6 6b4cb2424a23d5962217beaddbc496cb8e81973e0becd7b03898d190f9ebdacd 04548fba47167aa166d7890814551b77e3cf499a0d963901d5aa0979443ef1223c7483bba7107e31ec15061d588b76eb55037a027840f29aec9aedeb423707ca64 04bf85eb6886a1c0fcb9a03211e4ec7f4b33ab88d2462527c64f73cac6da522ca97b4c4c3168e87d050e4801a07c792a47475c189b66e12be93dfa27a80b6bd175 56f26fda2d88fc0da35397b4a428dca99cdcae1c56f951f9d11f6997b2209aa7 b0e0a15863461d557a65ad841e65ddc52b8feef1812e368c52f3a3fee11902c3536602d9b55046e548d8ba33e2c5ac3652434cff16a3890f4a1eae31fa937282 3045022100b0e0a15863461d557a65ad841e65ddc52b8feef1812e368c52f3a3fee11902c30220536602d9b55046e548d8ba33e2c5ac3652434cff16a3890f4a1eae31fa937282 04213876ed1c8a42498cb0b03a012a9c2056094d0f226113bd50ec60452a5b050989d0070f418cbb22da0c3bca435aff9670e745982203c047a9858fe73dfcdaa6 043a15b418749b345d48d8030f479861e50599d1fad63937151a1e13678015fdada2ca1643f9bd95a10dfb3f895b801410e1812a7a195753a44c7d84d2c3ba871c",
+    "ae97ba94d0eda82f8f6d05584ef8aa38922766581e27a1c08a6a63ec24ede6a5 18f135d25f557203301850c5a38fd547923a736994e3bf911a61dbe22e44158c 04b0bb72eb8293b39aaa3cb2267dfc3c07ec9b450897d76e88e3e78c4719e03bef2a7ae344bc661ad15fabd33e82c041c9ff808873e7ead8449c636ae6756e42ac 04037cbd0a71e8e489ed7735bdd4a226a5f5361dc4bc331caecf1ebd7012b3f9c6189198fb34605b7d24c6d885ee8345c9fbe7dee47192ab1cbac609bd54567d1d d70adc92695a1fcd2dbcde2ad73f4aceadde0a8bb88e9dce7daf8d5567438299 335266c82ccbe687a11a03ea4d784b164cd3605f509af6c567ab6cf30498ba3e3559a1e38510ab99f54e21752218effa930f91aeb7c6542cc7541384ba5d1e67 30440220335266c82ccbe687a11a03ea4d784b164cd3605f509af6c567ab6cf30498ba3e02203559a1e38510ab99f54e21752218effa930f91aeb7c6542cc7541384ba5d1e67 0473264f96219cb36527e220472bae18b22015e8ffeee526571426d8ac7dfbcdf056ccea561aea7eac37a86b003b5a656bb2001256c97e22a30d258caa32c445c0 04da015b9a34e2d4d31cb86df5ad8bb523daa56a87cebc62a0b8d1a2199a986b0fe14a1ee1201ab9a96a049ba874e8676f95d686678c290e2d39e15e5f358b1545",
+    "7f15052434b9b5df9e7769b10f4205b4907a70c31012f037b64ce4228c38fb2a ec66a78795e761d17731af10506bf2efc6f877186d76b07e881ed162ae2eb155 04515f727248c3a5c01465f0d69223169759288c064a4723a141550958393c262a752d10525b55bf76d8eac26f4b68d7eec81d121f83c68c647e777d1d9f163c95 0467f53be50548069b7547cb3230de513018b0a3be94882fc789b65795bbbfd0431080d1ac11fa6f9b43520be85f36b259fcef5815437eca956e3c2591d60971f2 911389ae173b90c16fcc44f8f8d4a7c36be20f9dc0ad8cdb521c4fc235a2f7bd 23aeda49f46077eaca4b64be6c6f553eefaf34fd33d2c97b9102a585d931051dfde52b0f98cda4285eb93e9a7f5dd4529a3be36b8744061318c14cf8d66a160c 3045022023aeda49f46077eaca4b64be6c6f553eefaf34fd33d2c97b9102a585d931051d022100fde52b0f98cda4285eb93e9a7f5dd4529a3be36b8744061318c14cf8d66a160c 043e5918a9d8cdb21e091015b9159e42c747ab4570585fff87ec4e49d27080327274ccdbfc0a4ac639f0067e5efcecfb64b3e3ae9dbf988f08631de34d94edabca 04805e6d3e809043bbf2fd7709468a93820b88560ab82382e359b1a976e94599500ce848614b779818c1bf04d357751c26f141c5de21ad9494627faaf0676d6bd2",
+    "c7a2ea20b2f14c942e05319acb5c74273f98e2774cbd87ad5c90a9587403e431 57ee05cde00902c77ebff206867347214cdd2055930d6eaf14f4733f3e7d1bfc 045f923d99d5c9e41b5a27d1bc4d51a198918545fdbf3cac6317f70eccd010680350fc2e1f4754f3ea49953ec640319d5b1d841e0c45548fc1d456639c762cc5e9 04323c4b0158878caff3d37ead97be15591ff79c130c6d4b9b861fa6e433b1991fcf71c5377be9269f72c9dcfea9ff881745ad6f53a2fd83aa6b9623d837456cca a43b85aaed6838bd1a08f3c52f4ca948aa61946db3c56fa04f494a3a27438aa2 963e45d17e2b3f9f809ac0e98b4243d118c0b923efd8cfadf81fb30ca660634eb952e678beea5427eff733244ad5c1e003c5723ad808390c11db60545dd96cf5 3046022100963e45d17e2b3f9f809ac0e98b4243d118c0b923efd8cfadf81fb30ca660634e022100b952e678beea5427eff733244ad5c1e003c5723ad808390c11db60545dd96cf5 044b4b2d1537027d73f9365b5e91fb1b3aa867e7aadd702c23833863f08067550afd656b326723f8af10b9c096ac1e6adc979caabb4ba36221a1ef5e5068c227bd 04c25e1d90126aafbd72927ac99dbbbeaa65775e486802c45b20cba2bb268479dd7f7a8dcbd131f7b0e6de038a6cdd8ef37b8ca7c2691094ba105e86a2b8c633ba",
+]
+
+test "the curve P-256 gives the answers of OpenSSL" {
+    for n in 0..CURVE_ROWS.len() {
+        let c = CURVE_ROWS[n].split(" ")
+        let (a, b, first, second) = (unhexed(c[0]), unhexed(c[1]), unhexed(c[2]), unhexed(c[3]))
+        assert std.enc.hex_str(public_key(a)) == c[2] && std.enc.hex_str(public_key(b)) == c[3]
+        assert hexed(shared_secret(a, second)) == c[4] && hexed(shared_secret(b, first)) == c[4]
+        let message = std.bytes.of_str("message $n")
+        let s = sign_p256(b, message)
+        assert std.enc.hex_str(s) == c[5]
+        assert hexed(signature_of_der(unhexed(c[6]))) == c[5]
+        assert signed_p256(second, message, s) && !signed_p256(first, message, s) && !signed_p256(second, std.bytes.of_str("message"), s)
+        s[40] = s[40] ^ 1
+        assert !signed_p256(second, message, s)
+        assert hexed(mixed(a, second, b, first, false)) == c[7]
+        assert hexed(mixed(a, first, b, second, true)) == c[8]
+    }
+    assert std.enc.hex_str(scalar_of(Vec.filled(40, 255u8))) == "fffffffe00000001431905529c0166cd22159165b6faae70f756a571fc632550"
+    // What is not on the curve, or not a key, is refused.
+    let off = unhexed(CURVE_ROWS[2].split(" ")[2])
+    off[64] = off[64] ^ 1
+    assert !is_point(off) && !is_point([]) && !is_point(Vec.filled(65, 255u8)) && shared_secret(Vec.filled(32, 1u8), off) is .None
+    assert public_key(Vec.filled(32, 0u8)).is_empty() && public_key(Vec.filled(32, 255u8)).is_empty() && sign_p256([], []).is_empty()
+    for bad in ["", "3000", "3006020101020100ff", "30060201010202", "3008020101020101020101"] { assert signature_of_der(unhexed(bad)) is .None }
+}
+
+test "AES-CCM gives the answers of OpenSSL" {
+    let nonce: Vec<u8> = []
+    for i in 0..13u64 { nonce.push(i.to_u8()) }
+    let key: Vec<u8> = []
+    for i in 16..32u64 { key.push(i.to_u8()) }
+    let a = Aes.new(key)
+    for (n, more, want) in [(0u64, 8u64, "8861f3d7b1a68356314e38ce974b1aba"), (1u64, 0u64, "eee166e3c1650cf6229041595c37914fe3"), (16u64, 14u64, "ee1b42a1b3c8cc8032be5fa873e5faa4b8a9ef373e0571cb2322839d664a1722"), (77u64, 30u64, "ee1b42a1b3c8cc8032be5fa873e5faa43221eb9399f4a4a028c997e1df5d1bf253c9499ea95b5acff41131d7bbe64eee7b3a27daaa91914e7fca04041c70861ea3bf996a37e1b7282a7ceec09e5948883eac3127d694693b0454bab527")] {
+        let data: Vec<u8> = []
+        for i in 0..n { data.push(((i * 7) & 255).to_u8()) }
+        let extra: Vec<u8> = []
+        for i in 0..more { extra.push(i.to_u8()) }
+        let out: Vec<u8> = []
+        a.ccm_hide(nonce, extra, data, mut out)
+        assert std.enc.hex_str(out) == want
+        assert hexed(a.ccm_show(nonce, extra, out)) == std.enc.hex_str(data)
+        for i in 0..out.len() { let bad = out.clone(); bad[i] = bad[i] ^ 128; assert a.ccm_show(nonce, extra, bad) is .None }
+        extra.push(0)
+        assert a.ccm_show(nonce, extra, out) is .None
+    }
+    assert a.ccm_show(nonce, [], [1, 2, 3]) is .None
+}

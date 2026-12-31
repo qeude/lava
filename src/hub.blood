@@ -1,0 +1,654 @@
+/// The Matter devices of the house, spoken to directly: finding them, keeping a session and a subscription with each, asking, writing, commanding.
+/// One thread turns all of it (matter.blood); this file only says what to send and what was learnt, so that it never waits for anyone.
+namespace lava
+
+/// One thing to ask of a node. `path`: "endpoint/cluster/attribute", which will hold `value` if a command is agreed to, for those that don't say so.
+pub enum Step {
+    /// `fields`: by number, a text being bytes in base64, and words being wrapped in a Tuple. `timed`: it must come within ten seconds of being announced, as locks want.
+    Tell { end: u64, cluster: u64, command: u64, fields: Vec<(i64, Val)>, timed: bool = false, path: str = "", value: Val = .None },
+    Write { path: str, value: Val },
+    /// Pairs a device: by its code, or by its number alone, at an address if there is one.
+    Pair { code: str }, PairAt { pin: u64, ip: str },
+    /// Opens a device to another house, reads all of it again, checks it is there, or lets it go.
+    Window, Look, Ping, Drop,
+    /// Where it is: answered without asking it.
+    Where,
+    Never { why: str },
+}
+/// What the devices say, and what became of what was asked.
+pub enum Tiding {
+    /// Everything there is on a node, which answers from now on.
+    There { id: u64, all: Map<str, Val> },
+    Told { id: u64, path: str, value: Val },
+    Happened { id: u64, end: u64, cluster: u64, event: u64, data: Val },
+    Lost { id: u64 },
+    Left { id: u64 },
+    Done { ask: u64, result: Val },
+    Refused { ask: u64, why: str },
+}
+
+/// Why a conversation is held.
+enum Aim { Ask { ask: u64 }, Pair, Nothing, Poll }
+/// A question under way. `next`: what is said once the device has agreed to a hurried one.
+struct Quest { chat: u64, bond: u16, aim: Aim, next: Option<(u8, Vec<u8>)> = .None, all: Map<str, Val> = Map.new(), until: u64 }
+/// What a question gave.
+enum Fruit { Fine, Fields { b: Vec<u8>, at: Grain }, Values { all: Map<str, Val> }, Bad { status: u64 }, Silence }
+
+enum Stage { Away, Knocking, Filling, Here }
+/// Something asked of a node. `sent`: it is under way; `until`: how long it waits for the node to be there; `again`: it was sent twice.
+struct Chit { ask: u64, step: Step, until: u64 = 0, sent: bool = false, again: bool = false }
+/// A node of the house. `spots`: where it may be, `turn`: which one is tried; `rest`: how long to leave it alone after a failure, until `again`;
+/// `late`: when the house is told that it does not answer, 0 once it was; `jobs`: what waits for it to be there; `stale`: the session it had
+/// before it fell silent, closed once it answers again since it may still hold it.
+struct Peer { id: u64, stage: Stage = .Away, spots: Vec<std.sys.SocketAddr> = [], turn: u64 = 0, case: Option<Case> = .None, chat: u64 = 0, bond: u16 = 0, until: u64 = 0, rest: u64 = 0, again: u64 = 0, late: u64 = 1,
+    sub: u64 = 0, span: u64 = 0, all: Map<str, Val> = Map.new(), jobs: Vec<Chit> = [], idle: u64 = 500, active: u64 = 300, new: bool = false, looks: Vec<u64> = [], index: u64 = 0, polled: Vec<str> = [], poll: u64 = 0, clock: bool = false, zone: i64 = -1, stale: u16 = 0 }
+
+/// The device being paired. `family`: the name under which it lets itself be found; `tried`: those that did not take the code.
+struct Newcomer { ask: u64, pin: u64, family: str, ip: str = "", tried: Vec<str> = [], name: str = "", spots: Vec<std.sys.SocketAddr> = [], turn: u64 = 0, stage: u64 = 0, pase: Option<Pase> = .None, chat: u64 = 0, bond: u16 = 0, proof: Vec<u8> = [], until: u64, why: str = "",
+    maker: u64 = 0, product: u64 = 0, place: u64 = 0, radio: bool = false, nonce: Vec<u8> = [], dac: Vec<u8> = [], key: Vec<u8> = [], id: u64 = 0, index: u64 = 0 }
+
+/// `lab`: devices whose maker is unknown may be paired too. `makers`: a line for each authority of makers, its mark and its key.
+pub struct Hub { vault: Vaulted, realm: Realm, mail: Mail, ears: Ears = Ears {}, peers: Vec<Peer> = [], quests: Vec<Quest> = [], newcomer: Option<Newcomer> = .None, said: Vec<Tiding> = [], waiting: Vec<(u64, Step)> = [],
+    calls: Vec<Vec<u8>> = [], call: u64 = 0, pause: u64 = 0, dirty: bool = false, lab: bool = false, makers: str = "", zone: i64 = 0, label: str = "Lava" }
+
+const QUEST_PATIENCE: u64 = 30
+/// How long a silent device is looked for before the house is told.
+const GRACE: u64 = 12
+/// Between two signs of life of a device that is always awake, and of one that sleeps.
+const PULSE: u64 = 60
+const SLOW_PULSE: u64 = 600
+const EVE_POLL: u64 = 60
+
+/// None when its keys are not usable.
+pub fn new_hub(v: Vaulted, seed: [u8], now: u64) -> Option<Hub> {
+    let .Some(realm) = v.realm() else { return .None }
+    let h = Hub { vault: v.clone(), realm, mail: new_mail(seed) }
+    for t in v.nodes { h.peers.push(peer_of(t, now)) }
+    .Some(h)
+}
+fn ip_of(s: str) -> Option<std.sys.Ipv6Addr> { .Some(std.sys.Ipv6Addr.parse(s) catch { _ => return .None }) }
+fn peer_of(t: Tenant, now: u64) -> Peer {
+    let p = Peer { id: t.id, late: now + GRACE * SECOND, again: now }
+    if t.port > 0 { if ip_of(t.at) is .Some(ip) { p.spots.push(std.sys.SocketAddr.v6_scoped(ip, t.port.to_u16(), t.scope.to_u32())) } }
+    p
+}
+fn Hub.dice(h: Hub, n: u64) -> Vec<u8> needs { std.sys.Random } { let _ = h; std.sys.Random.bytes(n) ?? [] }
+fn node_name(r: Realm, id: u64) -> str { std.text.ascii_lower_str("${r.label()}-${hex16(id)}._matter._tcp.local") }
+
+// ---- questions ----
+
+fn path_out(mut t: Tlv, tag: i64, path: str) {
+    let p = path.split("/")
+    t.open(tag, LIST)
+    for i in 0..p.len() { if p[i] != "*" { t.uint(i.to_i64() + 2, std.num.parse_u64(p[i]) ?? 0) } }
+    t.end()
+}
+/// 12: the revision of the model.
+fn sealed(mut t: Tlv) -> Vec<u8> { t.uint(255, 12); t.end(); t.b.clone() }
+fn read_body(paths: Vec<str>) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.open(0, ARRAY)
+    for p in paths { path_out(mut t, NO_TAG, p) }
+    t.end()
+    t.bool(3, true)
+    sealed(mut t)
+}
+fn status_said(status: u64) -> Vec<u8> { let t = Tlv {}; t.open(NO_TAG, STRUCT); t.uint(0, status); sealed(mut t) }
+fn subscribe_body(span: u64) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bool(0, false)
+    t.uint(1, 0)
+    t.uint(2, span)
+    // All that it has; and of what happens, only the buttons and the locks.
+    t.open(3, ARRAY)
+    t.open(NO_TAG, LIST)
+    t.end()
+    t.end()
+    t.open(4, ARRAY)
+    for c in [59u64, 257] { t.open(NO_TAG, LIST); t.uint(2, c); t.bool(4, true); t.end() }
+    t.end()
+    // Those of the other houses it belongs to are shown too.
+    t.bool(7, false)
+    sealed(mut t)
+}
+/// Numbers that may go below zero are written another way.
+const BELOW_ZERO: [str; 3] = ["513/16", "513/17", "513/18"]
+const FRACTIONS: [str; 1] = ["319486977/319422483"]
+fn put_val(mut t: Tlv, tag: i64, v: Val, own: str) {
+    match v {
+        .None => t.null(tag),
+        .Bool(yes) => t.bool(tag, yes),
+        .Int(n) => if FRACTIONS[0] == own { t.real(tag, n.to_f64()) } else if n < 0 || BELOW_ZERO.any({ x => x == own }) { t.int(tag, n) } else { t.uint(tag, n.to_u64()) },
+        .Float(x) => t.real(tag, x),
+        // Words, unlike bytes, come wrapped.
+        .Tuple(xs) => if xs.len() == 1 && xs[0] is .Text(s) { t.text(tag, s) } else { t.null(tag) },
+        .Text(s) => t.bytes(tag, std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) ?? []),
+        _ => t.null(tag),
+    }
+}
+fn own_path(path: str) -> str { let p = path.split("/"); if p.len() == 3 { "${p[1]}/${p[2]}" } else { "" } }
+fn write_body(path: str, value: Val) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bool(0, false)
+    t.bool(1, false)
+    t.open(2, ARRAY)
+    t.open(NO_TAG, STRUCT)
+    path_out(mut t, 1, path)
+    put_val(mut t, 2, value, own_path(path))
+    t.end()
+    t.end()
+    t.bool(3, false)
+    sealed(mut t)
+}
+fn invoke_body(end: u64, cluster: u64, command: u64, fields: Vec<(i64, Val)>, timed: bool) -> Vec<u8> {
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bool(0, false)
+    t.bool(1, timed)
+    t.open(2, ARRAY)
+    t.open(NO_TAG, STRUCT)
+    t.open(0, LIST)
+    t.uint(0, end)
+    t.uint(1, cluster)
+    t.uint(2, command)
+    t.end()
+    t.open(1, STRUCT)
+    for f in fields { put_val(mut t, f.0, f.1, "") }
+    t.end()
+    t.end()
+    t.end()
+    sealed(mut t)
+}
+fn as_bytes(b: [u8]) -> Val { .Text(std.enc.base64_str(b, .Standard)) }
+
+fn Hub.ask(mut h: Hub, bond: u16, move aim: Aim, code: u8, move body: Vec<u8>, timed: bool, now: u64) {
+    let to = std.sys.SocketAddr.unspecified_v6(0)
+    let chat = h.mail.chat(bond, to, 500)
+    let q = Quest { chat, bond, aim: move aim, until: now + QUEST_PATIENCE * SECOND }
+    if timed {
+        let t = Tlv {}
+        t.open(NO_TAG, STRUCT)
+        t.uint(0, 10000)
+        h.mail.say(chat, DEVICE, 10, sealed(mut t), true, now)
+        q.next = .Some((code, move body))
+    } else { h.mail.say(chat, DEVICE, code, body, true, now) }
+    h.quests.push(move q)
+}
+
+/// Adds what a report tells of the attributes. The parts of a long list come one by one.
+fn gather(mut all: Map<str, Val>, b: [u8], p: Grain) {
+    let last: Vec<str> = ["0", "0", "0"]
+    let .Some(list) = under(b, p, 1) else { return }
+    for x in grains(b, list) {
+        let .Some(data) = under(b, x, 1) else { continue }
+        let (.Some(path), .Some(value)) = (under(b, data, 1), under(b, data, 2)) else { continue }
+        // What is not said is as in the one before.
+        for i in 0..3u64 { if uint_in(b, path, i.to_i64() + 2) is .Some(n) { last[i] = "$n" } }
+        let key = std.text.join(last, "/")
+        let v = val_of(b, value, 0)
+        if under(b, path, 5) is .Some(_) {
+            let was = as_list(all.remove(key))
+            was.push(v)
+            all.insert(key, .List(was))
+        } else { all.insert(key, v) }
+    }
+}
+/// What a device answers to a command or a writing.
+fn fruit_of(b: [u8], p: Grain) -> Fruit {
+    let .Some(list) = under(b, p, 1) else { return .Bad { status: 1 } }
+    let all = grains(b, list)
+    if all.is_empty() { return .Fine }
+    if far_under(b, all[0], [1, 1, 0]) is .Some(s) { return if s.n == 0 { .Fine } else { .Bad { status: s.n } } }
+    if far_under(b, all[0], [0, 1]) is .Some(f) { return .Fields { b: b.to_vec(), at: f } }
+    .Fine
+}
+fn written_of(b: [u8], p: Grain) -> Fruit {
+    let .Some(list) = under(b, p, 0) else { return .Bad { status: 1 } }
+    for x in grains(b, list) { if far_under(b, x, [1, 0]) is .Some(s) { if s.n != 0 { return .Bad { status: s.n } } } }
+    .Fine
+}
+
+/// One message of a question under way.
+fn Hub.quest_heard(mut h: Hub, i: u64, l: Letter, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    let .Some(p) = root_of(l.body) else { h.finish(i, .Bad { status: 1 }, now); return }
+    match l.code {
+        1 => {
+            let status = uint_in(l.body, p, 0) ?? 1
+            if status == 0 { if std.mem.take(mut h.quests[i].next) is .Some(n) { h.mail.say(l.chat, DEVICE, n.0, n.1, true, now); return } }
+            h.finish(i, if status == 0 { .Fine } else { .Bad { status } }, now)
+        },
+        5 => {
+            gather(mut h.quests[i].all, l.body, p)
+            let more = bool_in(l.body, p, 3)
+            h.quests[i].until = now + QUEST_PATIENCE * SECOND
+            if more || !bool_in(l.body, p, 4) { h.mail.say(l.chat, DEVICE, 1, status_said(0), true, now) }
+            if !more { let all = std.mem.take(mut h.quests[i].all); h.finish(i, .Values { all }, now) }
+        },
+        7 => h.finish(i, written_of(l.body, p), now),
+        9 => h.finish(i, fruit_of(l.body, p), now),
+        _ => h.finish(i, .Bad { status: 1 }, now),
+    }
+}
+fn status_words(status: u64) -> str {
+    let why = match status { 0x7e => "it does not let Lava do that", 0x81 => "it can't do that", 0x85 => "it can't be told", 0x86 => "it has no such setting", 0x87 => "this value is not allowed", 0x88 => "it can't be written", 0x89 => "it has no room left", 0x94 => "it took too long", 0x9c => "it is busy", 0xcb => "not in the state it is in", _ => "" }
+    if why.is_empty() { "the device refuses it (status $status)" } else { "the device refuses it: $why (status $status)" }
+}
+fn Hub.finish(mut h: Hub, i: u64, f: Fruit, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    let q = h.quests.remove(i) catch { _ => return }
+    h.mail.close(q.chat, now)
+    match q.aim {
+        .Pair => h.pair_on(f, now),
+        .Poll => if f is .Values { all } { if h.peer_with(q.bond) is .Some(k) { let id = h.peers[k].id; all.for_each({ path, v => h.said.push(.Told { id, path: path.clone(), value: v.clone() }) }) } },
+        .Nothing => (),
+        .Ask { ask } => match f {
+            .Bad { status } => h.said.push(.Refused { ask, why: status_words(status) }),
+            .Silence => h.said.push(.Refused { ask, why: "the device does not answer" }),
+            .Fields { b, at } => h.said.push(.Done { ask, result: val_of(b, at, 0) }),
+            _ => h.said.push(.Done { ask, result: .None }),
+        },
+    }
+}
+fn Hub.peer_with(h: Hub, bond: u16) -> Option<u64> { h.peers.find_index({ p => p.bond == bond && bond != 0 }) }
+fn Hub.peer_at(h: Hub, id: u64) -> Option<u64> { h.peers.find_index({ p => p.id == id }) }
+
+// ---- a node ----
+
+/// Writes to a node at the place it is thought to be.
+fn Hub.knock(mut h: Hub, k: u64, now: u64) needs { std.sys.Random } {
+    let p = h.peers[k].clone()
+    if p.spots.is_empty() { return }
+    let to = p.spots[p.turn % p.spots.len()]
+    let c = Case { node: p.id, mine: h.mail.free_bond([]), random: h.dice(32), secret: new_key() ?? [] }
+    let .Say { code, body } = c.begin(h.realm) else { return }
+    let chat = h.mail.chat(0, to, p.idle)
+    h.mail.say(chat, DOOR, code, body, true, now)
+    h.peers[k].case = .Some(c)
+    h.peers[k].chat = chat
+    h.peers[k].stage = .Knocking
+    h.peers[k].until = now + (30 + p.idle / 100) * SECOND
+}
+/// It did not work: the next place, or some rest before it is looked for again.
+fn Hub.missed(mut h: Hub, k: u64, now: u64) needs { std.sys.Random } {
+    h.mail.close(h.peers[k].chat, now)
+    h.peers[k].case = .None
+    h.peers[k].stage = .Away
+    h.peers[k].turn += 1
+    if h.peers[k].turn < h.peers[k].spots.len() { h.knock(k, now); return }
+    // Where it was no longer holds: only a new answer counts.
+    let _ = h.ears.hosts.remove(node_name(h.realm, h.peers[k].id))
+    let rest = std.num.clamp(h.peers[k].rest * 2, 2, 60)
+    h.peers[k].rest = rest
+    h.peers[k].again = now + rest * SECOND
+}
+/// What was asked of a node that left is asked again once, if it is back soon.
+fn Hub.lapsed(mut h: Hub, k: u64, ask: u64, now: u64) {
+    if h.peers[k].jobs.find_index({ j => j.ask == ask }) is .Some(j) {
+        let step = h.peers[k].jobs[j].step.clone()
+        if !h.peers[k].jobs[j].again && (step is .Tell { .. } || step is .Write { .. }) { h.peers[k].jobs[j].again = true; h.peers[k].jobs[j].sent = false; h.peers[k].jobs[j].until = now + GRACE * SECOND; return }
+    }
+    h.said.push(.Refused { ask, why: "the device does not answer" })
+}
+/// A node that was there no longer answers: it is tried again at once, and the house only learns of it if that fails.
+fn Hub.leave(mut h: Hub, k: u64, now: u64) needs { std.sys.Random } {
+    let p = h.peers[k].clone()
+    h.mail.close(p.chat, now)
+    let left: Vec<Quest> = []
+    for q in move std.mem.take(mut h.quests) { if q.bond == p.bond && p.bond != 0 { if q.aim is .Ask { ask } { h.lapsed(k, ask, now) } } else { left.push(move q) } }
+    h.quests = move left
+    if p.bond != 0 { h.mail.drop_bond(p.stale); h.mail.drop_chats(p.bond); h.peers[k].stale = p.bond }
+    if p.bond != 0 && p.late == 0 { h.peers[k].late = now + GRACE * SECOND }
+    h.peers[k].bond = 0
+    h.peers[k].all = Map.new()
+    h.peers[k].stage = .Away
+    h.peers[k].turn = 0
+    h.peers[k].rest = 0
+    h.pause = 0
+    h.call = now
+    h.knock(k, now)
+}
+fn Hub.greet(mut h: Hub, k: u64, at: Opened, now: u64) {
+    let p = h.peers[k].clone()
+    if p.bond != 0 { h.mail.drop_bond(p.bond) }
+    h.hang_up(p.stale, now)
+    h.mail.drop_bond(p.stale)
+    h.peers[k].stale = 0
+    h.mail.close(p.chat, now)
+    let to = p.spots[p.turn % p.spots.len()]
+    h.mail.bonds.push(Bond { mine: at.mine, theirs: at.theirs, hide: Aes.new(at.ours), show: Aes.new(at.others), node: p.id, to, idle: at.idle, active: at.active, count: (h.mail.roll() & 0x0fffffff).to_u32(), heard: now })
+    h.peers[k].case = .None
+    h.peers[k].bond = at.mine
+    h.peers[k].idle = at.idle
+    h.peers[k].active = at.active
+    h.peers[k].rest = 0
+    if p.new { h.pair_met(k, now) } else { h.fill(k, now) }
+}
+/// Asks a node to tell everything, then each change.
+fn Hub.fill(mut h: Hub, k: u64, now: u64) {
+    let p = h.peers[k].clone()
+    h.mail.close(p.chat, now)
+    let chat = h.mail.chat(p.bond, std.sys.SocketAddr.unspecified_v6(0), 500)
+    h.mail.say(chat, DEVICE, 3, subscribe_body(if p.idle >= 3000 { SLOW_PULSE } else { PULSE }), true, now)
+    h.peers[k].chat = chat
+    h.peers[k].stage = .Filling
+    h.peers[k].all = Map.new()
+    h.peers[k].sub = 0
+    h.peers[k].until = now + 60 * SECOND
+}
+/// Everything was told.
+fn Hub.settled_in(mut h: Hub, k: u64, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    let all = std.mem.take(mut h.peers[k].all)
+    let p = h.peers[k].clone()
+    h.peers[k].stage = .Here
+    h.peers[k].late = 0
+    h.peers[k].index = bits(all.lookup("0/62/5") ?? .None).to_u64()
+    h.peers[k].clock = all.contains("0/56/65533")
+    // Eve's plugs only tell what they draw when asked.
+    h.peers[k].polled = []
+    if bits(all.lookup("0/40/2") ?? .None) == 4874 && !all.keys().any({ x => x.contains("/144/") }) { h.peers[k].polled = all.keys().filter { x => ["/319486977/319422472", "/319486977/319422473", "/319486977/319422474", "/319486977/319422475"].any({ e => x.ends_with(e) }) } }
+    h.peers[k].poll = if h.peers[k].polled.is_empty() { 0 } else { now + EVE_POLL * SECOND }
+    if h.mail.bond_at(p.bond) is .Some(t) { h.keep_place(p.id, h.mail.bonds[t].to) }
+    for a in p.looks { h.said.push(.Done { ask: a, result: .None }) }
+    h.peers[k].looks = []
+    h.said.push(.There { id: p.id, all })
+    if h.peers[k].clock { h.tell_time(k, now) }
+    for j in p.jobs { if !j.sent { h.send(k, j.ask, j.step, now) } }
+}
+/// Remembers where a node is, to go straight there next time.
+fn Hub.keep_place(mut h: Hub, id: u64, to: std.sys.SocketAddr) {
+    let .V6 { ip, port, scope_id } = to else { return }
+    let .Some(i) = h.vault.nodes.find_index({ n => n.id == id }) else { return }
+    let new = Tenant { id, at: ip.text(), port: port.to_u64(), scope: scope_id.to_u64() }
+    if new != h.vault.nodes[i] { h.vault.nodes[i] = new; h.dirty = true }
+}
+/// The time and how far it is from that of Greenwich, for those with a clock.
+fn Hub.tell_time(mut h: Hub, k: u64, now: u64) needs { std.sys.Clock } {
+    let us = wall() / 1000 - 946684800000000
+    h.ask(h.peers[k].bond, .Nothing, 8, invoke_body(0, 56, 0, [(0, .Int(us)), (1, .Int(3)), (2, .Int(2))], false), false, now)
+    let t = Tlv {}
+    t.open(NO_TAG, STRUCT)
+    t.bool(0, false)
+    t.bool(1, false)
+    t.open(2, ARRAY)
+    t.open(NO_TAG, STRUCT)
+    t.open(0, LIST)
+    t.uint(0, 0)
+    t.uint(1, 56)
+    t.uint(2, 2)
+    t.end()
+    t.open(1, STRUCT)
+    t.open(0, ARRAY)
+    t.open(NO_TAG, STRUCT)
+    t.int(0, h.zone)
+    t.uint(1, 0)
+    t.end()
+    t.end()
+    t.end()
+    t.end()
+    t.end()
+    h.ask(h.peers[k].bond, .Nothing, 8, sealed(mut t), false, now)
+    h.peers[k].zone = h.zone
+}
+
+/// A report of a node: the answer to `fill`, or by itself later.
+fn Hub.reported(mut h: Hub, k: u64, l: Letter, p: Grain, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    let filling = h.peers[k].stage is .Filling && !l.theirs
+    if !filling && (!(h.peers[k].stage is .Here) || uint_in(l.body, p, 0) != .Some(h.peers[k].sub)) {
+        // 125: no such subscription. It then stops telling us.
+        h.mail.say(l.chat, DEVICE, 1, status_said(125), true, now)
+        h.mail.close(l.chat, now)
+        return
+    }
+    gather(mut h.peers[k].all, l.body, p)
+    let more = bool_in(l.body, p, 3)
+    let quiet = bool_in(l.body, p, 4)
+    if !quiet { h.mail.say(l.chat, DEVICE, 1, status_said(0), true, now) }
+    if filling { h.peers[k].until = now + 60 * SECOND; return }
+    h.peers[k].until = now + h.peers[k].span
+    let id = h.peers[k].id
+    if under(l.body, p, 2) is .Some(list) {
+        for x in grains(l.body, list) {
+            let .Some(e) = under(l.body, x, 1) else { continue }
+            let .Some(path) = under(l.body, e, 0) else { continue }
+            let data: Val = match under(l.body, e, 7) { .Some(d) => val_of(l.body, d, 0), .None => .None }
+            h.said.push(.Happened { id, end: uint_in(l.body, path, 1) ?? 0, cluster: uint_in(l.body, path, 2) ?? 0, event: uint_in(l.body, path, 3) ?? 0, data })
+        }
+    }
+    if more { return }
+    h.mail.close(l.chat, now)
+    let again = false
+    let all = std.mem.take(mut h.peers[k].all)
+    for path in all.keys() {
+        let own = own_path(path)
+        // What it can do, or what it is made of, changed.
+        if own == "29/0" || own == "29/3" || own.ends_with("/65532") { again = true }
+        h.said.push(.Told { id, path: path.clone(), value: all.lookup(path) ?? .None })
+    }
+    if again { h.fill(k, now) }
+}
+
+// ---- what the house asks ----
+
+/// Begins what is asked of node `id`, under the number `ask`; a Tiding tells how it ends.
+pub fn Hub.start(mut h: Hub, ask: u64, id: u64, s: Step, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    match s {
+        .Never { why } => { h.said.push(.Refused { ask, why: why.clone() }); return },
+        .Pair { .. } | .PairAt { .. } => { if h.newcomer is .Some(_) { h.waiting.push((ask, s.clone())) } else { h.seek(ask, s, now) }; return },
+        _ => (),
+    }
+    let .Some(k) = h.peer_at(id) else { h.said.push(.Refused { ask, why: "no such node: $id" }); return }
+    if !(h.peers[k].stage is .Here) {
+        match s {
+            .Ping => h.said.push(.Done { ask, result: h.peer_places(k, false) }),
+            // One that nobody has heard for long can't be told.
+            .Drop => if h.peers[k].late == 0 { h.forget(k, now); h.said.push(.Done { ask, result: .None }) } else { h.peers[k].jobs.push(Chit { ask, step: .Drop, until: now + GRACE * SECOND }) },
+            .Look => h.peers[k].looks.push(ask),
+            // One that is being found again gets what it is asked once it is there.
+            _ => if h.peers[k].late == 0 { h.said.push(.Refused { ask, why: "the device does not answer" }) } else { h.peers[k].jobs.push(Chit { ask, step: s.clone(), until: now + GRACE * SECOND }) },
+        }
+        return
+    }
+    h.send(k, ask, s, now)
+}
+fn Hub.send(mut h: Hub, k: u64, ask: u64, s: Step, now: u64) needs { std.sys.Random } {
+    if h.peers[k].jobs.find_index({ j => j.ask == ask }) is .Some(j) { h.peers[k].jobs[j].sent = true } else if !(s is .Look) { h.peers[k].jobs.push(Chit { ask, step: s.clone(), sent: true }) }
+    let bond = h.peers[k].bond
+    match s {
+        .Tell { end, cluster, command, fields, timed, .. } => h.ask(bond, .Ask { ask }, 8, invoke_body(end, cluster, command, fields, timed), timed, now),
+        .Write { path, value } => h.ask(bond, .Ask { ask }, 6, write_body(path, value), false, now),
+        .Look => { h.peers[k].looks.push(ask); h.fill(k, now) },
+        .Ping => h.ask(bond, .Ask { ask }, 2, read_body(["0/40/0"]), false, now),
+        .Drop => h.ask(bond, .Ask { ask }, 8, invoke_body(0, 62, 10, [(0, .Int(h.peers[k].index.to_i64()))], false), false, now),
+        .Window => h.open_window(k, ask, now),
+        _ => (),
+    }
+}
+/// The addresses of a node, and whether it answers there.
+fn Hub.peer_places(h: Hub, k: u64, well: bool) -> Val {
+    let out: Vec<Member> = []
+    if h.mail.bond_at(h.peers[k].bond) is .Some(t) { out.push(Member { key: h.mail.bonds[t].to.ip().text(), value: .Bool(well) }) }
+    else { for a in h.peers[k].spots { out.push(Member { key: a.ip().text(), value: .Bool(false) }) } }
+    .Dict(out)
+}
+/// Where a node is, as the page of a device shows it.
+pub fn Hub.places(h: Hub, id: u64) -> Val { let .Some(k) = h.peer_at(id) else { return .List([]) }; .List(as_members(.Some(h.peer_places(k, true))).map { m => text(m.key) }) }
+
+fn Hub.open_window(mut h: Hub, k: u64, ask: u64, now: u64) needs { std.sys.Random } {
+    let pin: u64 = 0
+    while !good_pin(pin) { let b = h.dice(8); if b.len() < 8 { h.said.push(.Refused { ask, why: "no randomness" }); return }; pin = words_be(b) % 99999998 + 1 }
+    let mark = h.mail.roll() % 4096
+    let salt = h.dice(32)
+    let turns: u64 = 1000
+    if h.peers[k].jobs.find_index({ j => j.ask == ask }) is .Some(j) { h.peers[k].jobs[j].step = .PairAt { pin, ip: "$mark" } }
+    h.ask(h.peers[k].bond, .Ask { ask }, 8, invoke_body(0, 60, 0, [(0, .Int(300)), (1, as_bytes(verifier_for(pin, salt, turns))), (2, .Int(mark.to_i64())), (3, .Int(turns.to_i64())), (4, as_bytes(salt))], true), true, now)
+}
+/// Some answers are Lava's own: those that say where the device was, how to pair it elsewhere, or that it is gone.
+fn Hub.polish(mut h: Hub, now: u64) {
+    for i in 0..h.said.len() {
+        let (ask, well) = match h.said[i] { .Done { ask, .. } => (ask, true), .Refused { ask, .. } => (ask, false), _ => continue }
+        for k in 0..h.peers.len() {
+            let .Some(j) = h.peers[k].jobs.find_index({ x => x.ask == ask }) else { continue }
+            let job = h.peers[k].jobs[j].step.clone()
+            h.peers[k].jobs.retain({ x => x.ask != ask })
+            match job {
+                .Ping => h.said[i] = .Done { ask, result: h.peer_places(k, well) },
+                // One that leaves often does so before it answers.
+                .Drop => { h.said[i] = .Done { ask, result: .None }; h.forget(k, now) },
+                .PairAt { pin, ip } => if well { let mark = std.num.parse_u64(ip) ?? 0; h.said[i] = .Done { ask, result: .Dict([Member { key: "setup_pin_code", value: .Int(pin.to_i64()) }, Member { key: "setup_manual_code", value: text(digits_for(pin, mark)) }, Member { key: "setup_qr_code", value: text(qr_for(pin, mark, 65521, 32769)) }, Member { key: "discriminator", value: .Int(mark.to_i64()) }, Member { key: "commissioning_timeout", value: .Int(300) }]) } },
+                _ => (),
+            }
+            break
+        }
+    }
+}
+fn Hub.forget(mut h: Hub, k: u64, now: u64) {
+    let p = h.peers[k].clone()
+    h.mail.close(p.chat, now)
+    h.quests.retain({ q => q.bond != p.bond || p.bond == 0 })
+    // It waits for this before it can be paired again.
+    h.hang_up(p.bond, now)
+    h.mail.drop_bond(p.bond)
+    h.mail.drop_bond(p.stale)
+    h.vault.nodes.retain({ n => n.id != p.id })
+    h.dirty = true
+    for j in p.jobs { h.said.push(.Refused { ask: j.ask, why: "the device is gone" }) }
+    for a in p.looks { h.said.push(.Refused { ask: a, why: "the device is gone" }) }
+    h.said.push(.Left { id: p.id })
+    h.peers.retain({ x => x.id != p.id })
+}
+
+// ---- what comes in ----
+
+/// One packet for the devices' line.
+pub fn Hub.packet(mut h: Hub, b: [u8], from: std.sys.SocketAddr, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    let .Some(l) = h.mail.open(b, from, now) else { return }
+    if h.quests.find_index({ q => q.chat == l.chat }) is .Some(i) { h.quest_heard(i, l, now); return }
+    if h.newcomer is .Some(c) { if c.chat == l.chat && l.family == DOOR { h.pair_heard(l, now); return } }
+    if h.peers.find_index({ p => p.chat == l.chat && p.case is .Some(_) }) is .Some(k) { h.door_heard(k, l, now); return }
+    let .Some(k) = h.peer_with(l.bond) else { h.mail.close(l.chat, now); return }
+    // 3: it closes the session.
+    if l.family == DOOR { if l.code == REPORT && l.body.len() >= 8 { if little(l.body, 6, 2) == 3 { h.leave(k, now); return } }; h.mail.close(l.chat, now); return }
+    let .Some(p) = root_of(l.body) else { h.mail.close(l.chat, now); return }
+    if l.code == 5 { h.reported(k, l, p, now); return }
+    if h.peers[k].chat == l.chat && h.peers[k].stage is .Filling {
+        if l.code == 4 {
+            let span = uint_in(l.body, p, 2) ?? PULSE
+            h.mail.close(l.chat, now)
+            h.peers[k].sub = uint_in(l.body, p, 0) ?? 0
+            // The time to say it five times if it gets lost.
+            h.peers[k].span = (span + 15 + h.peers[k].idle * 12 / 1000) * SECOND
+            h.peers[k].until = now + h.peers[k].span
+            h.settled_in(k, now)
+        } else { h.leave(k, now) }
+        return
+    }
+    h.mail.say(l.chat, DEVICE, 1, status_said(128), true, now)
+    h.mail.close(l.chat, now)
+}
+fn Hub.door_heard(mut h: Hub, k: u64, l: Letter, now: u64) needs { std.sys.Random } {
+    let .Some(c) = h.peers[k].case.clone() else { return }
+    let turn = c.heard(h.realm, l.code, l.body)
+    h.peers[k].case = .Some(c)
+    match turn {
+        .Say { code, body } => h.mail.say(l.chat, DOOR, code, body, true, now),
+        .Open { at } => h.greet(k, at, now),
+        .Shut { why } => { if h.peers[k].new { h.pair_failed("the device joined but refuses Lava: $why", now) } else { h.missed(k, now) } },
+        .Wait => (),
+    }
+}
+
+/// One packet of the common line, where names are told.
+pub fn Hub.names_heard(mut h: Hub, b: [u8], scope: u32, now: u64) needs { std.sys.Random } {
+    if !h.ears.hear(b, scope) { return }
+    for k in 0..h.peers.len() {
+        if h.peers[k].stage is .Here || h.peers[k].stage is .Filling { continue }
+        let name = node_name(h.realm, h.peers[k].id)
+        let spots = h.ears.where_is(name)
+        if spots.is_empty() { continue }
+        if h.ears.paces.lookup(name) is .Some(p) { h.peers[k].idle = p.0; h.peers[k].active = p.1 }
+        if h.peers[k].stage is .Knocking {
+            // It is already being tried there.
+            if spots.contains(h.peers[k].spots[h.peers[k].turn % h.peers[k].spots.len()]) { continue }
+            h.mail.close(h.peers[k].chat, now)
+        } else if h.peers[k].again > now && spots == h.peers[k].spots && h.peers[k].rest > 2 { continue }
+        h.peers[k].spots = spots
+        h.peers[k].turn = 0
+        h.knock(k, now)
+    }
+    h.pair_found(now)
+}
+/// Is there anything to listen to on the common line?
+pub fn Hub.listens(h: Hub) -> bool { h.peers.any({ p => p.stage is .Away || p.stage is .Knocking }) || h.newcomer is .Some(c) && c.stage == 0 }
+
+/// What must be done by now.
+pub fn Hub.tick(mut h: Hub, now: u64) needs { std.sys.Random, std.sys.Clock } {
+    h.mail.tick(now)
+    for chat in move std.mem.take(mut h.mail.lost) {
+        h.mail.close(chat, now)
+        if h.quests.find_index({ q => q.chat == chat }) is .Some(i) {
+            if h.peer_with(h.quests[i].bond) is .Some(k) { h.leave(k, now) } else { h.finish(i, .Silence, now) }
+            continue
+        }
+        if h.newcomer is .Some(c) { if c.chat == chat && c.stage == 1 { h.pair_missed("it does not answer", now); continue } }
+        if h.peers.find_index({ p => p.chat == chat }) is .Some(k) { if h.peers[k].stage is .Knocking { h.missed(k, now) } else if h.peers[k].stage is .Filling { h.leave(k, now) } }
+    }
+    while h.quests.find_index({ q => q.until <= now }) is .Some(i) { h.finish(i, .Silence, now) }
+    for k in 0..h.peers.len() {
+        let p = h.peers[k].clone()
+        match p.stage {
+            .Here | .Filling => if p.until <= now { h.leave(k, now) } else if p.stage is .Here {
+                if p.poll > 0 && p.poll <= now { h.peers[k].poll = now + EVE_POLL * SECOND; h.ask(p.bond, .Poll, 2, read_body(p.polled), false, now) }
+                if p.clock && p.zone != h.zone { h.tell_time(k, now) }
+            },
+            .Knocking => if p.until <= now { h.missed(k, now) },
+            .Away => if p.again > 0 && p.again <= now { h.peers[k].again = 0; h.peers[k].turn = 0; if p.spots.is_empty() { h.peers[k].again = now + 60 * SECOND } else { h.knock(k, now) } },
+        }
+        if h.peers[k].late > 0 && h.peers[k].late <= now && !p.new {
+            h.peers[k].late = 0
+            h.said.push(.Lost { id: p.id })
+        }
+        let jobs = h.peers[k].jobs.filter { j => !j.sent && j.until <= now }
+        // `polish` lets go of those that were to leave.
+        h.peers[k].jobs.retain({ j => j.sent || j.until > now || j.step is .Drop })
+        for i in 0..h.peers[k].jobs.len() { if h.peers[k].jobs[i].until <= now && !h.peers[k].jobs[i].sent { h.peers[k].jobs[i].until = now + 3600 * SECOND } }
+        for j in jobs { h.said.push(.Refused { ask: j.ask, why: "the device does not answer" }) }
+        if h.peers[k].late == 0 && !(h.peers[k].stage is .Here || h.peers[k].stage is .Filling) { for a in std.mem.take(mut h.peers[k].looks) { h.said.push(.Refused { ask: a, why: "the device does not answer" }) } }
+    }
+    if h.newcomer is .Some(c) { if c.until <= now { h.pair_failed(if c.stage == 0 { if c.why.is_empty() { "no device with this code is ready to pair on the network" } else { c.why.clone() } } else { "the device stopped answering" }, now) } }
+    if h.newcomer is .None && !h.waiting.is_empty() { let w = h.waiting.remove(0) ?? (0, Step.Look); h.seek(w.0, w.1, now) }
+    if h.listens() && h.call <= now {
+        let asks: Vec<(str, u64)> = []
+        for p in h.peers { if p.stage is .Away || p.stage is .Knocking { asks.push(h.ears.missing(node_name(h.realm, p.id))) } }
+        if h.newcomer is .Some(c) { if c.stage == 0 { asks.push((c.family.clone(), PTR)); for s in h.ears.spots.lookup(std.text.ascii_lower_str(c.family)) ?? [] { if h.ears.where_is(s).is_empty() { asks.push(h.ears.missing(s)) } } } }
+        // A packet holds about twenty names.
+        while !asks.is_empty() { h.calls.push(name_asks(asks[..std.num.min(asks.len(), 16)].to_vec())); asks = asks[std.num.min(asks.len(), 16)..].to_vec() }
+        h.pause = if h.newcomer is .Some(_) { std.num.clamp(h.pause * 2, 1, 4) } else { std.num.clamp(h.pause * 2, 1, 60) }
+        h.call = now + h.pause * SECOND
+    }
+}
+/// When `tick` is next needed; 0: never.
+pub fn Hub.next(h: Hub) -> u64 {
+    let next = h.mail.next()
+    for q in h.quests { next = sooner(next, q.until) }
+    for p in h.peers {
+        if p.stage is .Away { next = sooner(next, p.again) } else { next = sooner(next, p.until) }
+        if p.stage is .Here { next = sooner(next, p.poll) }
+        next = sooner(next, p.late)
+        for j in p.jobs { if !j.sent { next = sooner(next, j.until) } }
+    }
+    if h.newcomer is .Some(c) { next = sooner(next, c.until) }
+    if h.listens() { next = sooner(next, h.call) }
+    next
+}
+/// Tells a device that its session is over.
+fn Hub.hang_up(mut h: Hub, bond: u16, now: u64) {
+    if bond == 0 { return }
+    let chat = h.mail.chat(bond, std.sys.SocketAddr.unspecified_v6(0), 500)
+    h.mail.say(chat, DOOR, REPORT, status_body(0, 0, 3), false, now)
+}
+/// Tells the devices that Lava goes, so that they stop telling it things.
+pub fn Hub.farewell(mut h: Hub, now: u64) {
+    for p in h.peers { h.hang_up(p.bond, now) }
+}

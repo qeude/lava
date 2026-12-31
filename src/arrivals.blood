@@ -268,11 +268,12 @@ pub fn Home.welcome(mut h: Home, w: Word) needs { std.sys.Fs, std.sys.Clock, std
         .All { fabric, ids } => {
             let here = ids.map { i => "$fabric-${hex16(std.num.parse_u64(i) ?? 0)}-" }
             let old = h.saved.matter.marks.keys().filter { p => !here.contains(p) }
-            // A server that lost everything has another fabric and no node: what the house knows stays until one is paired there.
-            for p in old { if ids.is_empty() && !p.starts_with("$fabric-") { h.complain("matter", "the server has lost the devices of ${p[..p.len() - 1].clone()}") } else { h.receive(p, [], [], []) } }
+            // A house whose keys were lost has others and no node: what the house knows stays until one is paired there.
+            for p in old { if ids.is_empty() && !p.starts_with("$fabric-") { h.complain("matter", "matter.json has lost the devices of ${p[..p.len() - 1].clone()}"); h.hush(p) } else { h.receive(p, [], [], []) } }
             h.saved.matter.fabric = fabric.clone()
             h.touch()
         },
+        .Silent { id } => h.hush("${h.saved.matter.fabric}-${hex16(std.num.parse_u64(id) ?? 0)}-"),
         .Away => for e in h.saved.entities.clone() { if e.platform == "matter" && e.state != "unavailable" { h.show_matter(e.id, "unavailable", [], "", "") } },
         .Said { unique, state, more, context, user } => if h.saved.matter.ids.lookup(unique) is .Some(id) { h.show_matter(id, state, more, context, user) },
         .Answer { ticket, code, body } => h.news.push(.Reply { ticket: ticket.clone(), code: code.clone(), body: body.clone() }),
@@ -301,9 +302,13 @@ fn Home.show_matter(mut h: Home, id: str, state: str, more: Vec<(str, str)>, con
     h.learn(Report { entity: id.clone(), state: now, more: all, context: context.clone(), user: user.clone() })
 }
 
-/// Without a Matter server, nobody answers for the entities it had.
+/// Nothing is known any more of the entities of a node.
+fn Home.hush(mut h: Home, prefix: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for unique in h.saved.matter.ids.keys() { if unique.starts_with(prefix) { if h.saved.matter.ids.lookup(unique) is .Some(e) { h.show_matter(e, "unavailable", [], "", "") } } }
+}
+/// Without Matter, nobody answers for the entities it had.
 pub fn Home.await_matter(mut h: Home, set: Matter) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    h.matter = !set.url.is_empty()
+    h.matter = set.on
     for e in h.saved.entities { if e.platform == "matter" { h.fixed.insert(e.id.clone(), LASTING[..].to_vec()) } }
     if !h.matter { h.welcome(.Away) }
 }
@@ -316,7 +321,7 @@ pub fn Home.matter_id(h: Home, entity: str) -> str {
     found
 }
 
-/// Asks the server what the interface wants to know or do. Why not, when that can't be; else the answer comes as a Reply with this ticket.
+/// Asks the devices what the interface wants to know or do. Why not, when that can't be; else the answer comes as a Reply with this ticket.
 pub fn Home.ask_matter(mut h: Home, kind: str, v: Val, ticket: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let node = ""
     let device = word_at(v, "device_id")
@@ -327,7 +332,8 @@ pub fn Home.ask_matter(mut h: Home, kind: str, v: Val, ticket: str) -> Option<(s
         for ident in idents_of(all[i]) { if ident.starts_with("${h.saved.matter.fabric}-") { node = "${std.num.parse_u64_radix(ident.split("-")[1], 16) ?? 0}" } }
         if node.is_empty() { return .Some(("node_not_found", "Could not resolve Matter node from device id $device")) }
     }
-    if matter_ask(kind, node, v) is .None { return .Some(("unknown_command", "Unknown command.")) }
+    if kind == "remove_node" && node.is_empty() { node = words_of(v.member("node_id") ?? .None) }
+    if matter_ask(kind, v) is .None { return .Some(("unknown_command", "Unknown command.")) }
     h.commands.push(Command { entity: "matter", service: kind.clone(), data: v.clone(), context: ticket.clone(), user: node })
     .None
 }
