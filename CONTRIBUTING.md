@@ -35,6 +35,7 @@ The other scripts of `ref/` compare Lava with a Home Assistant or a simulated de
 - `page/`: what is added to the official interface, the backup script, and lists that come from elsewhere.
 - `ref/`: the checks, and what Home Assistant answered.
 - `tools/`: to build, to take over a Home Assistant, and to refresh the lists.
+- `docs/`: what people read to use it. A change to what they see goes there too.
 - `examples/`: modules to copy. `deploy/`: the service, and the start of the Docker image.
 
 A device in `src/` has a structure read from `devices.json` and a thread started in `main.blood`. It takes each `Order` that is for it and gives a `Report` of what changed. `fans.blood` is a short one.

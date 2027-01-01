@@ -1,0 +1,21 @@
+# When something is wrong
+
+Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
+
+| What you see | What to do |
+|---|---|
+| Another machine does not reach Lava | Without Docker, put `"listen": "0.0.0.0"` in `home.json`. Then look at the firewall of the machine |
+| `can't start: home.json, state.json or the port` | One of the two is not valid JSON, or something else has the port 8123, such as a Home Assistant. `python3 -m json.tool home.json` says where a mistake is |
+| `a password needs 10 characters` | Choose a longer one |
+| I lost my password | Stop Lava and run `lava user` again with the same user name |
+| The house is empty | That is how it starts. [Add a device](modules.md) |
+| An entity is `unavailable` | Its device has not answered, or its module stopped: the log says which |
+| `module X: can't run ...` | The program is not there. The Docker image has Python 3, `curl` and `openssl`, and for more you make an image `FROM ghcr.io/qeude/lava` |
+| `module X stopped, and starts again` | Run its command by hand, and give it the first line that [Modules](modules.md) shows |
+| An automation does not appear | It has something that Lava does not know. The log and the notifications of the interface [say what](automations.md#what-is-not) |
+| A change in a file does nothing | Lava reads its files when it starts: restart it |
+| `mute, not done` | `mute` is `true` in `home.json` |
+| The app does not find the house by itself | Type its address, or set [`announce`](house.md#settings) |
+| A Matter device does not pair | It must be on the same network and ready to pair, and Lava started with `--network host` |
+
+Something else? Ask in the [discussions](https://github.com/qeude/lava/discussions), with the version and the lines of the log. Do not paste `home.json`, `devices.json` or `state.json`: they say where you live and hold keys.
