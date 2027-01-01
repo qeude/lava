@@ -1,5 +1,5 @@
 """What one account of the house may do to the others, and to Lava, on a fresh server. Needs build/lava only. python3 ref/accounts_test.py [LAVA [PORT]]"""
-import base64, json, os, pathlib, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, pathlib, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 root = pathlib.Path(__file__).resolve().parent.parent
 lava = sys.argv[1] if len(sys.argv) > 1 else str(root / "build/lava")
 os.umask(0o022); base = pathlib.Path(tempfile.mkdtemp()); d = base / "house"; d.mkdir()
@@ -135,17 +135,18 @@ def turns():
     past = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)); names = [f"sensor.no_{i}" for i in range(1000)]
     w = Socket(guest); w.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(150)]); worst = waits(); check("150 long questions in one message hold nobody", worst < 1, worst)
     got = [m for m in w.listen(20 if worst < 1 else 1) if m["type"] == "result"]; check("each gets its answer, in order", [m["id"] for m in got] == list(range(1, 151)) and all(m["success"] for m in got), (len(got), got[-1:]))
-    took = []
-    for place in range(3):   # whichever of the three the server looks at first
-        three = [Socket(guest) for _ in range(3)]; few = three[place]
-        for s in three: s.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(10 if s is few else 70)])
-        a = time.time()
-        while few.next()["id"] < 10: pass
-        mine = time.time() - a
-        for s in three:
-            while s is not few and s.next()["id"] < 70: pass
-        took.append(mine / (time.time() - a))
-    check("another connection of the same account gets its part of the time meanwhile", max(took) < .15, took)
+    least = []
+    for _ in range(4):   # equal queues: when the first is through, the last one must not be far behind, however slow the machine is. The first round spends what the account had saved
+        three = [Socket(guest) for _ in range(3)]; got = [0] * 3
+        for s in three: s.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(100)])
+        def read(k):
+            while max(got) < 100: three[k].next(); got[k] += 1
+        readers = [threading.Thread(target=read, args=(k,)) for k in range(3)]
+        for r in readers: r.start()
+        while max(got) < 100 and any(r.is_alive() for r in readers): time.sleep(.001)
+        least.append(min(got))
+        for r in readers: r.join()
+    check("connections of one account share its time", min(least[1:]) >= 85, least)
     those = [Socket(guest) for _ in range(5)]
     for s in those:
         for i in range(25): s.send({"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names})
