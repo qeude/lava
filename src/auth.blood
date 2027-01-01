@@ -8,6 +8,7 @@ const ANDROID: str = "https://home-assistant.io/android"
 const MOST_WRONG: u64 = 5
 const MOST_NAMED: u64 = 10
 const MOST_CHECKED: u64 = 30
+const MOST_OPENED: u64 = 10      // right ones of one account: each takes a tenth of a second, in which nobody else is answered
 
 pub fn hash_password(password: str, salt: str, rounds: u64) -> str {
     std.enc.hex_str(std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), std.bytes.of_str(salt), rounds.to_u32(), 32) catch { _ => return "" })
@@ -105,7 +106,7 @@ pub fn Home.continue_login(mut h: Home, id: str, body: str, from: str, mut out: 
     for u in h.saved.users { if u.username == name { for f in h.friends { if f.0 == from && f.1 == u.id { friend = true } } } }
     h.wrong.retain({ w => w.until > now })
     if now >= h.checking + 60 { h.checking = now; h.checked = 0 }
-    if name.len() > 200 || h.failures(from) >= MOST_WRONG || !friend && (h.failures("@$name") >= MOST_NAMED || h.checked >= MOST_CHECKED) { return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}")) }
+    if name.len() > 200 || h.failures(from) >= MOST_WRONG || h.failures("+$name") >= MOST_OPENED || !friend && (h.failures("@$name") >= MOST_NAMED || h.checked >= MOST_CHECKED) { return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}")) }
     if !friend { h.checked += 1 }
     let found = h.who_opens(name, text_at(v, "password"))
     if found.is_empty() {
@@ -114,21 +115,35 @@ pub fn Home.continue_login(mut h: Home, id: str, body: str, from: str, mut out: 
         return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}"))
     }
     h.wrong.retain({ w => w.from != from })
+    // A minute from the first of them, unlike the wrong ones: who signs in now and then never waits.
+    h.failed("+$name", match h.wrong.find_index({ w => w.from == "+$name" }) { .Some(i) => h.wrong[i].until, .None => now + 60 })
     h.befriend(from, found)
     let .Some(f) = h.flows.remove(id) else { return }
+    // The codes that nobody came for, then the oldest when they are too many.
+    let (old, oldest, least): (Vec<str>, str, u64) = ([], "", now + 601)
+    h.codes.for_each({ k, c => if c.until < now { old.push(k.clone()) } else if c.until < least { least = c.until; oldest = k.clone() } })
+    for k in old { let _ = h.codes.remove(k) }
+    if h.codes.len() >= 200 { let _ = h.codes.remove(oldest) }
     let code = random_hex(16)
     h.codes.insert(code.clone(), Code { client: f.client.clone(), user: found, challenge: f.challenge.clone(), until: now + 600 })
     json(mut out, "200 OK", "{\"version\":1,\"type\":\"create_entry\",\"flow_id\":\"$id\",\"handler\":[\"homeassistant\",null],\"description\":null,\"description_placeholders\":null,\"context\":{},\"title\":\"Home Assistant Local\",\"minor_version\":1,\"options\":{},\"subentries\":[],\"result\":\"$code\"}")
 }
+
+/// The access tokens one sign-in may have at a time.
+const MOST_TOKENS: u64 = 20
 
 fn Home.grant(mut h: Home, user: str, refresh: str) -> str needs { std.sys.Clock, std.sys.Random } {
     let now = seconds()
     let old: Vec<str> = []
     h.access.for_each({ k, a => if a.until < now { old.push(k.clone()) } })
     for k in old { let _ = h.access.remove(k) }
+    // One sign-in may be open in several pages, each with its own token. Beyond that, the oldest one ends.
+    let (mine, oldest, least): (u64, str, u64) = (0, "", std.sys.Clock.now())
+    h.access.for_each({ k, a => if a.refresh == refresh { mine += 1; if a.made < least { least = a.made; oldest = k.clone() } } })
+    if mine >= MOST_TOKENS { let _ = h.access.remove(oldest) }
     h.end_expired()
     let token = random_hex(32)
-    h.access.insert(token.clone(), Access { user: user.clone(), refresh: refresh.clone(), until: now + 1800 })
+    h.access.insert(token.clone(), Access { user: user.clone(), refresh: refresh.clone(), until: now + 1800, made: std.sys.Clock.now() })
     token
 }
 

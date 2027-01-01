@@ -276,12 +276,35 @@ def disk():
     for i in range(300): raw("/api/services/persistent_notification/create", {"message": "m" * 100000, "notification_id": f"n{i}"}, guest)
     w = Socket(alice); w.call("persistent_notification/subscribe"); w.listen(.3) if not w.heard else 0; w = Socket(alice); w.n += 1; w.send({"id": w.n, "type": "persistent_notification/subscribe"}); now = next(m["event"]["notifications"] for m in w.listen(1) if m["type"] == "event"); check("two hundred notices at most, and short", len(now) <= 200 and len(json.dumps(now)) < 7e6, (len(now), len(json.dumps(now))))
 
+def places():
+    """Nobody takes all the connections, nor all the time of the sign-ins."""
+    global alice, guest
+    stop(); start(); alice = sign_in("alice")["access_token"]; mine = sign_in("guest"); guest = mine["access_token"]
+    first = Socket(alice); many = [Socket(guest) for _ in range(60)]; time.sleep(.3)
+    def alive(s):
+        try: return s.call("ping")["type"] == "pong"
+        except (OSError, EOFError): return False
+    n = sum(map(alive, many)); check("one account keeps forty connections, the last ones", n == 40 and alive(many[-1]), n); check("and those of the others stay", alive(first) and raw("/api/", token=alice)[0] == 200)
+    again = [ask("/auth/token", {"grant_type": "refresh_token", "refresh_token": mine["refresh_token"], "client_id": B + "/"}, form=True)["access_token"] for _ in range(50)]
+    ok = [raw("/api/", token=t)[0] == 200 for t in again]; check("one sign-in has twenty tokens at a time, the last ones", ok == [False] * 30 + [True] * 20, ok.count(True))
+    guest = again[-1]
+    def enter(name):
+        f = ask("/auth/login_flow", {"client_id": B + "/", "handler": ["homeassistant", None], "redirect_uri": B + "/"}); return "result" in ask("/auth/login_flow/" + f["flow_id"], {"client_id": B + "/", "username": name, "password": "test-password"})
+    got = [enter("guest") for _ in range(20)]; check("one account signs in ten times a minute", got == [True] * 9 + [False] * 11 and enter("alice"), got)
+    p = Phone(guest, "Looker", "l1"); p.sensor("view", attributes={"entity_picture": "/api/image_proxy/sensor.looker_view?token=abc"}); check("a phone registers", "entity_picture" in ask("/api/states/sensor.looker_view", token=alice).get("attributes", {})); got = raw("/api/image_proxy/sensor.looker_view?token=abc")[0]; check("the sensor of a phone does not open the camera", got == 404, got)
+    # A module that comes while Lava runs.
+    w = Socket(alice); w.call("subscribe_events"); (d / "modules.json").write_text(json.dumps([{"name": n, "command": ["sleep", "1000"]} for n in ("garden", "shed")])); time.sleep(3)
+    for e in ("shed_open", "my_shed"): p.say("fire_event", {"event_type": e, "event_data": {"n": 1}})
+    got = [m["event"]["event_type"] for m in w.listen(.5) if m.get("event", {}).get("event_type", "").endswith(("_open", "_shed"))]; check("nor does a phone speak for a module that came while Lava runs", got == ["my_shed"], got)
+
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (modes, templates, turns, phones, events, paths, lost_password, sessions, listening, journal, disk):
-        alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
+    for part in (modes, templates, turns, phones, events, paths, lost_password, sessions, listening, journal, disk, places):
         if only and part.__name__ not in only: continue
+        # A minute has only so many sign-ins for one account.
+        if raw("/api/", token=alice)[0] != 200: alice = sign_in("alice")["access_token"]
+        if raw("/api/", token=guest)[0] != 200: guest = sign_in("guest")["access_token"]
         print("----", part.__doc__, flush=True)
         try: part()
         except Exception as e: check(part.__name__, False, repr(e))

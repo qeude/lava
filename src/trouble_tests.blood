@@ -246,6 +246,9 @@ test "wrong passwords close the door to those who give them" {
         // All of them together: a minute has only so many checks, and those who signed in keep theirs.
         for i in 0..40u64 { let _ = h.lets_in("away$i", "someone$i", "wrong") }
         assert h.checked == MOST_CHECKED && !h.lets_in("4", "bob", "right-bob") && h.lets_in("3", "bob", "right-bob")
+        // One who knows their password does not keep the house busy with it either, and only they wait.
+        for _ in 0..20u64 { let _ = h.lets_in("2", "alice", "right-alice") }
+        assert !h.lets_in("2", "alice", "right-alice") && h.failures("+alice") == MOST_OPENED && h.lets_in("3", "bob", "right-bob") && h.codes.len() < 200
         // A friend who forgets their password waits like anybody.
         for _ in 0..5u64 { assert !h.lets_in("3", "bob", "wrong") }
         assert !h.lets_in("3", "bob", "right-bob")

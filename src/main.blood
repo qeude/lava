@@ -19,6 +19,7 @@ const CAMERA: str = "printer"
 const LOOPBACK: u32 = 2130706433
 const MAX_CONNS: u64 = 256
 const MAX_EACH: u64 = 64         // of one address; of a proxy, all but these
+const MAX_OPEN: u64 = 40         // of one account, once it has said who it is: those of four fit behind one proxy
 const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
 
 @derive(std.Json)
@@ -38,6 +39,7 @@ struct Conn {
     awaits: Option<Piece> = .None,  // a picture being fetched; nothing else is answered before it
     held: str = "",                // the account whose turn it waits for; nothing more is read before it
     served: u64 = 0,               // when it last had its turn
+    holder: str = "",              // the account it was counted for
 }
 
 struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [], look: bool = false, view: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, turn: i64 = 0, printed: str = "" }
@@ -108,8 +110,7 @@ fn hand_out(mut server: Server, mut poll: std.sys.Poller, name: str) needs { Sys
             digest(mut server, mut c, fd)
             going = flush(mut poll, fd, mut c)
         } }
-        server.conns.insert(fd, move c)
-        if !going { drop(mut server, mut poll, fd) }
+        keep(mut server, mut poll, fd, move c, going)
     }
 }
 
@@ -159,7 +160,7 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
     }
     // What the printer's camera sees. As above, the address is the key.
     if path.starts_with("/api/image_proxy/") && get {
-        if server.home.entity(path[17..]) is .Some(e) { if e.state != "unavailable" && read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?token=${pair(request.query, "token") ?? ""}" {
+        if server.home.entity(path[17..]) is .Some(e) { if e.platform == "bambu_lab" && e.state != "unavailable" && read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?token=${pair(request.query, "token") ?? ""}" {
             server.look = true
             // The camera takes two seconds to open: whoever may soon look says so.
             if pair(request.query, "warm") is .Some(_) { return answer(mut c.outbox, "204 No Content", "text/plain", "", []) }
@@ -390,8 +391,26 @@ fn on_ready(mut server: Server, mut poll: std.sys.Poller, fd: i32, readable: boo
         }
     }
     let going = open && flush(mut poll, fd, mut c)
+    keep(mut server, mut poll, fd, move c, going)
+}
+
+/// Puts back a connection after what it received was handled, or ends it. One on which somebody just signed in counts among theirs.
+fn keep(mut server: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn, going: bool) needs { Sys } {
+    let who = holder_of(c)
+    let new = who != c.holder
+    c.holder = who.clone()
     server.conns.insert(fd, move c)
-    if !going { drop(mut server, mut poll, fd) }
+    if !going { drop(mut server, mut poll, fd) } else if new { thin_out(mut server, mut poll, who, fd) }
+}
+
+/// The account that signed in on a connection, or "".
+fn holder_of(c: Conn) -> str { match c.session { .Some(s) => s.payer(), .None => "" } }
+
+/// An account that opens one connection too many, `fd`, loses the quietest of its others: it can't take the places of everybody.
+fn thin_out(mut server: Server, mut poll: std.sys.Poller, user: str, fd: i32) needs { Sys } {
+    let (held, worst, since): (u64, i32, u64) = (0, -1, 0)
+    server.conns.for_each({ other, c => if holder_of(c) == user { held += 1; if other != fd && (worst < 0 || c.seen < since) { worst = other; since = c.seen } } })
+    if !user.is_empty() && held > MAX_OPEN && worst >= 0 { drop(mut server, mut poll, worst) }
 }
 
 /// When every place is taken, closes the quietest connection of whoever holds the most without having signed in; with `only`, that address's own.
@@ -467,8 +486,7 @@ fn go_round(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
         c.served = std.sys.Clock.now()
         digest(mut server, mut c, fd)
         let going = flush(mut poll, fd, mut c)
-        server.conns.insert(fd, move c)
-        if !going { drop(mut server, mut poll, fd) }
+        keep(mut server, mut poll, fd, move c, going)
     }
 }
 

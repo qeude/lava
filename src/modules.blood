@@ -71,12 +71,15 @@ fn device_of(module: str, id: str) -> str { "$module:$id" }
 pub fn Home.admit(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
     let platform = platform_of(r.module)
     if r.entity == "device" { h.know_device(r); return }
+    // It begins: from now on, its events are its own.
+    if r.entity == "module" { if !h.modules.contains(r.module) { h.modules.push(r.module.clone()) }; return }
     // The whole module stops, or leaves.
     if r.entity.is_empty() && !r.gone {
         for e in h.saved.entities.clone() { if e.platform == platform { h.set(e.id, "unavailable", Map.new(), context_id(), "") } }
         return
     }
     if r.entity.is_empty() {
+        h.modules.retain({ m => m != r.module })
         for e in h.saved.entities.clone() { if e.platform == platform { h.drop(e.id) } }
         for id in h.made.keys() { if id.starts_with("${r.module}:") { let _ = h.made.remove(id); h.fire("device_registry_updated", "{\"action\":\"remove\",\"device_id\":${quote(id)}}", "") } }
         return
@@ -317,6 +320,8 @@ pub fn work_modules(dir: str, orders: std.sync.Channel<Order>, reports: std.sync
             running = move left
             for i in 0..all.len() {
                 if running.any({ r => r.print == wanted[i] }) { continue }
+                let _ = reports.send(Report { entity: "module", state: "", module: all[i].name.clone() })
+                bell.wake()
                 let line: std.sync.Channel<Order> = std.sync.Channel.new(64)
                 let mouth = line.with_receiver { r => r.share() }
                 match move hires.send(Hired { module: all[i].clone(), orders: move mouth }) {
