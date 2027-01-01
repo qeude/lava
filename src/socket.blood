@@ -396,13 +396,13 @@ fn device_json(id: str, domain: str, identifier: str, name: str, maker: str, mod
 fn Home.devices(h: Home) -> str needs { std.sys.Fs } {
     let known = h.file("registry/devices.json", "[]").trim()
     let all: Vec<str> = []
-    if h.trial { all.push(device_json("essai", "lava", "essai", "Essai", "Lava", "Appareils fictifs", "1")) }
+    if h.trial { all.push(device_json("essai", "lava", "essai", h.says("Trial", "Essai"), "Lava", h.says("Made-up devices", "Appareils fictifs"), "1")) }
     for p in h.saved.phones { if !known.contains("\"id\":${quote(p.id)},") { all.push(device_json(p.id, "mobile_app", p.device, p.name, p.manufacturer, p.model, p.os_version)) } }
     joined_lists(known, all)
 }
 
 pub fn Home.config(h: Home) -> str needs { std.sys.Fs } {
-    let base = h.file("config.json", "{}")
+    let base = h.file("config.json", "{}").replace("\"language\":\"fr\"", "\"language\":\"${h.language}\"").replace("\"language\":\"en\"", "\"language\":\"${h.language}\"")
     let p = h.place
     let own = "\"latitude\":${p.latitude},\"longitude\":${p.longitude},\"elevation\":${p.elevation},\"radius\":${p.radius},\"location_name\":${quote(p.name)},\"time_zone\":${quote(h.time_zone)},\"version\":\"${h.version}\",\"state\":\"RUNNING\""
     // The interface draws the icons of the kinds of entities it is told of. Conversation stays out: it would offer an assistant there isn't.
@@ -428,9 +428,35 @@ fn Home.services(h: Home) -> str needs { std.sys.Fs } {
     "${base[..base.len() - 1].clone()},\"notify\":{${std.text.join(all, ",")}}}"
 }
 
+/// The dashboard of a house where nobody has made one: a tile for each device, by kind. Saving another one replaces it.
+pub fn Home.first_board(h: Home) -> str {
+    let parts: Vec<str> = []
+    for (kinds, icon, heading, feature) in [
+        (" light ", "mdi:lightbulb-group", h.says("Lights", "Lumières"), "light-brightness"), (" switch ", "mdi:power-socket-eu", h.says("Switches", "Prises"), ""),
+        (" cover ", "mdi:window-shutter", h.says("Covers", "Volets"), "cover-open-close"), (" climate fan humidifier ", "mdi:air-conditioner", h.says("Air", "Air"), ""),
+        (" media_player ", "mdi:speaker", h.says("Media", "Médias"), ""), (" vacuum lock ", "mdi:home", h.says("House", "Maison"), ""),
+        (" button select number text time ", "mdi:gesture-tap-button", h.says("Controls", "Commandes"), ""), (" sensor binary_sensor ", "mdi:eye", h.says("Sensors", "Capteurs"), ""),
+        (" device_tracker person ", "mdi:account-group", h.says("People", "Personnes"), ""),
+    ] {
+        let cards: Vec<str> = []
+        for e in h.saved.entities {
+            if !kinds.contains(" ${domain_of(e.id)} ") || cards.len() >= 40 || among(e.platform, ["", "sun", "workday"]) { continue }
+            let dims = feature != "light-brightness" || (e.attrs.lookup("supported_color_modes") ?? "") != "[\"onoff\"]"
+            cards.push("{\"type\":\"tile\",\"entity\":${quote(e.id)}${if feature.is_empty() || !dims { "" } else { ",\"features\":[{\"type\":${quote(feature)}}]" }}}")
+        }
+        if !cards.is_empty() { parts.push("{\"type\":\"grid\",\"cards\":[{\"type\":\"heading\",\"heading\":${quote(heading)},\"icon\":${quote(icon)}},${std.text.join(cards, ",")}]}") }
+    }
+    if !h.saved.entities.any({ e => !among(e.platform, ["", "sun", "workday", "person"]) }) {
+        let words = h.says("**This house has no device yet.**\n\nAdd one with a module: the [guide](https://github.com/qeude/lava/blob/main/docs/modules.md) starts from an example that works as it is.", "**Cette maison n'a pas encore d'appareil.**\n\nAjoutez-en un avec un module : le [guide](https://github.com/qeude/lava/blob/main/docs/modules.md) part d'un exemple qui marche tel quel.")
+        parts.insert(0, "{\"type\":\"grid\",\"cards\":[{\"type\":\"markdown\",\"content\":${quote(words)}}]}") ?? ()
+    }
+    "{\"title\":\"Lava\",\"views\":[{\"title\":${quote(h.place.name)},\"path\":\"home\",\"type\":\"sections\",\"sections\":[${std.text.join(parts, ",")}]}]}"
+}
+
 /// The trial dashboard: the made-up lamp, the test notification, and each phone.
 fn Home.dashboard(h: Home) -> str {
-    let first = "{\"type\":\"grid\",\"cards\":[{\"type\":\"heading\",\"heading\":\"Essai\"},{\"type\":\"tile\",\"entity\":\"light.lampe_d_essai\",\"features\":[{\"type\":\"light-brightness\"},{\"type\":\"light-color-temp\"}]},{\"type\":\"tile\",\"entity\":\"button.notification_de_test\",\"tap_action\":{\"action\":\"perform-action\",\"perform_action\":\"button.press\",\"target\":{\"entity_id\":\"button.notification_de_test\"}}}]}"
+    if !h.trial { return h.first_board() }
+    let first = "{\"type\":\"grid\",\"cards\":[{\"type\":\"heading\",\"heading\":${quote(h.says("Trial", "Essai"))}},{\"type\":\"tile\",\"entity\":\"light.lampe_d_essai\",\"features\":[{\"type\":\"light-brightness\"},{\"type\":\"light-color-temp\"}]},{\"type\":\"tile\",\"entity\":\"button.notification_de_test\",\"tap_action\":{\"action\":\"perform-action\",\"perform_action\":\"button.press\",\"target\":{\"entity_id\":\"button.notification_de_test\"}}}]}"
     let all: Vec<str> = [first]
     for p in h.saved.phones {
         let cards: Vec<str> = ["{\"type\":\"heading\",\"heading\":${quote(p.name)}}", "{\"type\":\"tile\",\"entity\":\"${p.tracker()}\"}"]

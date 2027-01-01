@@ -35,7 +35,7 @@ save('results/recorder.info.json', { ...(await ask('recorder/info')), recording:
 ws.close();
 fs.mkdirSync(W, { recursive: true });
 for (const [u, f] of [['/', 'index.html'], ['/manifest.json', 'manifest.json']]) fs.writeFileSync(W + '/' + f, await (await fetch(B + u)).text());
-fs.cpSync(F, W, { recursive: true, filter: x => !/\.(gz|map|py|pyc|typed)$|LICENSE\.txt|__pycache__|\/(index|onboarding)\.html/.test(x) });
+fs.cpSync(F, W, { recursive: true, filter: x => !/\.(gz|map|py|pyc|typed)$|__pycache__|\/(index|onboarding)\.html/.test(x) });
 // What Lava adds to the page.
 const page = fs.readFileSync(W + '/index.html', 'utf8'); if (!page.includes('/lava.js')) fs.writeFileSync(W + '/index.html', page.replace('</body>', '<script type="module" src="/lava.js"></script></body>'));
 fs.copyFileSync(new URL('../page/lava.js', import.meta.url), W + '/lava.js');

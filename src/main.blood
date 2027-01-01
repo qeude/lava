@@ -1,13 +1,16 @@
 /// Lava: a small server the official Home Assistant app and interface take for Home Assistant.
 ///
+///   lava new DIR ...                      makes an empty house: home.json
 ///   lava serve DIR WEB RELEASE [PORT]     DIR holds home.json and state.json, WEB the official interface,
-///                                          RELEASE the data that goes with it (tools/release.sh makes both)
+///                                          RELEASE the data that goes with it (tools/interface.sh makes both)
 ///   lava user DIR NAME USERNAME           adds a user, or changes their password, read from standard input
 ///
 /// One thread serves every connection from one epoll queue. A second one sends the notifications, which wait for a relay.
 /// It listens on 127.0.0.1: `tailscale serve` puts HTTPS in front of it.
 namespace lava
 
+const VERSION: str = "dev"            // a release writes its own here
+const FOLLOWED: str = "2026.12.4"     // the version of Home Assistant whose interface and answers these are
 const LISTENER: u64 = 9223372036854775808
 const STOP: u64 = 9223372036854775809
 const BELL: u64 = 9223372036854775810
@@ -19,7 +22,7 @@ const MAX_EACH: u64 = 64         // of one address
 const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
 
 @derive(std.Json)
-struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false }
+struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false, language: str = "" }
 
 struct Conn {
     from: u32,                     // the address it came from
@@ -519,13 +522,39 @@ fn send_posts(posts: std.sync.Channel<Post>) needs { std.sys.Process, std.sys.St
 
 // ---- start ----
 
+/// `lava new`: an empty house. It never touches one that is there.
+fn new_house(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file = "${args[0]}/home.json"
+    let zone = if args.len() > 1 { args[1].clone() } else { "UTC" }
+    let _ = time.load_system(zone) catch { _ => { std.sys.Stdio.eprintln("lava: $zone is not a time zone; Europe/Paris is one"); return 2 } }
+    let place = Place { name: "Home", latitude: 0.0, longitude: 0.0, elevation: 0, radius: 100.0 }
+    if args.len() > 2 {
+        let .Some(a) = parse_float(args[2]) else { std.sys.Stdio.eprintln("lava: ${args[2]} is not a latitude"); return 2 }
+        let .Some(o) = parse_float(if args.len() > 3 { args[3] } else { "" }) else { std.sys.Stdio.eprintln("lava: a latitude needs its longitude"); return 2 }
+        if a < -90.0 || a > 90.0 || o < -180.0 || o > 180.0 { std.sys.Stdio.eprintln("lava: that place is not on Earth"); return 2 }
+        place.latitude = a
+        place.longitude = o
+    }
+    let language = if args.len() > 4 { args[4].clone() } else { "en" }
+    if !among(language, ["en", "fr"]) { std.sys.Stdio.eprintln("lava: the language is en or fr"); return 2 }
+    try {
+        if std.sys.Fs.exists(file)? { std.sys.Stdio.eprintln("lava: $file is already there, nothing was changed"); return 1 }
+        std.sys.Fs.make_dir_all(args[0])?
+        std.sys.Fs.write_durable(file, std.bytes.of_str("${std.json.format_pretty(std.json.encode(Settings { version: FOLLOWED.clone(), time_zone: zone, place, language }))?}\n"), .Stable)?
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("lava: can't write $file"); 1 } }
+}
+
 fn load(dir: str, release: str) -> Home needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, time.TzError } {
     let settings = std.json.decode<Settings>(std.sys.Fs.read_text("$dir/home.json")?)?
     let saved = if std.sys.Fs.exists("$dir/state.json")? { std.json.decode<Saved>(std.sys.Fs.read_text("$dir/state.json")?)? }
         else { Saved { instance: random_hex(16), users: [], refresh: [], phones: [], entities: [], data: Map.new() } }
     let index: Map<str, u64> = Map.new()
     for i in 0..saved.entities.len() { index.insert(saved.entities[i].id.clone(), i) }
+    // The language of the house: French, or English for any other.
+    let language = if settings.language.is_empty() { word_at(read_json(std.sys.Fs.read_text("$release/config.json") ?? "{}"), "language") } else { settings.language.clone() }
     Home {
+        language: if language == "fr" { "fr" } else { "en" },
         listen: settings.listen.clone(), announce: settings.announce, trial: settings.trial, mute: settings.mute, dir: dir.clone(), release: release.clone(), version: settings.version, place: settings.place, zone: time.load_system(settings.time_zone)?, time_zone: settings.time_zone.clone(), saved, index,
         access: Map.new(), flows: Map.new(), codes: Map.new(), notices: [], listening: Map.new(),
         news: [], timers: [], posts: [], dirty: 0,
@@ -541,7 +570,7 @@ fn hire(mut h: Home, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random
         try { if auto { all.automations(src, "$dir/blueprints/automation")? } else { all.scripts(src)? } } catch { BadRecipe { why } => all.refused.push("$file: $why") }
     }
     for r in all.refused { std.sys.Stdio.eprintln("lava: $r") }
-    if !all.refused.is_empty() { h.notify("lava_automations", "Automatisations non chargées", std.text.join(all.refused, "\n")) }
+    if !all.refused.is_empty() { h.notify("lava_automations", h.says("Automations not loaded", "Automatisations non chargées"), std.text.join(all.refused, "\n")) }
     let off = h.saved.off.clone()
     all.recipes.retain({ r => !off.contains(r.entity) })
     if all.refused.is_empty() {
@@ -574,10 +603,10 @@ fn furnish(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
         lamp.insert("brightness", "null")
         lamp.insert("color_temp_kelvin", "null")
         lamp.insert("supported_features", "0")
-        h.add("light.lampe_d_essai", "Lampe d'essai", "lava", "essai", "off", move lamp)
+        h.add("light.lampe_d_essai", h.says("Test lamp", "Lampe d'essai"), "lava", "essai", "off", move lamp)
         let bell: Map<str, str> = Map.new()
         bell.insert("icon", "\"mdi:bell-ring\"")
-        h.add("button.notification_de_test", "Notification de test (dans 10 s)", "lava", "essai", "unknown", move bell)
+        h.add("button.notification_de_test", h.says("Test notification (in 10 s)", "Notification de test (dans 10 s)"), "lava", "essai", "unknown", move bell)
     }
     for u in h.saved.users.clone() {
         if u.unseen { h.drop("person.${slug(u.name)}"); continue }
@@ -613,7 +642,9 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 0
             } catch { _ => { std.sys.Stdio.eprintln("lava: can't read ${args[1]}"); 1 } }
         }
-        if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava serve DIR WEB RELEASE [PORT] | lava user DIR NAME USERNAME [guest]"); return 2 }
+        if args.len() == 1 && (args[0] == "version" || args[0] == "--version") { std.os.print("lava $VERSION, for the interface of Home Assistant $FOLLOWED\n") ?? (); return 0 }
+        if args.len() >= 2 && args.len() <= 6 && args[0] == "new" { return new_house(args[1..].to_vec()) }
+        if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava new DIR [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]]\n       lava user DIR NAME USERNAME [guest]        the password comes from standard input\n       lava serve DIR WEB RELEASE [PORT]\n       lava version"); return 2 }
         try {
             let home = load(args[1], args[3])?
             furnish(mut home)
@@ -688,6 +719,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let dir = home.dir.clone()
             let listen = home.listen.clone()
             let mute = home.mute
+            let language = home.language.clone()
             let secret = random_hex(24)
             let server = Server { home, secret: secret.clone(), web: args[2].clone(), conns: Map.new(), port: port.to_u64(), apple, printed: gear.printer.entities.lookup("history") ?? "" }
             if server.home.announce {
@@ -707,7 +739,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let vacuum_hands = fork { work_vacuum(gear.vacuum, zone, orders[4], reports, bell) }
                 let radio_hands = fork { work_bluetooth(gear.bluetooth, orders[5], reports, bell) }
                 let cover_hands = fork { work_covers(gear.covers, dir, zone, zone_name, orders[6], passes, reports, bell) }
-                let vault_hands = fork { work_vault(gear.vault, dir, args[3], zone, mute, orders[7], reports, bell) }
+                let vault_hands = fork { work_vault(gear.vault, dir, args[3], zone, language, mute, orders[7], reports, bell) }
                 let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
                 let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
                 let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }

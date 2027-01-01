@@ -101,19 +101,19 @@ fn Vault.quota(v: Vault, mut said: Vec<Report>) needs { std.sys.Process, std.sys
     }
 }
 
-fn Vault.power(v: Vault, mut said: Vec<Report>) needs { std.sys.Fs } {
+fn Vault.power(v: Vault, language: str, mut said: Vec<Report>) needs { std.sys.Fs } {
     for i in 0..16u64 {
         let at = "/sys/class/hwmon/hwmon$i"
         if (std.sys.Fs.read_text("$at/name") catch { _ => continue }).trim() != "rpi_volt" { continue }
         let low = std.sys.Fs.read_text("$at/in0_lcrit_alarm") catch { _ => return }
         v.say(mut said, "power", if low.trim() == "1" { "on" } else { "off" }, [])
-        if low.trim() == "1" { said.push(Report { entity: "notice", state: "under_voltage", more: [("title", "Raspberry Pi"), ("message", "Son alimentation est trop faible : il peut perdre des données ou s'arrêter.")] }) }
+        if low.trim() == "1" { said.push(Report { entity: "notice", state: "under_voltage", more: [("title", "Raspberry Pi"), ("message", says(language, "Its power supply is too weak: it may lose data or stop.", "Son alimentation est trop faible : il peut perdre des données ou s'arrêter."))] }) }
         return
     }
 }
 
 /// The copy, here then there. Its own reports go out as it advances.
-fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, language: str, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let out: Vec<Report> = []
     v.say(mut out, "state", "create_backup", [])
     v.say(mut out, "attempted", iso_plain(wall() / 1000000000 * 1000000000), [])
@@ -142,7 +142,7 @@ fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, reports: std.
         out.push(Report { entity: "notice", state: "lava_backup", more: [("title", ""), ("message", "")] })
     } else {
         v.tell(mut out, "failed", "", "unknown_error")
-        out.push(Report { entity: "notice", state: "lava_backup", more: [("title", "Sauvegarde manquée"), ("message", "La sauvegarde de la nuit a échoué : $wrong.")] })
+        out.push(Report { entity: "notice", state: "lava_backup", more: [("title", says(language, "Backup missed", "Sauvegarde manquée")), ("message", says(language, "Last night's backup failed: $wrong.", "La sauvegarde de la nuit a échoué : $wrong."))] })
     }
     v.say(mut out, "state", "idle", [])
     for r in move out { let _ = reports.try_send(move r) }
@@ -150,7 +150,7 @@ fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, reports: std.
 }
 
 /// `mute`: beside the real server, it copies nothing.
-pub fn work_vault(v: Vault, dir: str, tools: str, zone: time.TimeZone, mute: bool, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, Hands } {
+pub fn work_vault(v: Vault, dir: str, tools: str, zone: time.TimeZone, language: str, mute: bool, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Random, std.sys.Fs, Hands } {
     if v.entities.is_empty() { while true { let _ = orders.recv() catch { std.sync.ChannelClosed {} => return } } }
     let night = next_night(zone, wall())
     let quota: i64 = 0
@@ -160,17 +160,17 @@ pub fn work_vault(v: Vault, dir: str, tools: str, zone: time.TimeZone, mute: boo
     v.say(mut said, "next", iso_plain(night), [])
     while true {
         let now = wall()
-        if now >= power { power = now + 60000000000; v.power(mut said) }
+        if now >= power { power = now + 60000000000; v.power(language, mut said) }
         if now >= quota { quota = now + 6 * ONE_HOUR; v.quota(mut said) }
         if now >= night {
-            if !mute { v.keep(dir, tools, zone, reports, bell) }
+            if !mute { v.keep(dir, tools, zone, language, reports, bell) }
             night = next_night(zone, wall())
             v.say(mut said, "next", iso_plain(night), [])
         }
         if !said.is_empty() { for r in move std.mem.take(mut said) { let _ = reports.try_send(move r) }; bell.wake() }
         let next = std.num.min(power, std.num.min(quota, night))
         match move orders.recv_timeout(std.num.max(next - wall(), 1000000).to_u64()) {
-            .Ok(o) => if o.entity == "backup" { v.keep(dir, tools, zone, reports, bell) },
+            .Ok(o) => if o.entity == "backup" { v.keep(dir, tools, zone, language, reports, bell) },
             .Err(.Timeout) => (),
             .Err(.Closed) => return,
         }
