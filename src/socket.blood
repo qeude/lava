@@ -398,6 +398,7 @@ fn Home.devices(h: Home) -> str needs { std.sys.Fs } {
     let all: Vec<str> = []
     if h.trial { all.push(device_json("essai", "lava", "essai", h.says("Trial", "Essai"), "Lava", h.says("Made-up devices", "Appareils fictifs"), "1")) }
     for p in h.saved.phones { if !known.contains("\"id\":${quote(p.id)},") { all.push(device_json(p.id, "mobile_app", p.device, p.name, p.manufacturer, p.model, p.os_version)) } }
+    h.made.for_each({ _, d => all.push(d.clone()) })
     joined_lists(known, all)
 }
 
@@ -447,7 +448,7 @@ pub fn Home.first_board(h: Home) -> str {
         if !cards.is_empty() { parts.push("{\"type\":\"grid\",\"cards\":[{\"type\":\"heading\",\"heading\":${quote(heading)},\"icon\":${quote(icon)}},${std.text.join(cards, ",")}]}") }
     }
     if !h.saved.entities.any({ e => !among(e.platform, ["", "sun", "workday", "person"]) }) {
-        let words = h.says("**This house has no device yet.**\n\nAdd one with a module: the [guide](https://github.com/qeude/lava/blob/main/docs/modules.md) starts from an example that works as it is.", "**Cette maison n'a pas encore d'appareil.**\n\nAjoutez-en un avec un module : le [guide](https://github.com/qeude/lava/blob/main/docs/modules.md) part d'un exemple qui marche tel quel.")
+        let words = h.says("**This house has no device yet.**\n\nAdd one with a module: the [guide](https://github.com/qeude/lava/blob/main/docs/port.md) goes from finding the device to seeing it here. An agent can follow it for you.", "**Cette maison n'a pas encore d'appareil.**\n\nAjoutez-en un avec un module : le [guide](https://github.com/qeude/lava/blob/main/docs/port.md) va de la recherche de l'appareil à son arrivée ici. Un agent peut le suivre pour vous.")
         parts.insert(0, "{\"type\":\"grid\",\"cards\":[{\"type\":\"markdown\",\"content\":${quote(words)}}]}") ?? ()
     }
     "{\"title\":\"Lava\",\"views\":[{\"title\":${quote(h.place.name)},\"path\":\"home\",\"type\":\"sections\",\"sections\":[${std.text.join(parts, ",")}]}]}"

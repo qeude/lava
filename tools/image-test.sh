@@ -12,4 +12,10 @@ curl -sf "$B/" | grep -q '<title>Lava</title>'
 T=$(ref/login.sh "$B" alice test-password); [ -n "$T" ]
 curl -sf -H "Authorization: Bearer $T" "$B/api/config" | grep -q '"language":"en"'
 curl -sf -H "Authorization: Bearer $T" "$B/api/states/person.alice" | grep -q '"state"'
+# A module, added to the house that runs.
+$DOCKER cp examples/modules/desk $V:/tmp/desk
+$DOCKER exec $V lava module add /tmp/desk | grep -q '"added": "desk"'
+for _ in $(seq 50); do curl -sf -H "Authorization: Bearer $T" "$B/api/states/light.desk" | grep -q '"state"' && break; sleep .2; done
+curl -sf -H "Authorization: Bearer $T" "$B/api/states/light.desk" | grep -q '"state": *"off"'
+$DOCKER exec $V lava module list | grep -q '"running": true'
 echo "the image works"

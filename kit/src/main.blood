@@ -1,0 +1,38 @@
+/// A module for Lava. This one is a lamp that answers GET /state with {"on": true, "brightness": 128} and takes the same by POST: put your device in its place.
+namespace device
+
+/// Asks the device how it is, and says it.
+fn look(mut lava: kit.Lava, host: str) needs { kit.Host } {
+    let a = kit.get("http://$host/state")
+    if !a.ok() { lava.away(""); return }
+    let v = a.json()
+    let on = kit.at(v, ["on"]).as_bool() ?? false
+    lava.device("lamp", "Lamp", "Example", "L1", kit.text(v, "version"))
+    lava.say(kit.Entity {
+        id: "light.example_lamp", name: "Lamp", state: kit.on_off(on), device: "lamp",
+        attributes: [
+            ("supported_color_modes", "[\"brightness\"]"), ("supported_features", "0"),
+            ("color_mode", if on { "\"brightness\"" } else { "null" }),
+            ("brightness", if on { kit.decimal(kit.number(v, ["brightness"]) ?? 255.0, 0) } else { "null" }),
+        ],
+    })
+}
+
+fn obey(o: kit.Order, host: str) needs { kit.Host } {
+    let more = match o.number("brightness") { .Some(n) => ",\"brightness\":${kit.decimal(n, 0)}", .None => "" }
+    let a = kit.post("http://$host/state", "{\"on\":${o.service == "turn_on"}$more}")
+    if !a.ok() { kit.log("the lamp did not take ${o.service}: ${a.status}") }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let lava = kit.open()?
+        let host = lava.setting("host")
+        // Said before the first answer, so that a device that is off is shown as such.
+        lava.say(kit.Entity { id: "light.example_lamp", name: "Lamp", state: "unavailable" })
+        while true {
+            look(mut lava, host)
+            match lava.next(10000) { .Order { order } => obey(order, host), .End => return, .Due | .Ready => () }
+        }
+    }
+}

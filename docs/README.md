@@ -4,7 +4,8 @@
 
 - [Install](install.md): without Docker, updates, backups, and how to move from a Home Assistant.
 - [The house](house.md): its folder, its settings, people, the phone app and Apple Home.
-- [Modules](modules.md): bring your own devices. Start here when the house is empty.
+- [Bring any device](port.md): from finding it to a module that runs, for you or an agent. Start here when the house is empty.
+- [Modules](modules.md): the commands, and what a module and Lava say to each other.
 - [Automations](automations.md): automations, scripts and templates, with examples.
 - [Devices and services](devices.md): what Lava knows without a module, such as the weather, groups and Matter.
 - [When something is wrong](troubleshooting.md): what you see, and what to do.

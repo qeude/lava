@@ -24,18 +24,20 @@ Then run it: `build/lava new data`, `build/lava user data Me me`, `build/lava se
 |---|---|
 | `blood check && blood test` | types, and the unit tests |
 | `python3 ref/modules_test.py` | modules, on a fresh server |
+| `python3 ref/kit_test.py` | the kit of the modules in Blood, `lava module`, and modules added and removed while Lava runs |
 | `ref/hostile.sh` | what no honest client would send; needs the interface |
-| `docker build --target test .` | the first two, as GitHub does |
+| `docker build --target test .` | the first three, as GitHub does |
 
 The other scripts of `ref/` compare Lava with a Home Assistant or a simulated device. Each says at its top what it needs. Some stop every `lava` that runs on the machine.
 
 ## Where things are
 
-- `src/`: the server. `main.blood` starts everything, `home.blood` is the house, `socket.blood` and `rest.blood` answer the clients, `hands.blood` links the devices, and `modules.blood` runs the modules.
+- `src/`: the server. `main.blood` starts everything, `home.blood` is the house, `socket.blood` and `rest.blood` answer the clients, `hands.blood` links the devices, `modules.blood` runs the modules, and `trial.blood` is `lava module`.
 - `page/`: what is added to the official interface, the backup script, and lists that come from elsewhere.
 - `ref/`: the checks, and what Home Assistant answered.
 - `tools/`: to build, to take over a Home Assistant, and to refresh the lists.
 - `docs/`: what people read to use it. A change to what they see goes there too.
+- `kit/`: what modules in Blood are made with. `tools/module.py` copies it into each.
 - `examples/`: modules to copy. `deploy/`: the service, and the start of the Docker image.
 
 A device in `src/` has a structure read from `devices.json` and a thread started in `main.blood`. It takes each `Order` that is for it and gives a `Report` of what changed. `fans.blood` is a short one.

@@ -1,0 +1,185 @@
+/// The talk with Lava: its settings, its orders, and what the module says of its devices. docs/modules.md describes it.
+/// These files are the same in every module, and `tools/module.py build` renews them: change them in Lava's kit/ and not here.
+namespace kit
+
+/// What a module may use of the machine.
+pub bundle Host = { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Random }
+
+/// An order for one of the module's entities. `data` is that of Home Assistant's service.
+pub struct Order { entity: str, service: str, data: std.json.Value }
+pub fn Order.number(o: Order, key: str) -> Option<f64> { match o.data.get_view(key) { .Some(v) => v.as_f64(), .None => .None } }
+pub fn Order.text(o: Order, key: str) -> str { text(o.data, key) }
+
+/// The brightness a lamp is asked for, from 0 to 255, however it was said.
+pub fn Order.brightness(o: Order) -> Option<f64> {
+    if o.number("brightness") is .Some(n) { return .Some(std.f64.clamp(n, 0.0, 255.0)) }
+    if o.number("brightness_pct") is .Some(n) { return .Some(std.f64.clamp(std.f64.floor(n * 255.0 / 100.0 + 0.5), 0.0, 255.0)) }
+    .None
+}
+/// The colour a lamp is asked for, each part from 0 to 255.
+pub fn Order.rgb(o: Order) -> Option<(u64, u64, u64)> {
+    for key in ["rgb_color", "rgbw_color", "rgbww_color"] {
+        let c = at(o.data, [key.clone()])
+        if c.len() >= 3 && c.is_array() { return .Some((byte_of(number(c, ["0"])), byte_of(number(c, ["1"])), byte_of(number(c, ["2"])))) }
+    }
+    let (.Some(h), .Some(s)) = (number(o.data, ["hs_color", "0"]), number(o.data, ["hs_color", "1"])) else { return .None }
+    .Some(rgb_of(h, s))
+}
+fn byte_of(x: Option<f64>) -> u64 { std.f64.clamp((x ?? 0.0) + 0.5, 0.0, 255.0).to_u64() }
+/// A colour at full brightness, from its hue (0 to 360) and saturation (0 to 100).
+pub fn rgb_of(hue: f64, saturation: f64) -> (u64, u64, u64) {
+    let h = std.f64.clamp(hue, 0.0, 360.0) / 60.0
+    if h >= 6.0 { h = 0.0 }
+    let low = 1.0 - std.f64.clamp(saturation, 0.0, 100.0) / 100.0
+    let side = std.f64.floor(h)
+    let (up, down) = (low + (1.0 - low) * (h - side), 1.0 - (1.0 - low) * (h - side))
+    let full: f64 = 1.0
+    let (r, g, b) = match side.to_i64() { 0 => (full, up, low), 1 => (down, full, low), 2 => (low, full, up), 3 => (low, down, full), 4 => (up, low, full), _ => (full, low, down) }
+    (byte_of(.Some(r * 255.0)), byte_of(.Some(g * 255.0)), byte_of(.Some(b * 255.0)))
+}
+
+/// Why `next` came back. `Due`: the time is over. `Ready`: the other line has something to read. `End`: Lava stops, and so must the module.
+pub enum Cue { Order { order: Order }, Due, Ready, End }
+
+/// What is known of an entity. `attributes`: each name and its value in JSON, as `quote` and `"$n"` make them.
+pub struct Entity { id: str, name: str = "", state: str = "", device: str = "", attributes: Vec<(str, str)> = [] }
+
+pub struct Lava { settings: std.json.Value, priv poll: std.sys.Poller, priv rx: std.bytes.Bytes, priv told: Map<str, str>, priv over: bool }
+
+const STDIN: u64 = 0
+const OTHER: u64 = 1
+
+/// A string in JSON.
+pub fn quote(s: str) -> str { std.json.encode(s) }
+/// A JSON answer, or null when it is none.
+pub fn json(s: str) -> std.json.Value { std.json.Value.parse(s) catch { _ => .Null } }
+/// What is at `path` in `v`, names and places alike: `at(v, ["lights", "0", "on"])`. Null when there is nothing.
+pub fn at(v: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let here = v.clone()
+    for key in path {
+        let next: std.json.Value = if here.is_array() { here.at(std.num.parse_u64(key) ?? std.u64.MAX) ?? .Null } else { here.get(key) ?? .Null }
+        here = next
+    }
+    here
+}
+/// The names of an object's members.
+pub fn names(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }; out }
+/// The member `key` as text: a number or a yes as JSON writes it, and "" when there is none.
+pub fn text(v: std.json.Value, key: str) -> str { let x = at(v, [key.clone()]); if x.is_null() { "" } else { x.as_str() ?? x.encode() } }
+pub fn number(v: std.json.Value, path: Vec<str>) -> Option<f64> { at(v, path).as_f64() }
+/// A number as JSON and states want it, with `digits` after the point at most.
+pub fn decimal(x: f64, digits: u64) -> str {
+    let scale: i64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let n = std.f64.floor(x * scale.to_f64() + 0.5).to_i64()
+    let sign = if n < 0 { "-" } else { "" }
+    if n < 0 { n = 0 - n }
+    let rest = "${n % scale}"
+    while rest.len() < digits { rest = "0$rest" }
+    while rest.ends_with("0") && !rest.is_empty() { rest = rest[..rest.len() - 1].clone() }
+    if digits == 0 || rest.is_empty() { "$sign${n / scale}" } else { "$sign${n / scale}.$rest" }
+}
+pub fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+/// A name as an id takes it: a-z, 0-9 and _.
+pub fn slug(name: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(std.text.ascii_lower_str(name)) { if b >= 97 && b <= 122 || b >= 48 && b <= 57 { out.push(b) } else if !out.is_empty() && out[out.len() - 1] != 95 { out.push(95) } }
+    while !out.is_empty() && out[out.len() - 1] == 95 { let _ = out.pop() ?? 0 }
+    std.text.from_utf8_lossy(out)
+}
+
+fn put_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) ?? () }
+/// A word for who looks after the house: it goes to Lava's log and to `lava module DIR list`. Never a key.
+pub fn log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// The start of every module: waits for the settings.
+pub fn open() -> Lava needs { Host } fails { std.sys.IoError } {
+    let l = Lava { settings: .Null, poll: std.sys.Poll.open()?, rx: std.bytes.Bytes.new(), told: Map.new(), over: false }
+    std.sys.Poll.register(mut l.poll, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))?
+    while !l.over { if l.line() is .Some(s) { l.settings = at(json(s), ["settings"]); break }; l.read() }
+    l
+}
+/// A setting as text, or "".
+pub fn Lava.setting(l: Lava, key: str) -> str { text(l.settings, key) }
+pub fn Lava.setting_number(l: Lava, key: str, other: f64) -> f64 { number(l.settings, [key.clone()]) ?? other }
+
+fn Lava.line(mut l: Lava) -> Option<str> {
+    let .Some(i) = l.rx.view_of().find_index({ b => b == 10 }) else { return .None }
+    let s = std.text.from_utf8_lossy(l.rx.view_of()[..i])
+    l.rx.consume(i + 1)
+    .Some(s)
+}
+fn Lava.read(mut l: Lava) needs { std.sys.Stdio } { if (std.sys.Stdio.read_in(mut l.rx) ?? 0) == 0 { l.over = true } }
+
+/// Waits for an order, for `ms` at most. `other`: a socket to listen to meanwhile, as that of MQTT; -1 for none.
+pub fn Lava.next(mut l: Lava, ms: u64, other: i32 = -1) -> Cue needs { Host } {
+    let end = now_ms() + ms
+    if other >= 0 { std.sys.Poll.register(mut l.poll, other, std.sys.Token { raw: OTHER }, std.sys.Interest.of(.Readable)) ?? () }
+    defer { if other >= 0 { std.sys.Poll.deregister(mut l.poll, other) ?? () } }
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        while l.line() is .Some(s) {
+            let v = json(s)
+            if !text(v, "entity").is_empty() { return .Order { order: Order { entity: text(v, "entity"), service: text(v, "service"), data: at(v, ["data"]) } } }
+        }
+        if l.over { return .End }
+        let now = now_ms()
+        let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some((if end > now { end - now } else { 0 }) * 1000000)) ?? 0
+        let more = false
+        for e in ready { if e.token.raw == STDIN { l.read(); more = true } }
+        if more { continue }
+        if !ready.is_empty() { return .Ready }
+        if now_ms() >= end { break }
+    }
+    .Due
+}
+
+/// Says how an entity is. What was said already is not said again, so a module may say all it knows each time.
+pub fn Lava.say(mut l: Lava, e: Entity) needs { std.sys.Stdio } {
+    let all: Vec<str> = ["\"entity\":${quote(e.id)}"]
+    if !e.name.is_empty() { all.push("\"name\":${quote(e.name)}") }
+    if !e.state.is_empty() { all.push("\"state\":${quote(e.state)}") }
+    if !e.device.is_empty() { all.push("\"device\":${quote(e.device)}") }
+    if !e.attributes.is_empty() { all.push("\"attributes\":{${std.text.join(e.attributes.map { a => "${quote(a.0)}:${a.1}" }, ",")}}") }
+    let line = "{${std.text.join(all, ",")}}"
+    if l.told.lookup(e.id) == .Some(line.clone()) { return }
+    l.told.insert(e.id.clone(), line.clone())
+    put_line(line)
+}
+/// The device that entities name: `id` is a word of the module's own.
+pub fn Lava.device(mut l: Lava, id: str, name: str, maker: str, model: str, version: str) needs { std.sys.Stdio } {
+    let line = "{\"device\":${quote(id)},\"name\":${quote(name)},\"manufacturer\":${quote(maker)},\"model\":${quote(model)},\"version\":${quote(version)}}"
+    if l.told.lookup("device $id") == .Some(line.clone()) { return }
+    l.told.insert("device $id", line.clone())
+    put_line(line)
+}
+/// The device does not answer: all its entities, or all those of the module when `device` is "".
+pub fn Lava.away(mut l: Lava, device: str) needs { std.sys.Stdio } {
+    for id in l.told.keys() {
+        let line = l.told.lookup(id) ?? ""
+        if id.starts_with("device ") || line.contains("\"state\":\"unavailable\"") { continue }
+        if !device.is_empty() && !line.contains("\"device\":${quote(device)}") { continue }
+        l.say(Entity { id: id.clone(), state: "unavailable", device: device.clone() })
+    }
+}
+pub fn Lava.forget(mut l: Lava, entity: str) needs { std.sys.Stdio } { let _ = l.told.remove(entity); put_line("{\"forget\":${quote(entity)}}") }
+/// Something that happened, for automations. Its name begins with the module's. `data` is a JSON object.
+pub fn event(name: str, data: str) needs { std.sys.Stdio } { put_line("{\"event\":${quote(name)},\"data\":$data}") }
+/// A notice in the interface. An empty message takes it away.
+pub fn notice(id: str, title: str, message: str) needs { std.sys.Stdio } { put_line("{\"notice\":${quote(id)},\"title\":${quote(title)},\"message\":${quote(message)}}") }
+
+test "what a lamp is asked" {
+    let o = Order { entity: "light.a", service: "turn_on", data: json("{\"brightness_pct\":50,\"hs_color\":[120,100]}") }
+    assert o.brightness() == .Some(128.0) && o.rgb() == .Some((0, 255, 0))
+    assert rgb_of(0.0, 0.0) == (255, 255, 255) && rgb_of(360.0, 100.0) == (255, 0, 0) && rgb_of(30.0, 100.0) == (255, 128, 0) && rgb_of(240.0, 50.0) == (128, 128, 255)
+    let p = Order { entity: "light.a", service: "turn_on", data: .Null }
+    assert p.brightness() is .None && p.rgb() is .None
+}
+
+test "words and numbers" {
+    assert decimal(21.456, 1) == "21.5" && decimal(-0.25, 2) == "-0.25" && decimal(3.0, 2) == "3" && decimal(7.6, 0) == "8" && decimal(1.05, 2) == "1.05"
+    assert slug("Salon - Lampe 2 ") == "salon_lampe_2"
+    let v = json("{\"a\":[{\"b\":3},{\"b\":\"x\"}],\"n\":2.5}")
+    assert at(v, ["a", "1", "b"]).as_str() == .Some("x") && number(v, ["a", "0", "b"]) == .Some(3.0) && text(v, "n") == "2.5" && text(v, "no").is_empty()
+}

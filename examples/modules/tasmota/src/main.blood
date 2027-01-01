@@ -1,0 +1,65 @@
+/// Plugs that run Tasmota, through an MQTT broker: a switch for each, and its power when it measures it.
+/// `plugs` of the settings: the topic of each plug, and its name. What a plug says comes at once, without being asked for.
+namespace device
+
+fn switch_of(topic: str) -> str { "switch.${kit.slug(topic)}" }
+
+/// The topics of a plug: what it is asked (cmnd), what it answers (stat) and what it tells by itself (tele).
+fn topics_of(topic: str) -> Vec<str> { ["stat/$topic/POWER", "stat/$topic/STATUS8", "tele/$topic/LWT", "tele/$topic/STATE", "tele/$topic/SENSOR"] }
+
+/// What a message says of a plug.
+fn told_by(topic: str, name: str, m: kit.Message) -> Vec<kit.Entity> {
+    let out: Vec<kit.Entity> = []
+    let plug = kit.Entity { id: switch_of(topic), name: name.clone(), device: kit.slug(topic), attributes: [("device_class", "\"outlet\"")] }
+    if m.topic == "stat/$topic/POWER" { plug.state = std.text.ascii_lower_str(m.body); out.push(move plug) }
+    else if m.topic == "tele/$topic/STATE" { let s = kit.text(kit.json(m.body), "POWER"); if !s.is_empty() { plug.state = std.text.ascii_lower_str(s); out.push(move plug) } }
+    else if m.topic.ends_with("/SENSOR") || m.topic.ends_with("/STATUS8") {
+        let v = kit.json(m.body)
+        let w = kit.number(v, ["ENERGY", "Power"]) ?? (kit.number(v, ["StatusSNS", "ENERGY", "Power"]) ?? -1.0)
+        if w >= 0.0 { out.push(kit.Entity { id: "sensor.${kit.slug(topic)}_power", name: "$name power", state: kit.decimal(w, 1), device: kit.slug(topic), attributes: [("device_class", "\"power\""), ("state_class", "\"measurement\""), ("unit_of_measurement", "\"W\"")] }) }
+    }
+    out.retain({ e => !e.state.is_empty() })
+    out
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let lava = kit.open()?
+        let plugs: Vec<(str, str)> = []
+        let asked = kit.at(lava.settings, ["plugs"])
+        for topic in kit.names(asked) { plugs.push((topic.clone(), kit.text(asked, topic))) }
+        let topics: Vec<str> = []
+        for p in plugs { for t in topics_of(p.0) { topics.push(t.clone()) } }
+        let broker = kit.mqtt(lava.setting("host"), lava.setting_number("port", 1883.0).to_u16(), lava.setting("user"), lava.setting("password"), topics)
+        for p in plugs {
+            lava.device(kit.slug(p.0), p.1, "Tasmota", "", "")
+            lava.say(kit.Entity { id: switch_of(p.0), name: p.1.clone(), state: "unavailable", device: kit.slug(p.0) })
+        }
+        let was_up = false
+        while true {
+            for m in broker.take() {
+                for p in plugs {
+                    if !topics_of(p.0).contains(m.topic) { continue }
+                    // The broker says "Offline" for a plug that it lost. One that is back is asked how it is.
+                    if m.topic.ends_with("/LWT") { if m.body == "Online" { broker.say("cmnd/${p.0}/POWER", ""); broker.say("cmnd/${p.0}/STATUS", "8") } else { lava.away(kit.slug(p.0)) } }
+                    for e in told_by(p.0, p.1, m) { lava.say(e) }
+                }
+            }
+            if was_up && !broker.up { lava.away("") }
+            was_up = broker.up
+            match lava.next(if broker.up { 10000 } else { 1000 }, broker.line()) {
+                .Order { order } => for p in plugs { if switch_of(p.0) == order.entity { broker.say("cmnd/${p.0}/POWER", if order.service == "turn_on" { "ON" } else { "OFF" }) } },
+                .End => return,
+                .Due | .Ready => (),
+            }
+        }
+    }
+}
+
+test "what a plug tells" {
+    let says = told_by("desk", "Desk", kit.Message { topic: "stat/desk/POWER", body: "ON", kept: false })
+    assert says.len() == 1 && says[0].id == "switch.desk" && says[0].state == "on"
+    let power = told_by("desk", "Desk", kit.Message { topic: "tele/desk/SENSOR", body: "{\"ENERGY\":{\"Power\":41.26}}", kept: false })
+    assert power.len() == 1 && power[0].state == "41.3"
+    assert told_by("desk", "Desk", kit.Message { topic: "tele/desk/SENSOR", body: "no", kept: false }).is_empty()
+}

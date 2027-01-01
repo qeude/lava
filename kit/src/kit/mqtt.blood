@@ -1,0 +1,148 @@
+/// A client of an MQTT broker (3.1.1), which comes back by itself when the line is lost. Messages are not confirmed (QoS 0), and the line is not encrypted.
+namespace kit
+
+pub struct Message { topic: str, body: str, kept: bool }
+
+/// `fd` -1: no line. `up`: the broker has let us in.
+pub struct Mqtt { host: str, port: u16 = 1883, user: str = "", password: str = "", topics: Vec<str> = [], up: bool = false, priv fd: i32 = -1, priv rx: std.bytes.Bytes = std.bytes.Bytes.new(), priv heard: Vec<Message> = [], priv again: u64 = 0, priv pause: u64 = 1000, priv asked: u64 = 0, priv answered: u64 = 0 }
+
+const ALIVE: u64 = 30000   // ms between two signs of life
+const MOST_MESSAGE: u64 = 1048576
+
+/// A client that follows `topics`, where + and # stand for any. `user` may be "".
+pub fn mqtt(host: str, port: u16, user: str, password: str, topics: Vec<str>) -> Mqtt { Mqtt { host: host.clone(), port, user: user.clone(), password: password.clone(), topics: topics.clone() } }
+
+/// The socket, for `Lava.next`.
+pub fn Mqtt.line(m: Mqtt) -> i32 { m.fd }
+
+fn put_text(mut out: Vec<u8>, s: str) { out.push((s.len() >> 8).to_u8()); out.push((s.len() & 255).to_u8()); out.append_move(std.bytes.of_str(s)) }
+fn parcel(head: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [head]
+    let n = body.len()
+    while true { let b = (n & 127).to_u8(); n = n >> 7; if n == 0 { out.push(b); break }; out.push(b | 0x80) }
+    out.push_bytes(body)
+    out
+}
+fn hello(id: str, user: str, password: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_text(mut b, "MQTT")
+    let flags: u8 = 2
+    if !user.is_empty() { flags = flags | 0x80; if !password.is_empty() { flags = flags | 0x40 } }
+    b.push_bytes([4u8, flags, 0, 60])
+    put_text(mut b, id)
+    if !user.is_empty() { put_text(mut b, user); if !password.is_empty() { put_text(mut b, password) } }
+    parcel(0x10, b)
+}
+
+struct Unpacked { kind: u8, first: u8, from: u64, to: u64 }
+/// The first whole packet of `b`. `kind` 0: it can't be read, and the line is to be closed.
+fn unpack(b: [u8]) -> Option<Unpacked> {
+    let (size, i) = (0u64, 1u64)
+    while true {
+        if i > 4 { return .Some(Unpacked { kind: 0, first: 0, from: 0, to: 0 }) }
+        if i >= b.len() { return .None }
+        let x = b[i].to_u64()
+        size += (x & 127) << (7 * (i - 1)).to_u32()
+        i += 1
+        if x < 128 { break }
+    }
+    if size > MOST_MESSAGE { return .Some(Unpacked { kind: 0, first: 0, from: 0, to: 0 }) }
+    if b.len() < i + size { return .None }
+    .Some(Unpacked { kind: b[0] >> 4, first: b[0], from: i, to: i + size })
+}
+fn message_of(first: u8, b: [u8]) -> Option<Message> {
+    if b.len() < 2 { return .None }
+    let n = b[0].to_u64() * 256 + b[1].to_u64()
+    let from = 2 + n + (if first & 6 != 0 { 2 } else { 0 })
+    if from > b.len() { return .None }
+    .Some(Message { topic: std.text.from_utf8_lossy(b[2..2 + n]), body: std.text.from_utf8_lossy(b[from..]), kept: first & 1 != 0 })
+}
+
+/// Whether a topic is one of those that a filter with + and # names.
+pub fn is_under(topic: str, filter: str) -> bool {
+    let (t, f) = (topic.split("/"), filter.split("/"))
+    for i in 0..f.len() {
+        if f[i] == "#" { return true }
+        if i >= t.len() || f[i] != "+" && f[i] != t[i] { return false }
+    }
+    t.len() == f.len()
+}
+
+fn Mqtt.send(mut m: Mqtt, b: [u8]) needs { Host } {
+    if m.fd < 0 { return }
+    let f = std.os.from_raw(m.fd)
+    let ok = try { std.sys.Net.send(f, b)?; true } catch { _ => false }
+    let _ = std.os.into_raw(move f)
+    if !ok { m.hang_up() }
+}
+fn Mqtt.hang_up(mut m: Mqtt) needs { Host } {
+    if m.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(m.fd)) }
+    m.fd = -1
+    m.up = false
+    m.rx.clear()
+    m.again = now_ms() + m.pause
+    m.pause = std.num.min(m.pause * 2, 60000)
+}
+fn Mqtt.call(mut m: Mqtt) needs { Host } {
+    let .Some(to) = place_of(m.host, m.port) else { m.hang_up(); return }
+    let fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { _ => { m.hang_up(); return } }
+    m.fd = std.os.into_raw(move fd)
+    let now = now_ms()
+    m.asked = now
+    m.answered = now
+    m.send(hello("lava_${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}", m.user, m.password))
+}
+
+/// Says something on a topic. `keep`: the broker tells it to who comes later.
+pub fn Mqtt.say(mut m: Mqtt, topic: str, body: str, keep: bool = false) needs { Host } {
+    let b: Vec<u8> = []
+    put_text(mut b, topic)
+    b.append_move(std.bytes.of_str(body))
+    m.send(parcel(if keep { 0x31 } else { 0x30 }, b))
+}
+
+/// Keeps the line going and gives what came. To call each time `Lava.next` comes back, and every 10 s at least.
+pub fn Mqtt.take(mut m: Mqtt) -> Vec<Message> needs { Host } {
+    if m.fd < 0 && now_ms() >= m.again { m.call() }
+    while m.fd >= 0 {
+        let f = std.os.from_raw(m.fd)
+        let n: i64 = try { std.sys.Net.set_nonblocking(f, true)?; std.sys.Net.recv_upto(f, mut m.rx, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
+        std.sys.Net.set_nonblocking(f, false) ?? ()
+        let _ = std.os.into_raw(move f)
+        if n == -2 { break }
+        if n <= 0 { log("mqtt: ${m.host} hung up"); m.hang_up(); break }
+        while unpack(m.rx.view_of()) is .Some(p) {
+            m.answered = now_ms()
+            if p.kind == 0 { m.hang_up(); break }
+            if p.kind == 2 {
+                let code = if p.to >= p.from + 2 { m.rx.view_of()[p.from + 1] } else { 255 }
+                if code != 0 { log("mqtt: ${m.host} refuses us (${code}): ${if code == 4 || code == 5 { "the user or the password" } else { "its choice" }}"); m.pause = 60000; m.hang_up(); break }
+                m.up = true
+                m.pause = 1000
+                for t in m.topics.clone() { let b: Vec<u8> = [0, 1]; put_text(mut b, t); b.push(0); m.send(parcel(0x82, b)) }
+            }
+            if p.kind == 3 { if message_of(p.first, m.rx.view_of()[p.from..p.to]) is .Some(x) { m.heard.push(x) } }
+            if m.fd < 0 { break }
+            m.rx.consume(p.to)
+        }
+    }
+    let now = now_ms()
+    if m.fd >= 0 && now > m.answered + ALIVE + 20000 { log("mqtt: ${m.host} is silent"); m.hang_up() }
+    if m.up && now > m.asked + ALIVE { m.asked = now; m.send([0xc0u8, 0]) }
+    std.mem.take(mut m.heard)
+}
+
+test "packets" {
+    let b: Vec<u8> = []
+    put_text(mut b, "a/b")
+    b.append_move(std.bytes.of_str("on"))
+    let p = parcel(0x31, b)
+    let u = unpack(p) ?? Unpacked { kind: 9, first: 0, from: 0, to: 0 }
+    let m = message_of(u.first, p[u.from..u.to]) ?? Message { topic: "", body: "", kept: false }
+    assert u.kind == 3 && m.topic == "a/b" && m.body == "on" && m.kept
+    assert unpack(p[..4]) is .None
+    assert (unpack([0x30u8, 255, 255, 255, 255, 1]) ?? u).kind == 0
+    assert parcel(0x30, Vec.filled<u8>(200, 1)).len() == 203
+    assert message_of(0x30, [0u8, 9, 1]) is .None
+}
+test "filters" { assert is_under("a/b/c", "a/+/c") && is_under("a/b/c", "a/#") && !is_under("a/b", "a/b/c") && !is_under("a/b/c", "a/b") && is_under("a", "#") }

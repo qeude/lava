@@ -3,6 +3,9 @@
 !package.lock
 !src
 !ref/modules_test.py
+!ref/kit_test.py
+!kit
+!tools/module.py
 !ref/templates
 !ref/automations
 !examples

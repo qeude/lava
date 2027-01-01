@@ -1,0 +1,145 @@
+/// Finding devices on the local network: by mDNS, which printers, lamps and speakers answer, and by SSDP, which routers, televisions and bridges do.
+/// Both ask everyone and hear answers sent to this socket alone, so nothing is to be opened in the system and other programs are not disturbed.
+namespace kit
+
+/// What answers to a kind of service. `text`: what it says of itself, by small letters.
+pub struct Found { name: str, ip: str, port: u16 = 0, host: str = "", text: Map<str, str> = Map.new() }
+
+/// A socket on each address of the machine, so that each network is asked.
+fn mouths() -> Vec<i32> needs { Host } {
+    let out: Vec<i32> = []
+    let all = std.sys.Net.local_addrs() catch { _ => [] }
+    if all.is_empty() { all.push(std.sys.Ipv4Addr.from_bits(0)) }
+    for ip in all {
+        let fd = std.sys.Net.socket(.V4, .Datagram) catch { _ => continue }
+        let ok = try { std.sys.Net.bind(fd, std.sys.SocketAddr.v4(ip, 0))?; std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+        if ok { out.push(std.os.into_raw(move fd)) } else { std.sys.Net.close_quiet(move fd) }
+    }
+    out
+}
+/// Says `words` to `to` from each, then again after a third of the time, and gives the answers with who sent them.
+fn call_out(to: std.sys.SocketAddr, words: [u8], ms: u64) -> Vec<(str, Vec<u8>)> needs { Host } {
+    let all = mouths()
+    let out: Vec<(str, Vec<u8>)> = []
+    let (began, told) = (now_ms(), 0u64)
+    while now_ms() < began + ms && out.len() < 2000 {
+        let again = now_ms() >= began + told * (ms / 3) && told < 2
+        if again { told += 1 }
+        let quiet = true
+        for raw in all {
+            let fd = std.os.from_raw(raw)
+            if again { let _ = std.sys.Net.send_to(fd, to, words) ?? 0 }
+            let b = std.bytes.Bytes.new()
+            if (try std.sys.Net.recv_from(fd, mut b, 9000)) is .Ok(i) { quiet = false; if i.addr.ip() is .V4(ip) { out.push((ip.text(), b.view_of().to_vec())) } }
+            let _ = std.os.into_raw(move fd)
+        }
+        if quiet { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    for raw in all { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    out
+}
+
+/// Who offers `service`, as "_hue._tcp.local", after `ms`: 3000 is enough for most.
+pub fn find_names(service: str, ms: u64) -> Vec<Found> needs { Host } {
+    let ask: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for part in service.split(".") { if !part.is_empty() && part.len() < 64 { ask.push(part.len().to_u8()); ask.push_bytes(std.bytes.of_str(part)) } }
+    ask.push_bytes([0u8, 0, 12, 0x80, 1])
+    let out: Vec<Found> = []
+    for p in call_out(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), 5353), ask, ms) {
+        for f in names_in(p.1, std.text.ascii_lower_str(service), p.0) {
+            if !out.any({ x => x.name == f.name && x.ip == f.ip }) { out.push(f.clone()) }
+        }
+    }
+    out
+}
+
+fn pair_at(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+/// The name at `i`, and what follows it. It may end with one from earlier in the packet.
+fn dns_name(b: [u8], i: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = []
+    let (p, after, limit) = (i, 0u64, i)
+    while p < b.len() {
+        let n = b[p].to_u64()
+        if n == 0 { return .Some((std.text.from_utf8_lossy(out), if after == 0 { p + 1 } else { after })) }
+        if n >= 192 {
+            if p + 2 > b.len() { return .None }
+            let to = pair_at(b, p) & 16383
+            if to >= limit { return .None }
+            if after == 0 { after = p + 2 }
+            p = to
+            limit = to
+            continue
+        }
+        if n > 63 || p + 1 + n > b.len() || out.len() > 255 { return .None }
+        if !out.is_empty() { out.push(46) }
+        out.push_bytes(b[p + 1..p + 1 + n])
+        p += 1 + n
+    }
+    .None
+}
+/// The offers of `service` in one answer. `from`: who sent it, when the answer does not say where the offer is.
+fn names_in(b: [u8], service: str, from: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if b.len() < 12 || b[2] & 0x80 == 0 { return out }
+    let places: Map<str, str> = Map.new()
+    let i: u64 = 12
+    for _ in 0..pair_at(b, 4) { let .Some((_, next)) = dns_name(b, i) else { return [] }; i = next + 4 }
+    for _ in 0..pair_at(b, 6) + pair_at(b, 8) + pair_at(b, 10) {
+        let .Some((name, p)) = dns_name(b, i) else { break }
+        if p + 10 > b.len() { break }
+        let (kind, len, at) = (pair_at(b, p), pair_at(b, p + 8), p + 10)
+        if at + len > b.len() { break }
+        i = at + len
+        let low = std.text.ascii_lower_str(name)
+        if kind == 12 && low == service {
+            let .Some((who, _)) = dns_name(b, at) else { continue }
+            if !out.any({ x => x.name == who }) { out.push(Found { name: who, ip: "" }) }
+            continue
+        }
+        if kind == 1 && len == 4 { places.insert(low, "${b[at]}.${b[at + 1]}.${b[at + 2]}.${b[at + 3]}"); continue }
+        if kind != 33 && kind != 16 || !low.ends_with(".$service") { continue }
+        let k = match out.find_index({ x => x.name == name }) { .Some(k) => k, .None => { out.push(Found { name: name.clone(), ip: "" }); out.len() - 1 } }
+        if kind == 33 && len > 6 { out[k].port = pair_at(b, at + 4).to_u16(); if dns_name(b, at + 6) is .Some((host, _)) { out[k].host = host } }
+        if kind == 16 {
+            let q = at
+            while q < i {
+                let n = b[q].to_u64()
+                if q + 1 + n > i { break }
+                let p = std.text.split_once(std.text.from_utf8_lossy(b[q + 1..q + 1 + n]), "=") catch { _ => { q += 1 + n; continue } }
+                out[k].text.insert(std.text.ascii_lower_str(p.before), p.after.clone())
+                q += 1 + n
+            }
+        }
+    }
+    // The name without its kind.
+    for f in mut out {
+        f.ip = places.lookup(std.text.ascii_lower_str(f.host)) ?? from
+        if f.name.len() > service.len() + 1 { f.name = f.name[..f.name.floor_char_boundary(f.name.len() - service.len() - 1)].clone() }
+    }
+    out
+}
+
+/// Who answers to `target`, as "ssdp:all" or "urn:schemas-upnp-org:device:basic:1". What each says is in `text`: `location`, `server`, `usn`, `st`.
+pub fn find_upnp(target: str, ms: u64) -> Vec<Found> needs { Host } {
+    let ask = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $target\r\n\r\n"
+    let out: Vec<Found> = []
+    for p in call_out(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900), std.bytes.of_str(ask), ms) {
+        let text: Map<str, str> = Map.new()
+        for l in std.text.from_utf8_lossy(p.1).lines() { let q = std.text.split_once(l, ":") catch { _ => continue }; text.insert(std.text.ascii_lower_str(q.before.trim()), q.after.trim()) }
+        let name = text.lookup("usn") ?? ""
+        if !out.any({ x => x.name == name && x.ip == p.0 }) { out.push(Found { name, ip: p.0.clone(), text }) }
+    }
+    out
+}
+
+test "an mDNS answer" {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 3]
+    b.push_bytes([5u8, 95, 108, 97, 109, 112, 4, 95, 116, 99, 112, 5, 108, 111, 99, 97, 108, 0, 0, 12, 0, 1, 0, 0, 0, 9, 0, 5, 2, 79, 110, 0xc0, 12])   // _lamp._tcp.local PTR On
+    b.push_bytes([0xc0u8, 40, 0, 33, 0, 1, 0, 0, 0, 9, 0, 10, 0, 0, 0, 0, 0, 81, 1, 104, 0xc0, 23])                                                        // On SRV h.local:81
+    b.push_bytes([0xc0u8, 40, 0, 16, 0, 1, 0, 0, 0, 9, 0, 6, 5, 73, 68, 61, 97, 98])                                                                       // On TXT ID=ab
+    b.push_bytes([1u8, 104, 0xc0, 23, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 7])                                                                         // h.local A 192.0.2.7
+    let all = names_in(b, "_lamp._tcp.local", "192.0.2.99")
+    assert all.len() == 1
+    assert all[0].name == "On" && all[0].port == 81 && all[0].ip == "192.0.2.7" && all[0].text.lookup("id") == .Some("ab")
+    for cut in 0..b.len() { let _ = names_in(b[..cut], "_lamp._tcp.local", "192.0.2.99") }
+}

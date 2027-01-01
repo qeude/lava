@@ -1,0 +1,1 @@
+{ "name": "tasmota", "command": ["./tasmota"], "settings": { "host": "192.0.2.10", "user": "", "password": "", "plugs": { "desk": "Desk plug" } } }

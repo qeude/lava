@@ -1,0 +1,161 @@
+/// Questions over HTTP. Plain HTTP is spoken here, without another program; HTTPS goes through curl, since Blood's TLS is not audited.
+namespace kit
+
+/// `raw`: bytes to send in place of `body`, over plain HTTP only. `patience`: ms for the whole answer, during which the module takes no order. `trust_any`: for a device of the house with a certificate of its own making.
+pub struct Ask { url: str, method: str = "GET", heads: Vec<(str, str)> = [], body: str = "", raw: Vec<u8> = [], patience: u64 = 4000, trust_any: bool = false }
+
+/// `status` 0: no answer. `head`: the lines of the answer before its body. `raw`: the bytes of the body, for what is not text; over plain HTTP only.
+pub struct Answer { status: u64 = 0, head: str = "", body: str = "", raw: Vec<u8> = [] }
+pub fn Answer.ok(a: Answer) -> bool { a.status >= 200 && a.status < 300 }
+pub fn Answer.json(a: Answer) -> std.json.Value { json(a.body) }
+/// A line of the head, by its name in small letters.
+pub fn Answer.header(a: Answer, name: str) -> str { line_of(a.head, name) }
+
+const MOST: u64 = 8388608
+
+/// Asks for a page, or sends JSON.
+pub fn get(url: str) -> Answer needs { Host } { ask(Ask { url: url.clone() }) }
+pub fn post(url: str, body: str) -> Answer needs { Host } { ask(Ask { url: url.clone(), method: "POST", heads: [("Content-Type", "application/json")], body: body.clone() }) }
+
+pub fn ask(a: Ask) -> Answer needs { Host } {
+    if a.url.starts_with("https://") {
+        if !a.raw.is_empty() { log("`raw` can't be sent over HTTPS: ${a.url.split("?")[0]}"); return Answer {} }
+        return through_curl(a)
+    }
+    let .Some((host, port, path)) = parts_of(a.url) else { log("not an address: ${a.url}"); return Answer {} }
+    let end = now_ms() + a.patience
+    let .Some(to) = place_of(host, port) else { return Answer {} }
+    let fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: (a.patience / 1000).to_i64(), nsec: (a.patience % 1000 * 1000000).to_i64() })) catch { _ => return Answer {} }
+    defer std.sys.Net.close_quiet(move fd)
+    let heads = ""
+    for h in a.heads { heads.push("${h.0}: ${h.1}\r\n") }
+    let body = if a.raw.is_empty() { std.bytes.of_str(a.body) } else { a.raw.clone() }
+    if !body.is_empty() || a.method != "GET" { heads.push("Content-Length: ${body.len()}\r\n") }
+    let got = std.bytes.Bytes.new()
+    try {
+        let all: Vec<u8> = []
+        all.push_bytes(std.bytes.of_str("${a.method} $path HTTP/1.1\r\nHost: $host${if port == 80 { "" } else { ":$port" }}\r\nAccept: */*\r\nConnection: close\r\n$heads\r\n"))
+        all.push_bytes(body)
+        std.sys.Net.send(fd, all)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        while now_ms() < end && got.len() < MOST {
+            let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
+            if n == -2 { std.sys.Clock.sleep(std.time.millis(3)); continue }
+            if whole(got.view_of(), n <= 0) is .Some(all) { return all }
+            if n <= 0 { break }
+        }
+    } catch { _ => () }
+    Answer {}
+}
+
+/// Host, port and path of an http:// address.
+fn parts_of(url: str) -> Option<(str, u16, str)> {
+    if !url.starts_with("http://") { return .None }
+    let rest = url[7..].clone()
+    let cut = rest.find("/") ?? rest.len()
+    let (place, path) = (rest[..cut].clone(), rest[cut..].clone())
+    let port: u16 = 80
+    let host = place.clone()
+    if place.contains(":") {
+        let q = std.text.split_once(place, ":") catch { _ => return .None }
+        host = q.before.clone()
+        let n = std.num.parse_u64(q.after) catch { _ => return .None }
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+    }
+    if host.is_empty() || url.contains("\r") || url.contains("\n") || url.contains(" ") { return .None }
+    .Some((host, port, if path.is_empty() { "/" } else { path }))
+}
+/// Where a name or an address is.
+pub fn place_of(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { return .Some(std.sys.SocketAddr.v4(ip, port)) }
+    let all = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host) catch { _ => return .None }, port) catch { _ => return .None }
+    for a in all { if a.is_v4() { return .Some(a) } }
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+fn line_of(head: str, name: str) -> str {
+    for l in head.lines() { let p = std.text.split_once(l, ":") catch { _ => continue }; if std.text.ascii_lower_str(p.before.trim()) == name { return p.after.trim() } }
+    ""
+}
+fn with_body(status: u64, head: str, b: [u8]) -> Answer { let raw: Vec<u8> = []; raw.push_bytes(b); Answer { status, head: head.clone(), body: std.text.from_utf8_lossy(b), raw } }
+/// The answer once all of it is there. `ended`: the device hung up, which ends an answer that does not say its length.
+fn whole(b: [u8], ended: bool) -> Option<Answer> {
+    let .Some(cut) = place_in(b, [13, 10, 13, 10], 0) else { return .None }
+    let head = std.text.from_utf8_lossy(b[..cut])
+    let words = head.lines()[0].split(" ")
+    let status = if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) ?? 0 }
+    let from = cut + 4
+    if status == 204 || status == 304 { return .Some(Answer { status, head }) }
+    if std.text.ascii_lower_str(line_of(head, "transfer-encoding")).contains("chunked") {
+        let out: Vec<u8> = []
+        let p = from
+        while true {
+            let .Some(e) = place_in(b, [13, 10], p) else { return .None }
+            let size = std.num.parse_u64_radix(std.text.from_utf8_lossy(b[p..e]).split(";")[0].trim(), 16) catch { _ => return .Some(Answer {}) }
+            if size > MOST { return .Some(Answer {}) }
+            if size == 0 { return .Some(with_body(status, head, out)) }
+            if e + 2 + size + 2 > b.len() { return .None }
+            out.push_bytes(b[e + 2..e + 2 + size])
+            p = e + 2 + size + 2
+        }
+    }
+    let size = line_of(head, "content-length")
+    if size.is_empty() { return if ended { .Some(with_body(status, head, b[from..])) } else { .None } }
+    let n = std.num.parse_u64(size) catch { _ => return .Some(Answer {}) }
+    if b.len() - from < n { return .None }
+    .Some(with_body(status, head, b[from..from + n]))
+}
+fn place_in(b: [u8], what: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= b.len() {
+        let same = true
+        for k in 0..what.len() { if b[i + k] != what[k] { same = false; break } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A value of curl's settings.
+fn for_curl(name: str, value: str) -> str { "$name = \"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"\n" }
+/// All of it goes through curl's standard input: every user of the machine can read arguments, and this holds keys.
+fn through_curl(a: Ask) -> Answer needs { Host } {
+    let say = "${for_curl("url", a.url)}${for_curl("request", a.method)}${for_curl("proto", "=https")}silent\ninclude\nhttp1.1\ncompressed\nsuppress-connect-headers\nmax-filesize = $MOST\nmax-time = ${decimal(a.patience.to_f64() / 1000.0, 3)}\n"
+    for h in a.heads { say.push(for_curl("header", "${h.0}: ${h.1}")) }
+    if !a.body.is_empty() { say.push(for_curl("data-binary", a.body)) }
+    if a.trust_any { say.push("insecure\n") }
+    try {
+        let argv: Vec<str> = ["curl", "-q", "-K", "-"]
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+        child.write_all(std.bytes.of_str(say)) ?? ()
+        child.close_stdin()
+        let all = std.sys.IoChild.close(move child)?.stdout
+        // A "100 Continue" may come before the answer. curl has undone the chunks already.
+        while all.starts_with("HTTP/1.1 100") { all = (std.text.split_once(all, "\r\n\r\n") catch { _ => return Answer {} }).after.clone() }
+        let p = std.text.split_once(all, "\r\n\r\n") catch { _ => return Answer {} }
+        let words = p.before.lines()[0].split(" ")
+        Answer { status: if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) ?? 0 }, head: p.before.clone(), body: p.after.clone() }
+    } catch { _ => Answer {} }
+}
+
+test "an address" {
+    assert parts_of("http://192.0.2.1/json?x=1") == .Some(("192.0.2.1", 80, "/json?x=1"))
+    assert parts_of("http://lamp:8080") == .Some(("lamp", 8080, "/"))
+    for bad in ["lamp", "http://", "http://a:0/", "http://a:x/", "http://a/b c", "http://a/\r\nX: y"] { assert parts_of(bad) is .None }
+}
+test "an answer" {
+    assert whole(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"), false) is .None
+    let a = whole(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: b\r\n\r\nhi"), false) ?? Answer {}
+    assert a.ok() && a.body == "hi" && a.header("x-a") == "b"
+    let c = whole(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n"), false) ?? Answer {}
+    assert c.body == "abcde"
+    assert whole(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc\r\n"), false) is .None
+    assert whole(std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nall"), false) is .None
+    assert (whole(std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nall"), true) ?? Answer {}).body == "all"
+}
+test "an answer that is not text" {
+    let b = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+    b.push_bytes([1, 0, 255, 128])
+    assert (whole(b, false) ?? Answer {}).raw == [1, 0, 255, 128]
+}

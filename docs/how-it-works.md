@@ -32,7 +32,7 @@ The state changes when the device has answered, and not when you press. An entit
 
 ## Modules
 
-A module is a process of its own, which exchanges lines of JSON with Lava. If it stops, its entities become unavailable, and Lava starts it again. [Modules](modules.md) has the whole protocol.
+A module is a process of its own, which exchanges lines of JSON with Lava. If it stops, its entities become unavailable, and Lava starts it again. A module that is added, changed or taken out needs no restart. [Modules](modules.md) has the whole protocol.
 
 ## Why the app believes it
 
