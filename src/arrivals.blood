@@ -216,7 +216,7 @@ fn Home.receive(mut h: Home, prefix: str, comers: Vec<Comer>, entrants: Vec<Entr
         let id = g.0.clone()
         b.entities.retain({ x => word_at(x, "entity_id") != id })
         b.shown.retain({ x => word_at(x, "ei") != id })
-        if looks_like_entity(id) && !id.contains("/") { std.sys.Fs.remove("${h.dir}/registry/$id.json") ?? () }
+        if names_file(id) { std.sys.Fs.remove("${h.dir}/registry/$id.json") ?? () }
         let _ = h.saved.matter.ids.remove(g.1.clone())
         let _ = h.saved.matter.last.remove(id.clone())
         let _ = h.fixed.remove(id.clone())

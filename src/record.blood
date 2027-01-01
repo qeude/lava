@@ -59,7 +59,39 @@ pub fn line_of_state(e: Entity, was: Option<str>) -> Line {
 /// A context travels as its name, or as "name/parent" when another set it off.
 pub fn split_context(c: str) -> (str, str) { let p = std.text.split_once(c, "/") catch { _ => return (c.clone(), "") }; (p.before, p.after) }
 
-pub fn Home.note(mut h: Home, move l: Line) { if h.recording && h.lines.len() < MOST_LINES { h.lines.push(move l) } }
+/// What an account may still have written in the history, in bytes. It fills again with time.
+pub struct Pages { left: u64, at: u64 }
+
+const PAGES: u64 = 16777216
+const PAGES_HOUR: u64 = 2097152
+/// Home Assistant's own limits: beyond, an event or a state is kept without what it holds.
+const MOST_EVENT: u64 = 32768
+const MOST_ATTRIBUTES: u64 = 16384
+
+pub fn Home.note(mut h: Home, move l: Line) needs { std.sys.Clock } {
+    if !h.recording || h.lines.len() >= MOST_LINES { return }
+    if l.data.len() > MOST_EVENT { l.data = "{}" }
+    if l.attrs.len() > MOST_ATTRIBUTES { l.attrs = "{}" }
+    // Who administers may fill the disk in other ways; a phone is no administrator.
+    let who = h.speaking.clone()
+    if who.is_empty() && !l.user.is_empty() { for u in h.saved.users { if u.id == l.user && !u.admin { who = u.id.clone() } } }
+    if !who.is_empty() && !h.may_write(who, 200 + l.data.len() + l.attrs.len() + (l.state ?? "").len()) { return }
+    h.lines.push(move l)
+}
+
+/// Takes `size` from what `user` may have written; false when there is not enough left, which is said once an hour.
+fn Home.may_write(mut h: Home, user: str, size: u64) -> bool needs { std.sys.Clock } {
+    let now = seconds()
+    let p = h.pages.lookup(user) ?? Pages { left: PAGES, at: now }
+    let left = std.num.min(PAGES, p.left + std.num.min(now - std.num.min(now, p.at), 36000) * (PAGES_HOUR / 3600))
+    let enough = left >= size
+    h.pages.insert(user.clone(), Pages { left: if enough { left - size } else { left }, at: now })
+    if !enough && (h.muffled == 0 || now - h.muffled >= 3600) {
+        h.muffled = now
+        for u in h.saved.users.clone() { if u.id == user { h.complain("history", "${u.name} and their phones write too much: some of it is left out") } }
+    }
+    enough
+}
 
 /// FNV-1a over 32 bits, by which the database finds what it already has.
 pub fn fnv(s: str) -> i64 {

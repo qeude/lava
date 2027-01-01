@@ -31,6 +31,11 @@ fn Session.result(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,
 fn Session.error(mut s: Session, id: u64, code: str, message: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":false,\"error\":{\"code\":${quote(code)},\"message\":${quote(message)}}}") }
 fn Session.event(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,\"type\":\"event\",\"event\":$body}") }
 
+/// The events that Home Assistant lets every account follow. The others, such as the calls to services, may hold what was told to somebody else.
+fn for_everyone(kind: str) -> bool {
+    among(kind, ["area_registry_updated", "category_registry_updated", "component_loaded", "core_config_updated", "device_registry_updated", "entity_registry_updated", "floor_registry_updated", "label_registry_updated", "labs_updated", "lovelace_updated", "panels_updated", "recorder_5min_statistics_generated", "recorder_hourly_statistics_generated", "repairs_issue_registry_updated", "service_registered", "service_removed", "shopping_list_updated", "state_changed", "themes_updated"])
+}
+
 /// Whether this subscriber asked for `entity`.
 fn wants(only: Vec<str>, entity: str) -> bool { only.is_empty() || only.contains(entity) }
 
@@ -151,7 +156,9 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
             s.event(id, "{\"a\":{${std.text.join(all, ",")}}}")
             s.subs.push(Sub { id, to: .Entities { only } })
         },
-        "subscribe_events" => { s.subs.push(Sub { id, to: .Events { kind: text_at(v, "event_type") } }); s.result(id, "null") },
+        "subscribe_events" => {
+            if !user.admin && !for_everyone(text_at(v, "event_type")) { return s.error(id, "unauthorized", "Unauthorized") }
+            s.subs.push(Sub { id, to: .Events { kind: text_at(v, "event_type") } }); s.result(id, "null") },
         "unsubscribe_events" => {
             let which = match v.get_view("subscription") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
             for sub in s.subs { if sub.id == which { if sub.to is .Push { webhook } { let _ = h.listening.remove(webhook.clone()) } } }
@@ -239,7 +246,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
             let data = match v.get_view("service_data") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
             if v.get_view("target") is .Some(x) { put_each(mut data, as_members(.Some(from_json(x))).map { m => Member { key: m.key.clone(), value: listed_names(m.value) } }) }
             // An error of the page.
-            if domain == "system_log" && service == "write" { for m in data { if m.key == "message" { h.complaints.push("the interface: ${m.value.show(h.zone)}") } } ; return s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":null}") }
+            if domain == "system_log" && service == "write" { for m in data { if m.key == "message" { h.complain_for(user.id, "the interface", m.value.show(h.zone)) } } ; return s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":null}") }
             if h.request(domain, service, .Dict(data.clone()), context, user.id) { s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":${h.response(domain, service, .Dict(data)) ?? "null"}}") }
             else { s.error(id, "not_found", "Service $domain.$service not found.") }
         },
@@ -412,7 +419,7 @@ fn joined_lists(known: str, more: Vec<str>) -> str {
 /// What Home Assistant's registry said of an entity, or what we can say of one that came since; "null" when there is none.
 /// DIR/registry/ is read when it is asked: nobody needs it often enough to keep it in memory.
 fn Home.registered(h: Home, entity: str) -> str needs { std.sys.Fs } {
-    if looks_like_entity(entity) && !entity.contains("/") {
+    if names_file(entity) {
         let known = h.file("registry/${entity}.json", "")
         if !known.is_empty() { return known }
     }

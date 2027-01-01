@@ -115,10 +115,14 @@ pub struct Home {
     readings: Vec<Reading> = [], reading_due: Map<str, i64> = Map.new(), browse_due: i64 = 0,
     sky_due: i64 = 0,                   // when to look at the sun again
     matter: bool = false,               // there is a Matter server
+    modules: Vec<str> = [],             // their names
     complaints: Vec<str> = [],          // what the log must say
     purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
     // The history: what is not written yet, and how far its upkeep got.
-    recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0,
+    speaking: str = "",                 // the owner of the phone that is being listened to
+    pages: Map<str, Pages> = Map.new(),   // what each account may still have written in the history
+    voices: Map<str, Voice> = Map.new(),  // what each account had the log say lately
+    recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0, muffled: u64 = 0,
     origins: Vec<Line> = [],            // the first line of each recent context
     dirty: u64,     // when unsaved changes appeared, 0 when there are none
 }
@@ -182,6 +186,33 @@ pub fn slug(name: str) -> str {
 }
 
 /// A JSON object from names and values already in JSON.
+/// The first `most` bytes of `s` at most, without cutting a letter.
+pub fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let n = most
+    while n > 0 && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    s[..n].clone()
+}
+
+/// What the log says, on one line whoever wrote it, and not for ever.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let said = cut(s, 1024)
+    for i in 0..said.len() {
+        let b = said.byte(i)
+        // Also the second half of the controls of Latin-1, and the line and paragraph separators of Unicode.
+        let wide: u64 = if b == 0xc2 && i + 1 < said.len() && said.byte(i + 1) < 0xa0 { 2 } else if b == 0xe2 && i + 2 < said.len() && said.byte(i + 1) == 0x80 && (said.byte(i + 2) == 0xa8 || said.byte(i + 2) == 0xa9) { 3 } else { 1 }
+        if b >= 32 && b != 127 && wide == 1 || i < from { continue }
+        out.push(said[from..i])
+        out.push(match b { 10 => "\\n", 13 => "\\r", 9 => "\\t", _ => "?" })
+        from = i + wide
+    }
+    out.push(said[from..])
+    if said.len() < s.len() { out.push("...") }
+    out
+}
+
 pub fn object(attrs: Map<str, str>) -> str {
     let out: str = "{"
     attrs.for_each({ k, v =>
@@ -254,6 +285,8 @@ pub fn Home.add(mut h: Home, id: str, name: str, platform: str, device: str, sta
         return
     }
     let now = wall()
+    // One that is already there stays, whatever its name: this is for those that come.
+    if !looks_like_entity(id) { h.complain(id, "is not the id of an entity: it is made of a-z, 0-9 and _, as in light.desk"); return }
     h.index.insert(id.clone(), h.saved.entities.len())
     let e = Entity { id: id.clone(), name: name.clone(), platform: platform.clone(), device: device.clone(), state: state.clone(), attrs, changed: now, updated: now, context: context_id(), by: "" }
     let full = full_state(e)
@@ -364,11 +397,13 @@ pub fn notice_json(n: Notice) -> str {
 }
 
 pub fn Home.notify(mut h: Home, id: str, title: str, message: str) needs { std.sys.Clock, std.sys.Random } {
-    let n = Notice { id: if id.is_empty() { random_hex(16) } else { id.clone() }, title: title.clone(), message: message.clone(), at: wall() }
+    let n = Notice { id: if id.is_empty() { random_hex(16) } else { id.clone() }, title: cut(title, 1024), message: cut(message, 32768), at: wall() }
     let known = false
     for i in 0..h.notices.len() { if h.notices[i].id == n.id { h.notices[i] = Notice { id: n.id.clone(), title: n.title.clone(), message: n.message.clone(), at: n.at }; known = true } }
     h.news.push(.Notices { kind: if known { "updated" } else { "added" }, body: "{${quote(n.id)}:${notice_json(n)}}" })
-    if !known { h.notices.push(move n) }
+    if known { return }
+    if h.notices.len() >= 200 { let oldest = h.notices[0].id.clone(); h.dismiss(oldest) }
+    h.notices.push(move n)
 }
 
 pub fn Home.dismiss(mut h: Home, id: str) {

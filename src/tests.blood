@@ -144,3 +144,26 @@ test "a screen kept for some people is not sent to the others" {
     assert is_board("lovelace.config.lovelace") && is_board("lovelace/config/lovelace") && !is_board("lovelace/info")
     assert board_for("{\"visible\"", someone("c", false)) == "{\"views\":[]}"
 }
+
+fn made_up_phone(user: str, name: str, place: str) -> Phone {
+    Phone { webhook: "", secret: "", user: user.clone(), device: "", id: "", name: name.clone(), app_id: "", app_name: "", app_version: "", manufacturer: "", model: "", os_name: "", os_version: "", push_url: "", push_token: "", sensors: [], place: place.clone() }
+}
+
+test "the phones of a house of before keep their names" {
+    let s = Saved { instance: "", users: [], refresh: [], phones: [made_up_phone("a", "Alice’s phone", ""), made_up_phone("b", "Alice’s phone", ""), made_up_phone("a", "Tablet", "device_tracker.old_tablet")], entities: [], data: Map.new() }
+    let before = s.phones.map { p => "${p.tracker()} ${p.called()} ${p.pager()}" }
+    assert s.settle_phones().len() == 1
+    for i in 0..3u64 { s.phones[i].name = "Something else" }
+    assert s.phones.map { p => "${p.tracker()} ${p.called()} ${p.pager()}" } == before
+    assert before[0] == "device_tracker.alices_phone mobile_app_alices_phone notify.alices_phone" && before[2] == "device_tracker.old_tablet mobile_app_tablet notify.tablet"
+    assert s.settle_phones().len() == 1
+}
+
+test "an id is no path, and a line of the log is one line" {
+    for good in ["light.desk", "sensor.a_1", "device_tracker._x__y_"] { assert looks_like_entity(good) && names_file(good) }
+    for bad in ["", ".", "light", "light.", ".desk", "light.Desk", "light.a.b", "/../state.json", "light.a/b", "light.é", "light.a b", "light.a\u{0}"] { assert !looks_like_entity(bad) }
+    for bad in ["", ".", "..", "/../modules", "a/b.c", "light...x", ".hidden.x", "light.a\n"] { assert !names_file(bad) }
+    assert names_file("sensor.Old name é")
+    assert one_line("plain é – text") == "plain é – text" && one_line("a\nb\rc\td") == "a\\nb\\rc\\td" && one_line("\u{2028}x\u{85}\u{7f}\u{1b}") == "?x???"
+    assert one_line("é".repeat(1000)).len() <= 1027 && cut("aé", 2) == "a" && cut("aé", 3) == "aé"
+}

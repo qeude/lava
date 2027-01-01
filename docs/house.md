@@ -75,4 +75,8 @@ After five wrong passwords in a row, an address waits for a minute. Behind a pro
 
 ## Apple Home
 
+The names that a phone gets in the house do not change when the phone is renamed. When two people give their phones the same name, the second gets `_2`. If two people already shared one before Lava looked at this, they keep it, since automations may use it, and the log says so at each start.
+
+One person has thirty phones at most, and a phone 500 sensors. A phone may fire its own events, and not those by which the house says that something happened, such as `state_changed`.
+
 Lava keeps the pairing that a Home Assistant already had, on port 21064, when the house was made by `tools/takeover.sh`.

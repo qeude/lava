@@ -6,18 +6,23 @@ fn Home.phone_index(h: Home, webhook: str) -> Option<u64> {
     .None
 }
 
+/// A phone and its sensors stay in state.json: the phones of one person, the sensors of one phone, and the bytes of their attributes have a limit.
+const MOST_PHONES: u64 = 30
+const MOST_SENSORS: u64 = 500
+const MOST_OF_PHONE: u64 = 1048576
+
 /// POST /api/mobile_app/registrations. A device that registers again keeps its entities under a new webhook.
 pub fn Home.register(mut h: Home, body: str, user: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
     let v = std.json.Value.parse(body) catch { _ => return json(mut out, "400 Bad Request", "{\"message\":\"Invalid JSON specified.\"}") }
-    let device = text_at(v, "device_id")
-    let name = text_at(v, "device_name")
-    if name.is_empty() || text_at(v, "app_id").is_empty() { return json(mut out, "400 Bad Request", "{\"message\":\"Message format incorrect\"}") }
+    let device = brief_at(v, "device_id")
+    let name = brief_at(v, "device_name")
+    if name.is_empty() || brief_at(v, "app_id").is_empty() { return json(mut out, "400 Bad Request", "{\"message\":\"Message format incorrect\"}") }
     let encrypted = match v.get_view("supports_encryption") { .Some(b) => b.as_bool() ?? false, .None => false }
     let webhook = random_hex(32)
     let p = Phone {
         webhook: webhook.clone(), secret: if encrypted { random_hex(32) } else { "" }, user: user.clone(), device: device.clone(), id: random_hex(16), name: name.clone(),
-        app_id: text_at(v, "app_id"), app_name: text_at(v, "app_name"), app_version: text_at(v, "app_version"),
-        manufacturer: text_at(v, "manufacturer"), model: text_at(v, "model"), os_name: text_at(v, "os_name"), os_version: text_at(v, "os_version"),
+        app_id: brief_at(v, "app_id"), app_name: brief_at(v, "app_name"), app_version: brief_at(v, "app_version"),
+        manufacturer: brief_at(v, "manufacturer"), model: brief_at(v, "model"), os_name: brief_at(v, "os_name"), os_version: brief_at(v, "os_version"),
         push_url: "", push_token: "", sensors: [],
     }
     read_push(mut p, v)
@@ -33,6 +38,13 @@ pub fn Home.register(mut h: Home, body: str, user: str, mut out: std.bytes.Bytes
         known = true
         h.saved.phones[i] = p.clone()
         break
+    }
+    if !known {
+        if h.saved.phones.filter({ x => x.user == user }).len() >= MOST_PHONES {
+            h.complain_for(user, "the phone $name", "its owner has $MOST_PHONES phones already. Take out of state.json those that are gone, with Lava stopped")
+            return json(mut out, "400 Bad Request", "{\"message\":\"Too many phones\"}")
+        }
+        h.name_phone(mut p)
     }
     let secret = if p.secret.is_empty() { "null" } else { quote(p.secret) }
     let id = p.id.clone()
@@ -55,12 +67,16 @@ pub fn Home.register(mut h: Home, body: str, user: str, mut out: std.bytes.Bytes
     json(mut out, "201 Created", "{\"cloudhook_url\":null,\"remote_ui_url\":null,\"secret\":$secret,\"webhook_id\":\"$webhook\"}")
 }
 
+/// Text at `key`, "" when it is longer than any name.
+fn brief_at(v: std.json.Value, key: str) -> str { let s = text_at(v, key); if s.len() > 255 { "" } else { s } }
+
 fn read_push(mut p: Phone, v: std.json.Value) {
     let .Some(data) = v.get_view("app_data") else { return }
     let url = text_at(data, "push_url")
     // The relay of the official apps only: the registration must not make this server call anything else.
-    if url.starts_with("https://mobile-apps.home-assistant.io/") { p.push_url = url }
-    if !text_at(data, "push_token").is_empty() { p.push_token = text_at(data, "push_token") }
+    if url.starts_with("https://mobile-apps.home-assistant.io/") && url.len() <= 1024 { p.push_url = url }
+    let token = text_at(data, "push_token")
+    if !token.is_empty() && token.len() <= 4096 { p.push_token = token }
 }
 
 fn plain(mut out: std.bytes.Bytes) { json(mut out, "200 OK", "{}") }
@@ -74,6 +90,12 @@ fn Phone.reply(p: Phone, mut out: std.bytes.Bytes, status: str, body: str) needs
 
 /// POST /api/webhook/<id>. Knowing the identifier, and the key when there is one, is the authorization.
 pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if h.phone_index(webhook) is .Some(i) { h.speaking = h.saved.phones[i].user.clone() }
+    h.hear(webhook, body, mut out)
+    h.speaking = ""
+}
+
+fn Home.hear(mut h: Home, webhook: str, body: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     // An identifier nobody has: a bare 200, so that guessing teaches nothing.
     let .Some(i) = h.phone_index(webhook) else { return answer(mut out, "200 OK", "application/octet-stream", "", []) }
     let v = std.json.Value.parse(body) catch { _ => return json(mut out, "400 Bad Request", "{}") }
@@ -108,6 +130,7 @@ pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Byt
         },
         "update_sensor_states" => {
             let answers: Map<str, str> = Map.new()
+            let weight = h.weight_of(p)
             for k in 0..(if data.is_array() { data.len() } else { 0 }) {
                 let .Some(one) = data.at_view(k) else { continue }
                 let unique = text_at(one, "unique_id")
@@ -118,7 +141,7 @@ pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Byt
                     answers.insert(unique.clone(), "{\"success\":false,\"error\":{\"code\":\"not_registered\",\"message\":${quote("${text_at(one, "type")} $unique is not registered")}}}")
                     continue
                 }
-                h.sense(entity, one)
+                h.sense(entity, one, mut weight)
                 answers.insert(unique, if off { "{\"success\":true,\"is_disabled\":true}" } else { "{\"success\":true}" })
             }
             p.reply(mut out, "200 OK", object(answers))
@@ -126,11 +149,11 @@ pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Byt
         "update_location" => { h.locate(p, data); plain(mut out) },
         "update_registration" => {
             let n = p.clone()
-            if !text_at(data, "device_name").is_empty() { n.name = text_at(data, "device_name") }
-            if !text_at(data, "app_version").is_empty() { n.app_version = text_at(data, "app_version") }
-            if !text_at(data, "os_version").is_empty() { n.os_version = text_at(data, "os_version") }
-            if !text_at(data, "manufacturer").is_empty() { n.manufacturer = text_at(data, "manufacturer") }
-            if !text_at(data, "model").is_empty() { n.model = text_at(data, "model") }
+            if !brief_at(data, "device_name").is_empty() { n.name = brief_at(data, "device_name") }
+            if !brief_at(data, "app_version").is_empty() { n.app_version = brief_at(data, "app_version") }
+            if !brief_at(data, "os_version").is_empty() { n.os_version = brief_at(data, "os_version") }
+            if !brief_at(data, "manufacturer").is_empty() { n.manufacturer = brief_at(data, "manufacturer") }
+            if !brief_at(data, "model").is_empty() { n.model = brief_at(data, "model") }
             read_push(mut n, data)
             let app = "{\"push_url\":${quote(n.push_url)},\"push_token\":${quote(n.push_token)}}"
             let body = "{\"app_data\":$app,\"app_id\":${quote(n.app_id)},\"app_name\":${quote(n.app_name)},\"app_version\":${quote(n.app_version)},\"device_name\":${quote(n.name)},\"manufacturer\":${quote(n.manufacturer)},\"model\":${quote(n.model)},\"os_version\":${quote(n.os_version)},\"supports_encryption\":${!n.secret.is_empty()}}"
@@ -157,33 +180,58 @@ pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Byt
             }
             p.reply(mut out, "200 OK", object(answers))
         },
-        "fire_event" => { h.fire(text_at(data, "event_type"), match data.get_view("event_data") { .Some(d) => d.encode(), .None => "{}" }, p.user); plain(mut out) },
+        "fire_event" => {
+            let name = text_at(data, "event_type")
+            if h.may_fire(name) { h.fire(name, match data.get_view("event_data") { .Some(d) => d.encode(), .None => "{}" }, p.user) }
+            else { h.complain_for(p.user, "the phone ${p.name}", "it may not fire the event $name") }
+            plain(mut out)
+        },
         _ => plain(mut out),
     }
+}
+
+/// Whether a phone may fire the event `name`. Home Assistant lets it fire any; here those by which the house, its devices or a module say that
+/// something happened stay theirs: an automation believes them.
+fn Home.may_fire(h: Home, name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    if name.starts_with("mobile_app_") || name == "tag_scanned" { return true }
+    if name.starts_with("homeassistant_") || name.starts_with("recorder_") || name.ends_with("_registry_updated") || h.modules.any({ m => name.starts_with("${m}_") }) { return false }
+    !among(name, ["state_changed", "state_reported", "call_service", "automation_triggered", "automation_reloaded", "script_started", "service_registered", "service_removed", "logbook_entry", "lovelace_updated", "themes_updated", "panels_updated", "core_config_updated", "component_loaded", "user_added", "user_updated", "user_removed", "persistent_notifications_updated", "labs_updated", "shopping_list_updated", "zha_event", "lava_print", "homekit_state_change"])
 }
 
 fn sensor_state(v: std.json.Value, binary: bool) -> str {
     match v.get_view("state") {
         .None | .Some(.Null) => "unknown",
         .Some(.Bool { value }) => if binary { if value { "on" } else { "off" } } else if value { "True" } else { "False" },
-        .Some(s) => s.as_str() ?? s.encode(),
+        // As in Home Assistant, a state has 255 characters at most.
+        .Some(s) => { let t = s.as_str() ?? s.encode(); if t.len() > 255 && std.text.char_count(t) > 255 { "unknown" } else { t } },
     }
 }
 
-fn sensor_attributes(v: std.json.Value) -> Map<str, str> {
+/// What the attributes of the sensors of a phone weigh.
+fn Home.weight_of(h: Home, p: Phone) -> u64 {
+    let sum: u64 = 0
+    for s in p.sensors { if h.index.lookup(s.entity) is .Some(i) { h.saved.entities[i].attrs.for_each({ k, v => sum += k.len() + v.len() }) } }
+    sum
+}
+
+/// `weight`: what those of its phone weigh already. When they are too many, they are left out.
+fn sensor_attributes(v: std.json.Value, mut weight: u64) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
-    if v.get_view("attributes") is .Some(.Object { keys, values }) { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].encode()) } }
+    let more: u64 = 0
+    if v.get_view("attributes") is .Some(.Object { keys, values }) { for i in 0..keys.len() { let x = values[i].encode(); more += keys[i].len() + x.len(); out.insert(keys[i].clone(), x) } }
+    if more > MOST_ATTRIBUTES || more > 0 && weight + more > MOST_OF_PHONE { out = Map.new() } else { weight += more }
     out.insert("icon", "\"mdi:cellphone\"")
     for k in ["icon", "unit_of_measurement", "device_class", "state_class"] {
-        if !text_at(v, k).is_empty() { out.insert(k.clone(), quote(text_at(v, k))) }
+        if !brief_at(v, k).is_empty() { out.insert(k.clone(), quote(brief_at(v, k))) }
     }
     out
 }
 
 /// What a sensor says now. What it said before and no longer does is forgotten, except how it is shown.
-fn Home.sense(mut h: Home, entity: str, v: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+fn Home.sense(mut h: Home, entity: str, v: std.json.Value, mut weight: u64) needs { std.sys.Clock, std.sys.Random } {
     let .Some(e) = h.entity(entity) else { return }
-    let more = sensor_attributes(v)
+    let more = sensor_attributes(v, mut weight)
     e.attrs.for_each({ k, _ => if more.lookup(k) is .None && !among(k, ["icon", "unit_of_measurement", "device_class", "state_class", "friendly_name", "entity_picture"]) { more.insert(k.clone(), "") } })
     h.set(entity, sensor_state(v, entity.starts_with("binary_sensor.")), more, context_id(), "")
 }
@@ -205,12 +253,13 @@ pub fn Home.raise_notifiers(mut h: Home) needs { std.sys.Clock, std.sys.Random }
 }
 
 fn Home.register_sensor(mut h: Home, i: u64, v: std.json.Value) -> bool needs { std.sys.Clock, std.sys.Random } {
-    let unique = text_at(v, "unique_id")
-    let name = text_at(v, "name")
+    let unique = brief_at(v, "unique_id")
+    let name = brief_at(v, "name")
     if unique.is_empty() || name.is_empty() { return false }
     let p = h.saved.phones[i].clone()
     let domain = if text_at(v, "type") == "binary_sensor" { "binary_sensor" } else { "sensor" }
     let state = sensor_state(v, domain == "binary_sensor")
+    let weight = h.weight_of(p)
     let asked: Option<bool> = match v.get_view("disabled") { .Some(b) => b.as_bool(), .None => .None }
     for k in 0..p.sensors.len() {
         let s = p.sensors[k].clone()
@@ -218,22 +267,57 @@ fn Home.register_sensor(mut h: Home, i: u64, v: std.json.Value) -> bool needs { 
         let off = asked ?? s.off
         if off != s.off {
             h.saved.phones[i].sensors[k].off = off
-            if off { h.drop(s.entity) } else { h.add(s.entity, "${p.name} $name", "mobile_app", p.id, state, sensor_attributes(v)) }
+            if off { h.drop(s.entity) } else { h.add(s.entity, "${p.name} $name", "mobile_app", p.id, state, sensor_attributes(v, mut weight)) }
             h.touch()
             h.fire("entity_registry_updated", "{\"action\":\"update\",\"entity_id\":\"${s.entity}\",\"changes\":{}}", "")
         }
-        if !off { h.sense(s.entity, v) }
+        if !off { h.sense(s.entity, v, mut weight) }
         return true
     }
     let base = "$domain.${slug(p.name)}_${slug(name)}"
     let id = base.clone()
     let n: u64 = 2
     while h.taken(id) { id = "${base}_$n"; n += 1 }
+    if p.sensors.len() >= MOST_SENSORS || !looks_like_entity(id) { return false }
     h.saved.phones[i].sensors.push(Sensor { unique, entity: id.clone(), off: asked ?? false })
     if asked ?? false { return true }
-    h.add(id, "${p.name} $name", "mobile_app", p.id, state, sensor_attributes(v))
+    h.add(id, "${p.name} $name", "mobile_app", p.id, state, sensor_attributes(v, mut weight))
     h.fire("entity_registry_updated", "{\"action\":\"create\",\"entity_id\":\"$id\"}", "")
     true
+}
+
+/// Chooses the names a new phone goes by, for good: two people may call theirs the same, and each is where its own phone is and reads its own notifications.
+/// The phones of one person may share a name: most often it is the same one, whose app was installed again.
+fn Home.name_phone(h: Home, mut p: Phone) {
+    let base = slug(p.name)
+    let name = base.clone()
+    let n: u64 = 2
+    while !h.free_for(p.user, name) { name = "${base}_$n"; n += 1 }
+    p.place = "device_tracker.$name"
+    p.service = "mobile_app_$name"
+}
+
+/// Whether a phone of `user` may go by `name`: nobody else's does, and neither does anything else.
+fn Home.free_for(h: Home, user: str, name: str) -> bool {
+    let place = "device_tracker.$name"
+    let pager = "notify.$name"
+    let own = false
+    for p in h.saved.phones { if p.tracker() == place || p.pager() == pager { if p.user != user { return false }; own = true } }
+    own || h.entity(place) is .None && h.entity(pager) is .None
+}
+
+/// Writes down the names of the phones that were known by what they are called: from now on a phone that changes its name keeps them.
+/// One that had changed its name had lost its place on the map: it finds it again by its device. Phones of two people that already share one keep it, since automations know it. What to say of them.
+pub fn Saved.settle_phones(mut s: Saved) -> Vec<str> {
+    let shared: Vec<str> = []
+    for i in 0..s.phones.len() {
+        let p = s.phones[i].clone()
+        if p.place.is_empty() && !s.entities.any({ e => e.id == p.tracker() }) { for e in s.entities { if e.device == p.id && !p.id.is_empty() && e.id.starts_with("device_tracker.") { p.place = e.id.clone() } } }
+        s.phones[i].place = p.tracker()
+        s.phones[i].service = p.called()
+        for j in 0..i { let q = s.phones[j].clone(); if q.user != p.user && (q.tracker() == p.tracker() || q.called() == p.called()) { shared.push("two people have a phone called ${quote(p.name)}: each gets the notifications of the other and moves them on the map. Delete one of them in state.json, with Lava stopped, then sign in again on that phone") } }
+    }
+    shared
 }
 
 /// The service that notifies it.

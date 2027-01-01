@@ -113,6 +113,7 @@ fn let_name(mut h: Home, id: str, name: str) -> bool {
 
 /// At the start: the entities of a module that is gone leave, the others are unavailable until it speaks.
 pub fn Home.expect_modules(mut h: Home, all: Vec<Module>) needs { std.sys.Clock, std.sys.Random } {
+    h.modules = all.map { m => m.name.clone() }
     for e in h.saved.entities.clone() {
         if !from_module(e.platform) { continue }
         if all.any({ m => platform_of(m.name) == e.platform }) { h.set(e.id, "unavailable", Map.new(), context_id(), "") } else { h.drop(e.id) }

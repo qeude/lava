@@ -45,7 +45,14 @@ pub fn moment_at(h: Home, v: std.json.Value, key: str) -> Moment {
 
 pub fn domain_of(id: str) -> str { let p = std.text.split_once(id, ".") catch { _ => return "" }; p.before }
 
-fn looks_like_entity(id: str) -> bool { let p = std.text.split_once(id, ".") catch { _ => return false }; !p.before.is_empty() && !p.after.is_empty() }
+/// light.desk: small letters, digits and _, on each side of one dot.
+fn looks_like_entity(id: str) -> bool {
+    let p = std.text.split_once(id, ".") catch { _ => return false }
+    id.len() <= 255 && !p.before.is_empty() && !p.after.is_empty() && !std.bytes.of_str("${p.before}${p.after}").any({ b => !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95) })
+}
+
+/// Whether an entity may have a file of its name. Asked before each path that is made of one, whatever let it in.
+pub fn names_file(id: str) -> bool { !id.is_empty() && id.len() <= 255 && !id.starts_with(".") && !id.contains("/") && !id.contains("..") && !std.bytes.of_str(id).any({ b => b < 32 }) }
 
 /// Answers `kind`, one of the commands about the past.
 pub fn Home.recall(mut h: Home, kind: str, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } {

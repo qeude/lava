@@ -47,10 +47,11 @@ fn Home.locate(mut h: Home, p: Phone, v: std.json.Value) needs { std.sys.Clock, 
     }
     if v.get_view("in_zones") is .Some(z) {
         zones = []
-        for x in as_list(.Some(from_json(z))) { let id = x.show(h.zone); if h.entity(id) is .Some(_) { zones.push(id) } }
+        let named = as_list(.Some(from_json(z)))
+        for k in 0..std.num.min(named.len(), 1000) { let id = named[k].show(h.zone); if h.index.contains(id) && !zones.contains(id) { zones.push(id) } }
         state = h.named_by(zones)
     } else {
-        let name = text_at(v, "location_name")
+        let name = brief_at(v, "location_name")
         if !name.is_empty() { state = if name == "home" { "home" } else if h.entity("zone.$name") is .Some(e) { e.name.clone() } else { name } }
     }
     attrs.insert("in_zones", listed(zones))

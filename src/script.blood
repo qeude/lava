@@ -282,6 +282,19 @@ fn Home.start(mut h: Home, i: u64, vars: Vec<Member>, context: str, user: str, s
 }
 
 /// What a recipe could not do, for the log of the house.
+/// What an account had the log say: this many times in this minute.
+pub struct Voice { minute: u64, count: u64 }
+
+/// Writes in the log for an account, which may not fill it: thirty lines a minute.
+fn Home.complain_for(mut h: Home, user: str, name: str, why: str) needs { std.sys.Clock } {
+    let now = seconds() / 60
+    let v = h.voices.lookup(user) ?? Voice { minute: now, count: 0 }
+    if v.minute != now { v = Voice { minute: now, count: 0 } }
+    v.count += 1
+    h.voices.insert(user.clone(), Voice { minute: v.minute, count: v.count })
+    if v.count <= 30 { h.complain(name, why) } else if v.count == 31 { h.complain(name, "and more, left out") }
+}
+
 fn Home.complain(mut h: Home, name: str, why: str) { if h.complaints.len() < 100 { h.complaints.push("$name: $why") } }
 
 // ---- moving on ----

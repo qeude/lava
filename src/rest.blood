@@ -38,7 +38,7 @@ pub fn Home.rest(mut h: Home, request: Request, user: User, mut out: std.bytes.B
     }
     if path.starts_with("/api/states/") && post {
         if !user.admin { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
-        let id = path[12..].clone()
+        let id = std.text.ascii_lower_str(path[12..].clone())
         let v = read_json(request.body)
         if !(v is .Dict(_)) { tell_http(mut out, "400 Bad Request", "State data should be a JSON object."); return true }
         let state = (v.member("state") ?? .None).show(h.zone)

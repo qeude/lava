@@ -2,8 +2,8 @@
 import base64, json, os, pathlib, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 root = pathlib.Path(__file__).resolve().parent.parent
 lava = sys.argv[1] if len(sys.argv) > 1 else str(root / "build/lava")
-base = pathlib.Path(tempfile.mkdtemp()); d = base / "house"; d.mkdir()
-with socket.socket() as s: s.bind(("127.0.0.1", int(sys.argv[2]) if len(sys.argv) > 2 else 0)); PORT = s.getsockname()[1]
+os.umask(0o022); base = pathlib.Path(tempfile.mkdtemp()); d = base / "house"; d.mkdir()
+with socket.socket() as s: s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[2]) if len(sys.argv) > 2 else 0)); PORT = s.getsockname()[1]
 B, bad = f"http://127.0.0.1:{PORT}", 0
 
 def check(name, ok, got=""):
@@ -93,7 +93,9 @@ class Phone:
     def sensor(s, unique, state="1", **k): return s.say("register_sensor", {"type": "sensor", "unique_id": unique, "name": unique, "state": state, **k})
 
 for x in ("web", "release", "covers"): (d / x).mkdir()
+(d / "release/services.json").write_text('{"light":{}}')
 (d / "home.json").write_text(json.dumps({"time_zone": "Europe/Paris", "version": "2026.12.4", "listen": "127.0.0.1", "trial": True, "place": {"name": "Test", "latitude": 48.85, "longitude": 2.35, "elevation": 35, "radius": 100}}))
+(d / "modules.json").write_text(json.dumps([{"name": "garden", "command": ["sleep", "1000"]}]))
 user("Alice", "alice"); user("Guest", "guest", "guest")
 
 def templates():
@@ -117,10 +119,89 @@ def templates():
     for _ in range(1100): r = w.call("subscribe_events", event_type="state_changed") if not (_ and not r["success"]) else r
     check("one connection follows a thousand things at most", not r["success"], r)
 
+def phones():
+    """Two people give their phones the same name."""
+    hers = Phone(alice, "Alice Phone", "a1"); hers.say("update_location", {"location_name": "home"}); state = lambda e: ask("/api/states/" + e, token=alice).get("state")
+    his = Phone(guest, "Alice Phone", "g1", app_data={"push_url": "https://mobile-apps.home-assistant.io/x", "push_token": "t"}); his.say("update_location", {"location_name": "elsewhere"})
+    check("the phone of somebody else with the same name moves nobody", state("device_tracker.alice_phone") == "home" and state("person.alice") == "home", (state("device_tracker.alice_phone"), state("person.alice")))
+    check("it has a place of its own", state("device_tracker.alice_phone_2") == "elsewhere" and state("person.guest") == "elsewhere", state("device_tracker.alice_phone_2"))
+    w = Socket(alice); names = w.call("get_services")["result"]["notify"]; check("and a name of its own to be notified by", {"mobile_app_alice_phone", "mobile_app_alice_phone_2"} <= set(names), names.keys())
+    own = Phone(guest, "Guest Phone", "g2"); own.say("update_registration", {"device_name": "Alice Phone", "app_version": "2"}); own.say("update_location", {"location_name": "nowhere"})
+    check("nor does one that takes this name later", state("device_tracker.alice_phone") == "home" and state("device_tracker.guest_phone") == "nowhere", state("device_tracker.guest_phone"))
+    again = Phone(guest, "Renamed", "g1"); again.say("update_location", {"location_name": "back"}); check("a phone that registers again keeps its names", state("device_tracker.alice_phone_2") == "back")
+    ask("/api/states/device_tracker.car", {"state": "home"}, alice); Phone(guest, "Car", "g3").say("update_location", {"location_name": "far"}); check("a phone does not take the place of a device", state("device_tracker.car") == "home", state("device_tracker.car"))
+    # A house of before: names are only what the phones are called, and two people share one.
+    stop(); s = saved(); old = [p for p in s["phones"] if p["device"] in ("a1", "g1", "g2")]
+    for p, n in zip(old, ("Alice Phone", "Alice Phone", "Old Name")): p.update(name=n, place="", service="", push_url="https://mobile-apps.home-assistant.io/x")
+    hooks = {p["device"]: p["webhook"] for p in old}; (d / "state.json").write_text(json.dumps(s)); start(); phone = Phone.__new__(Phone)
+    for device, at in (("a1", "one"), ("g1", "two"), ("g2", "three")):
+        phone.hook = hooks[device]; phone.say("update_registration", {"device_name": "New " + device, "app_version": "3"}); phone.say("update_location", {"location_name": at})
+        check(f"the phone {device} of a house of before keeps its place", ask("/api/states/device_tracker." + ("guest_phone" if device == "g2" else "alice_phone"), token=sign_in("alice")["access_token"]).get("state") == at)
+    names = Socket(sign_in("alice")["access_token"]).call("get_services")["result"]["notify"]; check("and the names it is notified by", {"mobile_app_alice_phone", "mobile_app_old_name"} <= set(names) and not any("new_" in n for n in names), names.keys())
+    check("the log says that two people share one", "two people have a phone called" in log())
+
+def paths():
+    """An id is no path."""
+    (base / "canary.json").write_text('{"secret":"canary"}'); (d / "covers/media_player.desk").write_text("a cover, of some length")
+    for bad_id, file in (("/../state.json", "state"), ("/../../canary.json", "canary"), ("media_player.desk", "a cover"), ("light.Desk/x", ""), ("light.", ""), ("a.b.c", "")):
+        at = f"/api/media_player_proxy/{bad_id}?z"; s, _ = raw("/api/states/" + bad_id, {"state": "on", "attributes": {"entity_picture": at}}, alice)
+        check(f"{bad_id} is no way to a file", raw(at)[0] == 404 and (s == 400 or bad_id == "media_player.desk"), (s, raw(at)))
+    stop(); s = saved(); e = dict(s["entities"][0]); e.update(id="/../modules", attrs={}); s["entities"] += [e, {**e, "id": "sensor.Old-Name é", "state": "kept"}]; (d / "state.json").write_text(json.dumps(s)); (d / "modules.json").write_text("[]"); (d / "registry").mkdir(exist_ok=True); start()
+    token = sign_in("alice")["access_token"]; w = Socket(token); r = w.call("config/entity_registry/update", entity_id="/../modules", name="x")
+    check("nor to write one, even for an entity that is already there", not r["success"] and (d / "modules.json").read_text() == "[]", (r, (d / "modules.json").read_text()[:80]))
+    there = lambda: next((e for e in ask("/api/states", token=token) if e["entity_id"] == "sensor.Old-Name é"), {})
+    check("a strange id that the house already has stays", there().get("state") == "kept" and w.call("config/entity_registry/update", entity_id="sensor.Old-Name é", name="Old")["success"], there())
+    check("an id is made small, as in Home Assistant", ask("/api/states/sensor.Loud", {"state": "1"}, token).get("entity_id") == "sensor.loud")
+
+def events():
+    """What a phone may say happened."""
+    w = Socket(alice); w.call("subscribe_events"); p = Phone(guest, "Teller", "t1"); w.listen(.3)
+    for e in ("state_changed", "call_service", "automation_triggered", "entity_registry_updated", "homeassistant_stop", "logbook_entry", "zha_event", "garden_rain", "x" * 65, ""): p.say("fire_event", {"event_type": e, "event_data": {"entity_id": "lock.made_up", "new_state": {"state": "unlocked"}, "forged": 1}})
+    got = [m["event"]["event_type"] for m in w.listen(.5) if "forged" in json.dumps(m)]; check("it does not speak for the house, nor for a module", got == [], got)
+    fine = ("ios.action_fired", "mobile_app_notification_action", "tag_scanned", "my_own_event", "android.zone_entered")
+    for e in fine: p.say("fire_event", {"event_type": e, "event_data": {"n": 1}})
+    got = [m["event"]["event_type"] for m in w.listen(.5)]; check("its own events arrive", all(e in got for e in fine), got)
+    check("the log says what was refused", "it may not fire the event state_changed" in log())
+
+def listening():
+    """What a guest may hear."""
+    g, a = Socket(guest), Socket(alice); r = g.call("subscribe_events"); check("not every event", r.get("error") == {"code": "unauthorized", "message": "Unauthorized"}, r)
+    check("nor the calls to services", not g.call("subscribe_events", event_type="call_service")["success"]); check("who administers may", a.call("subscribe_events")["success"])
+    kinds = ("state_changed", "entity_registry_updated", "device_registry_updated", "area_registry_updated", "lovelace_updated", "themes_updated", "panels_updated", "service_registered", "core_config_updated", "component_loaded")
+    check("those the interface needs, yes", all(g.call("subscribe_events", event_type=k)["success"] for k in kinds)); g.call("subscribe_entities"); g.listen(.2)
+    a.call("call_service", domain="persistent_notification", service="create", service_data={"message": "for Alice"}); a.call("call_service", domain="light", service="toggle", service_data={"entity_id": "light.lampe_d_essai"})
+    heard = json.dumps(g.listen(.5)); check("a guest hears the lamp, and not what was said to somebody else", "light.lampe_d_essai" in heard and "for Alice" not in heard, heard); check("who administers hears both", "for Alice" in json.dumps(a.listen(.5)))
+
+def journal():
+    """Nobody writes the log in the name of Lava, nor without end."""
+    w = Socket(guest); say = lambda m: w.call("call_service", domain="system_log", service="write", service_data={"message": m})["success"]
+    say("one\nlava: forged line\r\x1b[2Jtwo\u2028three\u0085four"); check("a message is one line", "lava: forged" not in "".join("|" + x for x in log().split("\n") if x.startswith("lava: forged")) and "one\\nlava: forged line\\r?[2Jtwo?three?four" in log(), log()[-300:])
+    say("é" * 100000); check("and not a long one", max(map(len, log().split("\n"))) < 1200)
+    before = log().count("\n"); [say(f"again {i}") for i in range(300)]; check("nor one of many", log().count("\n") - before <= 62, log().count("\n") - before)
+    Phone(guest, "Two\nlava: forged name", "l1").say("fire_event", {"event_type": "state_changed"}); check("nor does the name of a phone", "\nlava: forged name" not in log())
+
+def disk():
+    """An account fills neither the disk nor the memory."""
+    p = Phone(guest, "Filler", "d1"); size = lambda: sum(f.stat().st_size for f in d.glob("home-assistant_v2.db*")); before = size()
+    for i in range(40): p.say("fire_event", {"event_type": "my_own", "event_data": {"x": f"{i}" + "y" * 2800000}})
+    time.sleep(6); check("forty events of 2.8 MB do not stay", size() - before < 3e6, size() - before)
+    for i in range(700): p.say("fire_event", {"event_type": "my_own", "event_data": {"x": f"{i}" + "y" * 30000}})
+    time.sleep(6); check("nor do many that are shorter, beyond a share", size() - before < 25e6, size() - before); check("which the log says", "write too much" in log())
+    raw("/api/services/light/toggle", {"entity_id": "light.lampe_d_essai"}, alice); began = time.time(); n = 0
+    while not n and time.time() - began < 15: time.sleep(.5); n = sqlite3.connect(f"file:{d}/home-assistant_v2.db?mode=ro", uri=True).execute("select count(*) from states s join states_meta m using(metadata_id) where m.entity_id='light.lampe_d_essai' and last_updated_ts>?", (began - 1,)).fetchone()[0]
+    check("the history of the others goes on", n == 1, log()[-400:])
+    made = [json.loads(p.sensor(f"s{i}", attributes={"x": "z" * 9000})[1]).get("success") for i in range(520)]; check("a phone has 500 sensors at most", made.count(True) == 500, made.count(True))
+    state = lambda e: ask("/api/states/" + e, token=alice); check("the attributes it may keep have a limit", "x" in state("sensor.filler_s1")["attributes"] and "x" not in state("sensor.filler_s499")["attributes"])
+    p.say("update_sensor_states", [{"type": "sensor", "unique_id": "s1", "state": "w" * 300}, {"type": "sensor", "unique_id": "s2", "state": "é" * 255}]); check("a state has 255 characters", state("sensor.filler_s1")["state"] == "unknown" and state("sensor.filler_s2")["state"] == "é" * 255, state("sensor.filler_s1")["state"])
+    got = [Phone(guest, f"Phone {i}", f"many{i}").hook != "" for i in range(40)]; check("a person has thirty phones at most", not got[-1] and got[0], got.count(True)); check("one that is known registers again", Phone(guest, "Filler", "d1").hook)
+    for i in range(300): raw("/api/services/persistent_notification/create", {"message": "m" * 100000, "notification_id": f"n{i}"}, guest)
+    w = Socket(alice); w.call("persistent_notification/subscribe"); w.listen(.3) if not w.heard else 0; w = Socket(alice); w.n += 1; w.send({"id": w.n, "type": "persistent_notification/subscribe"}); now = next(m["event"]["notifications"] for m in w.listen(1) if m["type"] == "event"); check("two hundred notices at most, and short", len(now) <= 200 and len(json.dumps(now)) < 7e6, (len(now), len(json.dumps(now))))
+
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (templates,):
+    for part in (templates, phones, events, paths, listening, journal, disk):
+        alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
         if only and part.__name__ not in only: continue
         print("----", part.__doc__, flush=True)
         try: part()

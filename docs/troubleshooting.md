@@ -10,6 +10,9 @@ Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
 | The right password is refused | After five wrong ones, wait for a minute. If this happens to everybody behind a proxy, give Lava [the address of the proxy](house.md#the-phone-app) |
 | A cover of Sonos does not appear | Lava takes covers from the speaker and from the internet only, not from a music server at a private address |
 | I lost my password | Stop Lava and run `lava user` again with the same user name |
+| `two people have a phone called ...` | Each gets the notifications of the other. Stop Lava, take one of the two out of `phones` in `state.json`, start Lava, and sign in again on that phone |
+| `... and their phones write too much` | The history of a guest or a phone has a limit: 16 MB at once, then 2 MB an hour. Turn off the sensors of the phone that change all the time |
+| `it may not fire the event ...` | A phone fires its own events only. Give yours another name |
 | The house is empty | That is how it starts. [Add a device](port.md) |
 | An entity is `unavailable` | Its device has not answered, or its module stopped: [`lava module HOUSE list`](modules.md#the-modules-of-a-house) says which |
 | `module X: can't run ...` | The program is not there. The Docker image has Python 3, `curl` and `openssl`, and for more you make an image `FROM ghcr.io/qeude/lava` |

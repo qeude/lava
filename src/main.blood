@@ -149,8 +149,8 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         return answer(mut c.outbox, "200 OK", "text/plain", "", [])
     }
     if path.starts_with("/api/media_player_proxy/") && get {
-        // The address given in the state is the key.
-        if server.home.entity(path[24..]) is .Some(e) { if read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?${request.query}" { return send_picture("${server.home.dir}/covers/${e.id}", mut c.outbox) } }
+        // The address given in the state is the key. Only a speaker has a cover.
+        if server.home.entity(path[24..]) is .Some(e) { if e.platform == "sonos" && names_file(e.id) && read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?${request.query}" { return send_picture("${server.home.dir}/covers/${e.id}", mut c.outbox) } }
         return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
     }
     // What the printer's camera sees. As above, the address is the key.
@@ -439,7 +439,7 @@ fn cut_off(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
 
 /// Tells the sessions what changed, and hands the notifications to the thread that sends them.
 fn publish(mut server: Server, mut poll: std.sys.Poller, posts: std.sync.Channel<Post>) needs { Sys } {
-    for p in move std.mem.take(mut server.home.posts) { if server.home.mute { std.sys.Stdio.eprintln("lava: mute, not sent to ${p.phone}"); continue }; let _ = posts.try_send(move p) }
+    for p in move std.mem.take(mut server.home.posts) { if server.home.mute { std.sys.Stdio.eprintln("lava: mute, not sent to ${one_line(p.phone)}"); continue }; let _ = posts.try_send(move p) }
     let news = std.mem.take(mut server.home.news)
     for n in news { if n is .State { entity, .. } { if server.home.entity(entity) is .Some(e) { server.apple.follow(e) } } }
     tell_apple(mut server, mut poll)
@@ -518,7 +518,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         server.home.think()
         // Each kind of device has its thread, so that a slow one holds up nobody; each takes what is for it.
         for c in std.mem.take(mut server.home.commands) {
-            if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${c.service} ${c.entity}"); continue }
+            if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${one_line("${c.service} ${c.entity}")}"); continue }
             let o = Order { entity: c.entity.clone(), service: c.service.clone(), data: c.data.json(server.home.zone), context: c.context.clone(), user: c.user.clone() }
             if server.home.entity(o.entity) is .Some(e) { o.owner = e.platform.clone() }
             if from_module(o.owner) { let _ = orders[12].try_send(o); continue }
@@ -527,7 +527,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             if !unique.is_empty() { o.entity = unique; let _ = orders[10].try_send(o); continue }
             for q in orders { let _ = q.try_send(o.clone()) }
         }
-        for c in std.mem.take(mut server.home.complaints) { std.sys.Stdio.eprintln("lava: $c") }
+        for c in std.mem.take(mut server.home.complaints) { std.sys.Stdio.eprintln("lava: ${one_line(c)}") }
         // Apple Home must know whether the bridge has an owner.
         if server.apple.unsaved && server.home.announce { let _ = signs.try_send([server.home.sign(server.port), server.apple.bridge.sign()]) }
         cut_off(mut server, mut poll)
@@ -550,7 +550,7 @@ fn send_posts(posts: std.sync.Channel<Post>) needs { std.sys.Process, std.sys.St
             done.stdout.trim()
         } catch { _ => "curl did not run" }
         let lines = line.lines()
-        std.sys.Stdio.eprintln("lava: notification to ${p.phone}: ${if lines.is_empty() { "no answer" } else { lines[lines.len() - 1].clone() }}")
+        std.sys.Stdio.eprintln("lava: notification to ${one_line(p.phone)}: ${one_line(if lines.is_empty() { "no answer" } else { lines[lines.len() - 1].clone() })}")
     }
 }
 
@@ -685,6 +685,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
         if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava new DIR [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]]\n       lava user DIR NAME USERNAME [guest]        the password comes from standard input\n       lava serve DIR WEB RELEASE [PORT]\n       lava module DIR list|check|add|remove      the modules of the house, answers in JSON\n       lava version"); return 2 }
         try {
             let home = load(args[1], args[3])?
+            for s in home.saved.settle_phones() { std.sys.Stdio.eprintln("lava: $s") }
             furnish(mut home)
             let gear = Gear { names: Map.new() }
             if std.sys.Fs.exists("${args[1]}/devices.json")? { gear = std.json.decode<Gear>(std.sys.Fs.read_text("${args[1]}/devices.json")?)? }
