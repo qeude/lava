@@ -20,7 +20,7 @@ const LOOK_ON: u64 = 10000000000
 const ORDER_WAIT: u64 = 40000000
 
 /// What is kept of its messages.
-const PRINT_KEYS: [str; 22] = ["gcode_state", "stg_cur", "mc_percent", "mc_remaining_time", "subtask_name", "gcode_file", "layer_num", "total_layer_num", "nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper", "spd_lvl", "wifi_signal", "ams", "vt_tray", "lights_report", "print_error", "hms", "fun", "flag3", "nozzle_diameter"]
+const PRINT_KEYS: [str; 23] = ["ipcam", "gcode_state", "stg_cur", "mc_percent", "mc_remaining_time", "subtask_name", "gcode_file", "layer_num", "total_layer_num", "nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper", "spd_lvl", "wifi_signal", "ams", "vt_tray", "lights_report", "print_error", "hms", "fun", "flag3", "nozzle_diameter"]
 const PRINT_SPEEDS: [str; 4] = ["silent", "standard", "sport", "ludicrous"]
 const PRINT_STAGES: [str; 78] = ["printing", "auto_bed_leveling", "heatbed_preheating", "sweeping_xy_mech_mode", "changing_filament", "m400_pause", "paused_filament_runout", "heating_hotend", "calibrating_extrusion", "scanning_bed_surface", "inspecting_first_layer", "identifying_build_plate_type", "calibrating_micro_lidar", "homing_toolhead", "cleaning_nozzle_tip", "checking_extruder_temperature", "paused_user", "paused_front_cover_falling", "calibrating_micro_lidar", "calibrating_extrusion_flow",
     "paused_nozzle_temperature_malfunction", "paused_heat_bed_temperature_malfunction", "filament_unloading", "paused_skipped_step", "filament_loading", "calibrating_motor_noise", "paused_ams_lost", "paused_low_fan_speed_heat_break", "paused_chamber_temperature_control_error", "cooling_chamber", "paused_user_gcode", "motor_noise_showoff", "paused_nozzle_filament_covered_detected", "paused_cutter_error", "paused_first_layer_error", "paused_nozzle_clog", "check_absolute_accuracy_before_calibration", "absolute_accuracy_calibration", "check_absolute_accuracy_after_calibration", "calibrate_nozzle_offset",
@@ -187,12 +187,12 @@ fn spool(t: Val, slot: str, used: bool, mut all: Vec<str>, mut here: str) {
     let color = word_at(t, "tray_color")
     // What it says remains of a spool is left out: the holder of an A1 mini reads the chip and measures nothing.
     if used && !kind.is_empty() { here = kind.clone() }
-    all.push("{\"slot\":$slot,\"kind\":${quote(kind)},\"color\":${if color.len() < 6 || kind.is_empty() { "null" } else { quote("#${color[..6].clone()}") }},\"used\":$used}")
+    all.push("{\"slot\":$slot,\"kind\":${quote(kind)},\"color\":${if color.len() < 6 || kind.is_empty() { "null" } else { quote("#${color[..6].clone()}") }},\"used\":$used,\"type\":${quote(word_at(t, "tray_type"))}}")
 }
 
 /// Takes in one message. False when it says nothing of the state.
 fn Printing.take(mut p: Printing, v: Val, mut trouble: str) -> bool {
-    let print = v.member("print") ?? v.member("system") ?? .None
+    let print = v.member("print") ?? v.member("system") ?? v.member("camera") ?? .None
     let command = word_at(print, "command")
     if command != "push_status" {
         // Its answer comes at once; its next report, two seconds later.
@@ -202,6 +202,7 @@ fn Printing.take(mut p: Printing, v: Val, mut trouble: str) -> bool {
                 p.got.insert("lights_report", merged(p.at("lights_report"), .List([lamp])))
                 return true
             }
+            if command == "ipcam_record_set" && !word_at(print, "control").is_empty() { p.got.insert("ipcam", merged(p.at("ipcam"), .Dict([Member { key: "ipcam_record", value: text(word_at(print, "control")) }]))); return true }
             if command == "print_speed" && amount(print.member("param") ?? .None) is .Some(x) { p.got.insert("spd_lvl", .Int(nearest(x))); return true }
         }
         // The answer to an order.
@@ -270,6 +271,8 @@ fn Printing.tell(mut p: Printing, set: Printer, now: i64, texts: str) -> Vec<Rep
     for l in as_list(.Some(p.at("lights_report"))) {
         if word_at(l, "node") == "chamber_light" { let on = word_at(l, "mode") != "off"; p.say(set, mut said, "light", if on { "on" } else { "off" }, [("color_mode", if on { "\"onoff\"" } else { "null" })]) }
     }
+    let record = word_at(p.at("ipcam"), "ipcam_record")
+    if !record.is_empty() { p.say(set, mut said, "record", if record == "enable" { "on" } else { "off" }) }
     let faults = p.faults()
     // The words are looked up once, when the fault comes.
     let codes = std.text.join(faults, ",")
@@ -310,6 +313,9 @@ fn Printing.order(p: Printing, role: str, o: Order) -> (str, str) {
         let to = if o.service == "turn_on" { "on" } else if o.service == "turn_off" { "off" } else { return ("", "a lamp does not ${o.service}") }
         return ("{\"system\":{\"sequence_id\":\"0\",\"command\":\"ledctrl\",\"led_node\":\"chamber_light\",\"led_mode\":\"$to\",\"led_on_time\":500,\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}", "")
     }
+    if role == "history" { return if o.service == "start" { p.start(read_json(o.data)) } else { ("", "") } }
+    if role == "film" { return ("", "") }
+    if role == "record" { return ("{\"camera\":{\"sequence_id\":\"0\",\"command\":\"ipcam_record_set\",\"control\":\"${if o.service == "turn_on" { "enable" } else { "disable" }}\"}}", "") }
     if !p.free() { return ("", "the printer takes this order only in developer mode") }
     if among(role, ["pause", "resume", "stop"]) { return ("{\"print\":{\"sequence_id\":\"0\",\"command\":\"$role\",\"param\":\"\"}}", "") }
     if role == "speed" {
@@ -318,6 +324,40 @@ fn Printing.order(p: Printing, role: str, o: Order) -> (str, str) {
         return ("", "no such speed: $to")
     }
     ("", "")
+}
+
+/// What a filament melts like: "PLA Basic" and "PLA" are one, TPU is another.
+fn melts(kind: str) -> str { let k = std.text.ascii_upper_str(kind).trim().clone(); let n = k.len(); for i in 0..k.len() { if k.byte(i) == ' ' || k.byte(i) == '-' { n = i; break } }; k[..n].clone() }
+
+/// Prints a file of its card again. `slots`: for each filament of the file, the spool that gives it, 0 to 3, or -1 for the one hung outside.
+fn Printing.start(p: Printing, v: Val) -> (str, str) {
+    if !p.free() { return ("", "the printer takes this order only in developer mode") }
+    if p.status() == "unknown" || p.busy() { return ("", "the printer is busy") }
+    let slots = as_list(v.member("slots"))
+    let reels = as_list(v.member("spools"))
+    if slots.is_empty() || slots.len() != reels.len() { return ("", "each filament needs its spool") }
+    let held = as_list(.Some(read_json(p.spools().1)))
+    let map: Vec<i64> = []
+    let inside: u64 = 0
+    for i in 0..reels.len() {
+        let slot = nearest(amount(slots[i]) ?? -2.0)
+        let kind = word_at(reels[i], "kind")
+        let fits = false
+        for s in held { if nearest(amount(s.member("slot") ?? .None) ?? -5.0) == slot + 1 && melts(word_at(s, "type")) == melts(kind) { fits = true } }
+        if !fits || slot < -1 || slot > 3 { return ("", "spool ${slot + 1} does not hold $kind") }
+        // The place in the list is the number the file gives to the filament.
+        let id = nearest(amount(reels[i].member("id") ?? .None) ?? 0.0)
+        if id < 1 || id > 16 { return ("", "the file does not number its filaments") }
+        while map.len() < id.to_u64() { map.push(-1) }
+        map[(id - 1).to_u64()] = slot
+        if slot >= 0 { inside += 1 }
+    }
+    if inside != 0 && inside != reels.len() { return ("", "the spool outside serves alone") }
+    let file = word_at(v, "file")
+    let plate = word_at(v, "plate")
+    if file.is_empty() || plate.is_empty() || !all_digits(plate) { return ("", "the file of this print is not known") }
+    let with_ams = if inside > 0 { "true" } else { "false" }
+    ("{\"print\":{\"sequence_id\":\"0\",\"command\":\"project_file\",\"param\":\"Metadata/plate_$plate.gcode\",\"project_id\":\"0\",\"profile_id\":\"0\",\"task_id\":\"0\",\"subtask_id\":\"0\",\"subtask_name\":${quote(word_at(v, "name"))},\"file\":\"\",\"url\":${quote("file:///sdcard/$file")},\"md5\":\"\",\"timelapse\":false,\"bed_type\":\"auto\",\"bed_leveling\":true,\"bed_levelling\":true,\"flow_cali\":false,\"vibration_cali\":false,\"layer_inspect\":true,\"use_ams\":$with_ams,\"ams_mapping\":[${std.text.join(map.map { n => "$n" }, ",")}]}}", "")
 }
 
 fn Printer.role(set: Printer, entity: str) -> str { let out = ""; set.entities.for_each({ k, e => if e == entity { out = k.clone() } }); out }
@@ -415,7 +455,7 @@ pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>,
         // One cut that heals at once is not an absence.
         if !away && pause > 0 {
             away = true
-            set.entities.for_each({ k, e => if k != "history" { let _ = reports.try_send(Report { entity: e.clone(), state: "unavailable" }) } })
+            set.entities.for_each({ k, e => if k != "history" && k != "film" { let _ = reports.try_send(Report { entity: e.clone(), state: "unavailable" }) } })
         }
         bell.wake()
     }
@@ -441,35 +481,50 @@ fn camera_read(rx: [u8]) -> Option<(u64, u64)> {
     .Some((size, 16 + size))
 }
 
-/// Gives each picture the printer takes, about one every two seconds, and an empty one when there is none. The camera is open only while somebody looks: it costs the printer as much as us.
-pub fn work_camera(set: Printer, release: str, looks: std.sync.Channel<u64>, views: std.sync.Channel<std.bytes.Bytes>, bell: std.sys.Waker) needs { Prints } {
+/// What the camera thread films: one picture every `every` seconds goes in `folder`, when there is one.
+struct Filming { folder: str = "", every: u64 = 10, last: u64 = 0 }
+
+/// Asked in one word: "" is a look, "film SECONDS FOLDER" begins a film, "film" ends it. True when it was a look.
+fn Filming.asked(mut f: Filming, word: str) -> bool {
+    if word.is_empty() { return true }
+    let parts = word.split(" ")
+    f.folder = ""
+    if parts.len() > 2 { f.every = std.num.max(std.num.parse_u64(parts[1]) ?? 10, 2); f.folder = word[parts[0].len() + parts[1].len() + 2..].clone() }
+    false
+}
+
+/// Gives each picture the printer takes, about one every two seconds, and an empty one when there is none. The camera is open only while somebody looks or a print is filmed.
+pub fn work_camera(set: Printer, release: str, looks: std.sync.Channel<str>, views: std.sync.Channel<std.bytes.Bytes>, bell: std.sys.Waker) needs { Prints } {
+    let film = Filming {}
     while true {
-        let _ = looks.recv() catch { _ => return }
+        let looked = false
+        match move looks.recv_timeout(if film.folder.is_empty() { 3600 * SECONDS } else { 10 * SECONDS }) { .Ok(w) => looked = film.asked(w), .Err(.Closed) => return, .Err(.Timeout) => () }
+        if !looked && film.folder.is_empty() { continue }
         let seen = false
         match move set.line(CAMERA_PORT, "$release/bambu.pem") { .None => (), .Some(child) => {
             let open = true
             let rx = std.bytes.Bytes.new()
-            let asked = std.sys.Clock.now()
-            let last = asked
+            let last = std.sys.Clock.now()
+            let until = if looked { last + LOOK_ON } else { 0 }
             child.write_all(camera_hello("bblp", set.code)) catch { _ => open = false }
             while open {
                 let n = child.read_stdout_within(mut rx, 500000000) catch { _ => 0 }
                 let now = std.sys.Clock.now()
                 if n > 0 { last = now } else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
-                while true { match move looks.try_recv() { .Ok(_) => asked = now, .Err(.Closed) => { hang_up(move child); return }, .Err(.Empty) => break } }
+                while true { match move looks.try_recv() { .Ok(w) => if film.asked(w) { until = now + LOOK_ON; looked = true }, .Err(.Closed) => { hang_up(move child); return }, .Err(.Empty) => break } }
                 while camera_read(rx.view_of()) is .Some(k) {
                     if k.0 == 0 { open = false; break }
                     seen = true
-                    let _ = views.try_send(std.bytes.Bytes.from_vec(rx.view_range(16, k.1).to_vec()))
-                    bell.wake()
+                    if !film.folder.is_empty() && now >= film.last + film.every * SECONDS { film.last = now; std.sys.Fs.write("${film.folder}/${wall()}.jpg", rx.view_range(16, k.1).to_vec()) catch { _ => film.folder = "" } }
+                    if now <= until { let _ = views.try_send(std.bytes.Bytes.from_vec(rx.view_range(16, k.1).to_vec())); bell.wake() }
                     rx.consume(k.1)
                 }
-                if now > asked + LOOK_ON { open = false } else if now > last + 8 * SECONDS { seen = false; open = false }
+                if now > until && film.folder.is_empty() { open = false } else if now > last + 8 * SECONDS { seen = false; open = false }
             }
             hang_up(move child)
         } }
         // Whoever still waits is told that there is nothing to see.
-        if !seen { while looks.try_recv() is .Ok(_) {}; let _ = views.try_send(std.bytes.Bytes.new()); bell.wake() }
+        if looked && !seen { let _ = views.try_send(std.bytes.Bytes.new()); bell.wake() }
     }
 }
 
@@ -506,13 +561,13 @@ test "what the printer says" {
         let a = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"RUNNING\",\"stg_cur\":0,\"mc_percent\":42,\"mc_remaining_time\":75,\"subtask_name\":\"Boîte\",\"layer_num\":12,\"total_layer_num\":80,\"nozzle_temper\":219.4,\"nozzle_target_temper\":220,\"bed_temper\":58.2,\"bed_target_temper\":65,\"spd_lvl\":2,\"wifi_signal\":\"-53dBm\",\"fun\":\"3EC1AFFF9CFF\",\"print_error\":0,\"hms\":[],\"lights_report\":[{\"node\":\"chamber_light\",\"mode\":\"on\"}],\"ams\":{\"tray_now\":\"1\",\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"},{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"PLA Matte\",\"tray_color\":\"11AA33FF\",\"tag_uid\":\"FED8\",\"remain\":70}]}]},\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"\",\"tray_color\":\"00000000\",\"remain\":0}}}")
         assert said_of(a, "status") == "running" && said_of(a, "stage") == "printing" && said_of(a, "task") == "Boîte" && said_of(a, "progress") == "42" && said_of(a, "remaining") == "75"
         assert said_of(a, "layer") == "12 total=80" && said_of(a, "nozzle") == "220 target=220" && said_of(a, "bed") == "58 target=65" && said_of(a, "speed") == "standard" && said_of(a, "wifi") == "-53"
-        assert said_of(a, "filament") == "PLA Matte spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false},{\"slot\":2,\"kind\":\"PLA Matte\",\"color\":\"#11AA33\",\"used\":true},{\"slot\":0,\"kind\":\"\",\"color\":null,\"used\":false}]"
+        assert said_of(a, "filament") == "PLA Matte spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false,\"type\":\"\"},{\"slot\":2,\"kind\":\"PLA Matte\",\"color\":\"#11AA33\",\"used\":true,\"type\":\"PLA\"},{\"slot\":0,\"kind\":\"\",\"color\":null,\"used\":false,\"type\":\"\"}]"
         assert said_of(a, "light") == "on color_mode=\"onoff\"" && said_of(a, "problem") == "off codes=[] messages=[]" && said_of(a, "end") == iso(1700004480000000000)
         // Nothing new, or a waver: nothing to say. Then a part of it only.
         assert sample(mut p, "{\"print\":{\"command\":\"push_status\",\"nozzle_temper\":220.9,\"bed_temper\":59,\"wifi_signal\":\"-55dBm\",\"mc_remaining_time\":76}}").map { r => r.entity.clone() } == ["remaining"]
         let b = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"PAUSE\",\"stg_cur\":6,\"print_error\":50348044,\"hms\":[{\"attr\":201327360,\"code\":196619}],\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"tray_now\":\"255\"}}}")
         assert said_of(b, "status") == "pause" && said_of(b, "stage") == "paused_filament_runout" && said_of(b, "end") == "unknown" && said_of(b, "task") == "-"
-        assert said_of(b, "problem") == "on codes=[\"0300400C\"] messages=[\"0300400C\"]" && said_of(b, "filament").starts_with("unknown spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false},{\"slot\":2,\"kind\":\"\"")
+        assert said_of(b, "problem") == "on codes=[\"0300400C\"] messages=[\"0300400C\"]" && said_of(b, "filament").starts_with("unknown spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false,\"type\":\"\"},{\"slot\":2,\"kind\":\"\"")
     }
 }
 
@@ -537,7 +592,24 @@ test "orders the printer takes" {
     assert p.take(read_json("{\"print\":{\"command\":\"pause\",\"result\":\"failed\",\"reason\":\"mqtt message verify failed\"}}"), mut trouble) && !trouble.is_empty() && !p.free()
 }
 
+test "printing a file again" {
+    provide { std.sys.Host } {
+        let p = Printing {}
+        let _ = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"IDLE\",\"flag3\":1794703,\"ams\":{\"tray_now\":\"255\",\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"PLA Basic\",\"tray_color\":\"000000FF\"},{\"id\":\"3\",\"tray_type\":\"TPU-AMS\",\"tray_color\":\"000000FF\"}]}]}}}")
+        let ask: fn(str) -> Val = { s => read_json("{\"name\":\"A \\\"b\\\"\",\"file\":\"cache/A.3mf\",\"plate\":\"2\",\"spools\":[{\"id\":3,\"kind\":\"TPU-AMS\"}],\"slots\":[$s]}") }
+        let (line, no) = p.start(ask("3"))
+        assert no.is_empty() && line.contains("\"ams_mapping\":[-1,-1,3]") && line.contains("\"use_ams\":true") && line.contains("plate_2.gcode") && line.contains("file:///sdcard/cache/A.3mf") && !(read_json(line) is .None)
+        // Never with a filament that melts otherwise, a spool that is not there, or while it prints.
+        assert p.start(ask("0")).0.is_empty() && p.start(ask("1")).0.is_empty() && p.start(ask("-1")).0.is_empty() && p.start(ask("")).0.is_empty()
+        assert melts("PLA Basic") == melts("pla") && melts("PETG") != melts("PLA")
+        p.got.insert("gcode_state", text("RUNNING"))
+        assert p.start(ask("3")).0.is_empty()
+    }
+}
+
 test "the camera" {
+    let f0 = Filming {}
+    assert f0.asked("") && !f0.asked("film 20 /a b/c") && f0.every == 20 && f0.folder == "/a b/c" && !f0.asked("film") && f0.folder.is_empty()
     let h = camera_hello("bblp", "12345678")
     assert h.len() == 80 && h[0] == 0x40 && h[5] == 0x30 && h[16] == 'b' && h[48] == '1' && h[79] == 0
     let f: Vec<u8> = [6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd8, 1, 2, 0xff, 0xd9]

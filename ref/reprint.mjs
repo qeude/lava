@@ -1,0 +1,25 @@
+// Prints something again from the Bureau screen, films it, plays the film, fetches the film of a print of before, and looks after the card, against ref/bambu_sim.py. It takes two minutes.
+// The house holds a book of prints (tools/prints.py), one of them of 28 December 2026 at 12:46, which the films of the simulator show. Usage: node reprint.mjs BASE TOKEN SIM_DIR OUT
+import { chromium } from 'playwright-core'; import fs from 'node:fs';
+const [B, T, SIM, OUT] = process.argv.slice(2), heard = () => fs.readFileSync(SIM + '/log', 'utf8'), b = await chromium.launch({ channel: 'chrome' }), bad = []; let n = 0;
+const ok = (what, good) => { n++; if (!good) bad.push(what); console.log(good ? 'ok  ' : 'BAD ', what); };
+const c = await b.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, locale: 'fr-FR', timezoneId: 'Europe/Paris', serviceWorkers: 'block', colorScheme: 'dark' }), p = await c.newPage();
+p.on('pageerror', (e) => bad.push('page: ' + e.message)); await p.addInitScript(([B, T]) => localStorage.hassTokens = JSON.stringify({ access_token: T, token_type: 'Bearer', expires_in: 3600, expires: Date.now() + 3500e3, hassUrl: B, clientId: B + '/', refresh_token: 'x' }), [B, T]);
+await p.goto(B + '/lovelace/bureau'); await p.locator('maison-bureau h1').waitFor({ timeout: 20000 });
+const at = (s, o) => p.locator('maison-bureau ' + s, o), until = async (f, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end; await p.waitForTimeout(100)) if (await f()) return true; return false; }, shot = async (name) => { await p.waitForTimeout(600); await p.screenshot({ path: `${OUT}/${name}.png` }); };
+const film = at('[data-do=film]'); await film.scrollIntoViewIfNeeded(); ok('the card is weighed', await until(() => at('.more', { hasText: 'de la carte' }).count(), 9000)); await shot('videos');
+if (await film.getAttribute('aria-pressed') !== 'true') await film.tap(); ok('prints are filmed', await until(() => film.evaluate((e) => e.getAttribute('aria-pressed') === 'true')));
+ok('the films of before come', await until(() => at('.s-vid .note', { hasText: 'Récupération' }).count(), 9000)); await shot('coming');
+await at('[data-do=record]').tap(); ok("the printer's own films stop", await until(() => heard().includes('"ipcam_record_set", "control": "disable"')));
+const row = at('.past .row').filter({ hasNot: p.locator('.play') }).first(); await row.scrollIntoViewIfNeeded(); await row.tap(); ok('a print opens', await until(() => at('.slip').evaluate((d) => d.open))); await shot('slip');
+await at('.slip [data-do=again]').tap(); ok('its spool is found', await until(() => at('.picks button[aria-pressed=true]').count())); ok('the others are shut', await at('.picks button:disabled').count() > 0);
+ok('not before the plate is seen', await at('.slip [data-do=launch]').isDisabled()); ok('the camera shows the plate', await until(() => at('.slip img.eyeful').count(), 6000)); await at('[data-do=empty]').tap(); await shot('again');
+await at('.slip [data-do=launch]').tap(); ok('it is told at once', await at('h1', { hasText: /Envoi|Préparation/ }).waitFor({ timeout: 1000 }).then(() => true, () => false)); await shot('sent');
+ok('it begins', await at('h1', { hasText: 'Préparation' }).waitFor({ timeout: 8000 }).then(() => true, () => false)); console.log('    ', /"ams_mapping": \[[^\]]*\]/.exec(heard())?.[0]); await p.waitForTimeout(30000); await shot('filming');
+ok('it ends', await at('h1', { hasText: 'terminée' }).waitFor({ timeout: 90000 }).then(() => true, () => false));
+const first = at('.past .row').first(); ok('its film is made', await until(() => first.locator('.play').count(), 25000)); await first.scrollIntoViewIfNeeded(); await shot('filmed'); await first.tap();
+ok('and plays', await until(() => at('.slip video').evaluateAll((v) => v.length && v[0].readyState > 2 && v[0].videoWidth > 0 && v[0].currentTime > 0), 8000)); console.log('     film:', await at('.slip video').evaluate((v) => [v.duration, v.videoWidth, v.videoHeight])); await shot('film');
+await at('.slip .shut').tap(); ok('a print of before has its film', await until(async () => await at('.past .play').count() > 1, 40000)); await first.tap(); await at('[data-do=unfilm]').waitFor();
+await at('[data-do=unfilm]').tap(); ok('erasing waits for a second touch', await at('.slip video').count() === 1); if (!process.env.KEEP) { await at('[data-do=unfilm]').tap(); ok('the film is gone', await until(async () => !await first.locator('.play').count())); } else await at('.slip .shut').tap();
+const erase = at('[data-do=erase]'); await erase.scrollIntoViewIfNeeded(); await erase.tap(); await p.waitForTimeout(300); ok('nothing erased yet', await at('[data-do=erase]', { hasText: 'pour de bon' }).count()); if (!process.env.KEEP) { await erase.tap(); ok('the card is emptied', await until(async () => !await erase.count(), 15000)); }
+ok('nothing sticks out', await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); console.log(`${n - bad.length} of ${n}`, bad); await b.close(); process.exit(bad.length ? 1 : 0);

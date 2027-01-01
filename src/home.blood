@@ -457,8 +457,8 @@ const DEVICE_SERVICES: [(str, str); 13] = [
 ]
 fn serves(domain: str, service: str) -> bool { for d in DEVICE_SERVICES { if d.0 == domain { return d.1.contains(" $service ") } }; false }
 
-/// What touches the history or the backups is not for everyone.
-pub fn for_admins(domain: str) -> bool { domain == "recorder" || domain == "backup" }
+/// What touches the history or the backups, or starts a print, is not for everyone.
+pub fn for_admins(domain: str) -> bool { domain == "recorder" || domain == "backup" || domain == "bambu_lab" }
 
 pub fn Home.offers(h: Home, domain: str, service: str) -> bool {
     let name = "$domain.$service"
@@ -469,6 +469,7 @@ pub fn Home.offers(h: Home, domain: str, service: str) -> bool {
         "weather" => service == "get_forecasts",
         "backup" => service == "create_automatic",
         "button" => service == "press",
+        "bambu_lab" => among(service, ["print", "erase_video", "look_at_card", "erase_card"]),
         "logbook" => service == "log",
         "recorder" => service == "purge",
         "light" => among(service, ["turn_on", "turn_off", "toggle"]),
@@ -544,6 +545,11 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
                 let _ = h.request(domain, asked, .Dict(onward), context, user)
             } else { h.commands.push(Command { entity: id.clone(), service: if asked != "toggle" { asked.clone() } else if e.state == "on" || domain == "climate" && e.state != "off" { "turn_off" } else { "turn_on" }, data: v.clone(), context: context.clone(), user: user.clone() }) }
         }
+        return true
+    }
+    if domain == "bambu_lab" {
+        if !h.offers(domain, service) { return false }
+        for id in h.targets(data, target) { if h.entity(id) is .Some(e) { if e.platform == domain && !e.device.is_empty() { h.commands.push(Command { entity: id.clone(), service: service.clone(), data: from_json(data), context: context.clone(), user: user.clone() }) } } }
         return true
     }
     if domain == "recorder" && service == "purge" {

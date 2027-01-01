@@ -68,7 +68,7 @@ fn send_file(root: str, request: Request, path: str, keep: bool, mut out: std.by
 fn send_picture(file: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
     let body = std.sys.Fs.read_regular_bounded(file, MAX_PENDING) catch { _ => return missing(mut out) }
     if body.len() < 12 { return missing(mut out) }
-    let kind = match body.byte(0) { 0x89 => "image/png", 0x47 => "image/gif", 0x52 => "image/webp", _ => "image/jpeg" }
+    let kind = match body.byte(0) { 0x89 => "image/png", 0x47 => "image/gif", 0x52 => "image/webp", 0x00 => "video/mp4", _ => "image/jpeg" }
     answer(mut out, "200 OK", kind, "Cache-Control: max-age=3600\r\n", body)
 }
 
@@ -156,12 +156,12 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         } }
         return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
     }
-    // The book of prints, and with `of` the picture of one of them.
+    // The book of prints, and with `of` the picture, or the film, of one of them.
     if path == "/api/lava/prints" && get {
         let key = pair(request.query, "token") ?? ""
         if server.home.entity(server.printed) is .Some(e) { if !key.is_empty() && read_json(e.attrs.lookup("book") ?? "\"\"").show(server.home.zone) == "$path?token=$key" {
             let of = pair(request.query, "of") ?? ""
-            if !of.is_empty() { return if all_digits(of) { send_picture("${server.home.dir}/prints/$of.png", mut c.outbox) } else { missing(mut c.outbox) } }
+            if !of.is_empty() { return if all_digits(of) { send_picture("${server.home.dir}/prints/$of.${if pair(request.query, "video") is .Some(_) { "mp4" } else { "png" }}", mut c.outbox) } else { missing(mut c.outbox) } }
             let book = std.sys.Fs.read_regular_bounded("${server.home.dir}/prints.json", MAX_PENDING) catch { _ => std.bytes.Bytes.from_vec(std.bytes.of_str("{\"prints\":[]}")) }
             return answer(mut c.outbox, "200 OK", "application/json", "Cache-Control: no-store\r\n", book)
         } }
@@ -453,7 +453,7 @@ fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     server.minute = now / 60
 }
 
-fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>, looks: std.sync.Channel<u64>, views: std.sync.Channel<std.bytes.Bytes>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
+fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>, looks: std.sync.Channel<str>, views: std.sync.Channel<std.bytes.Bytes>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let tidied = seconds()
     while true {
@@ -480,7 +480,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             let name = p.name.clone()
             if !(pieces.try_send(move p) is .Ok(_)) { hand_out(mut server, mut poll, name) }
         }
-        if server.look { server.look = false; let _ = looks.try_send(0) }
+        if server.look { server.look = false; let _ = looks.try_send("") }
         for e in move std.mem.take(mut server.home.errands) { let _ = errands.try_send(move e) }
         server.home.run_due()
         server.home.think()
@@ -709,8 +709,12 @@ pub fn main() -> u8 needs { std.os.Libc } {
             defer std.sync.Channel.release(move drawn)
             let turns: std.sync.Channel<Turn> = std.sync.Channel.new(64)
             defer std.sync.Channel.release(move turns)
-            let looks: std.sync.Channel<u64> = std.sync.Channel.new(4)
+            let looks: std.sync.Channel<str> = std.sync.Channel.new(16)
             defer std.sync.Channel.release(move looks)
+            let fetchings: std.sync.Channel<Fetching> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move fetchings)
+            let fetched_well: std.sync.Channel<bool> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move fetched_well)
             let views: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.new(4)
             defer std.sync.Channel.release(move views)
             let bell = poll.waker(std.sys.Token { raw: BELL })?
@@ -747,7 +751,8 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
                 let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }
                 let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], orders[11], turns, reports, bell) }
-                let printer_book = fork { work_prints(gear.printer, dir, args[3], turns, reports, bell) }
+                let printer_book = fork { work_prints(gear.printer, dir, args[3], zone, fetchings, fetched_well, orders[12], turns, orders[11], looks, reports, bell) }
+                let printer_errands = fork { work_fetching(fetchings, fetched_well) }
                 let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
                 let module_hands = fork { work_modules(modules, dir, orders[12], reports, bell) }
                 let cover_ears = fork { hear_covers(passes, orders[6]) }
@@ -763,6 +768,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.sync.Channel.close(signs)
                 std.sync.Channel.close(pieces)
                 std.sync.Channel.close(looks)
+                std.sync.Channel.close(fetchings)
                 std.sync.Channel.close(turns)
                 std.tasks.Task.join_ok(move painter)
                 std.tasks.Task.join_ok(move herald)
@@ -782,6 +788,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.tasks.Task.join_ok(move matter_hands)
                 std.tasks.Task.join_ok(move printer_hands)
                 std.tasks.Task.join_ok(move printer_eye)
+                std.tasks.Task.join_ok(move printer_errands)
                 std.tasks.Task.join_ok(move printer_book)
                 std.tasks.Task.join_ok(move module_hands)
                 if !held { return 1 }
