@@ -436,7 +436,7 @@ pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>,
                             if role.is_empty() { continue }
                             let (line, no) = p.order(role, o)
                             // It takes the printer seconds to say that it prints: a second touch must not send the print twice.
-                            if role == "history" && !line.is_empty() { if p.sent != 0 && now < p.sent + 30 * SECONDS { line = ""; no = "a print was just sent" } else { p.sent = now } }
+                            if role == "history" && up && !line.is_empty() { if p.sent != 0 && now < p.sent + 30 * SECONDS { line = ""; no = "a print was just sent" } else { p.sent = now } }
                             if !line.is_empty() && up { child.write_all(mqtt_say("device/${set.serial}/request", line)) catch { _ => open = false } }
                             if !no.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: no }) }
                         },
