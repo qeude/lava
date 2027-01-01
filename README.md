@@ -18,6 +18,8 @@ or any maker of the devices below.
 ## What it does
 
 - Sign-in, dashboards, history, logbook, statistics, automations, scripts, blueprints and templates, as Home Assistant 2026.12.4 does.
+- A screen kept for some people (`visible` in the official editor) is not sent to the others, where Home Assistant only hides its tab. The entities it
+  shows stay readable through the API.
 - The official app: registration, sensors, location and notifications.
 - Apple Home, with the pairing the house already had.
 - Devices: Meross plugs, a Xiaomi fan, a Dreame vacuum, Sonos, a Freebox, Velux shutters, an Ember mug, a Govee thermometer, a Midea air
