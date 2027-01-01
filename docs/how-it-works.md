@@ -45,8 +45,11 @@ The app and the interface speak to Home Assistant by a protocol, with the same n
 | What | How |
 |---|---|
 | Passwords | kept as a slow hash only |
+| Sign-in | a minute of rest after 5 wrong passwords from one address, or 10 for one name. Addresses that never signed in share 30 checks each minute. An address that signed in to an account is held up only by its own mistakes |
+| Places | 256 connections, 64 for one address and 192 for a proxy. When all are taken, the address that holds the most without having signed in loses its quietest one |
+| Covers of a Sonos speaker | fetched from the speaker or from the internet, never from another address of the house, and kept only if they are JPEG, PNG, GIF or WebP |
 | Keys of the devices | in the folder of the house, never in the log, and given to other programs on their standard input |
 | Secure connections to the outside | made by `openssl` and `curl`, since Blood's own code for this has not been audited |
-| What the network sends | read with limits. A request that fails gets an error, and does not stop the server. `ref/hostile.sh` tries it on each change |
+| What the network sends | read with limits. A request that fails gets an error, and does not stop the server. `ref/hostile.sh` and `ref/net_test.py` try it on each change |
 
 Lava speaks plain HTTP. Somebody who listens to your network can read what you send: use a network you trust, or a private one such as Tailscale. A module runs as the same user as Lava and can read the whole house: install only those you trust.

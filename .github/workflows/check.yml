@@ -59,6 +59,7 @@ jobs:
       - run: docker build -t lava .
       - run: docker build --target files -o build .
       - run: tools/image-test.sh lava
+      - run: python3 ref/net_test.py
       - run: ref/hostile.sh
   # The one check that main requires.
   ok:

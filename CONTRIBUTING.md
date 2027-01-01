@@ -25,8 +25,9 @@ Then run it: `build/lava new data`, `build/lava user data Me me`, `build/lava se
 | `blood check && blood test` | types, and the unit tests |
 | `python3 ref/modules_test.py` | modules, on a fresh server |
 | `python3 ref/kit_test.py` | the kit of the modules in Blood, `lava module`, and modules added and removed while Lava runs |
+| `python3 ref/net_test.py` | the sign-in, the Apple bridge, the covers and the connections against somebody of the network, on a fresh server |
 | `ref/hostile.sh` | what no honest client would send; needs the interface |
-| `docker build --target test .` | the first three, as GitHub does |
+| `docker build --target test .` | all but `ref/hostile.sh`, as GitHub does |
 
 The other scripts of `ref/` compare Lava with a Home Assistant or a simulated device. Each says at its top what it needs. Some stop every `lava` that runs on the machine.
 
