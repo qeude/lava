@@ -126,17 +126,73 @@ fn Home.grant(mut h: Home, user: str, refresh: str) -> str needs { std.sys.Clock
     let old: Vec<str> = []
     h.access.for_each({ k, a => if a.until < now { old.push(k.clone()) } })
     for k in old { let _ = h.access.remove(k) }
+    h.end_expired()
     let token = random_hex(32)
     h.access.insert(token.clone(), Access { user: user.clone(), refresh: refresh.clone(), until: now + 1800 })
     token
 }
 
-/// The user an access token belongs to.
-pub fn Home.user_of(h: Home, token: str) -> Option<User> needs { std.sys.Clock } { match h.holder(token) { .Some(x) => .Some(x.0), .None => .None } }
+/// How long a sign-in that nobody uses is good for: 90 days, as in Home Assistant.
+pub const UNUSED: i64 = 7776000000000000
+/// The sign-ins one account may have at a time.
+const MOST_SIGNED: u64 = 200
 
-/// The user an access token belongs to, and the refresh token it came from.
-pub fn Home.holder(h: Home, token: str) -> Option<(User, str)> needs { std.sys.Clock } {
-    let .Some(a) = h.access.get_view(token) else { return h.signed_for(token) }
+fn Refresh.sort(r: Refresh) -> str { if r.token.is_empty() { "long_lived_access_token" } else { "normal" } }
+
+/// What its owner is told of a sign-in. `current`: the id of the one that asks.
+fn Refresh.told(r: Refresh, current: str) -> str {
+    let lasting = r.token.is_empty()
+    let maybe: fn(str) -> str = { s => if s.is_empty() { "null" } else { quote(s) } }
+    let name = if lasting && r.name.is_empty() { r.client.clone() } else { r.name.clone() }
+    "{\"auth_provider_type\":${if lasting { "null" } else { "\"homeassistant\"" }},\"client_icon\":null,\"client_id\":${if lasting { "null" } else { maybe(r.client) }},\"client_name\":${maybe(name)},\"created_at\":\"${iso(r.created)}\",\"expire_at\":${if r.until == 0 { "null" } else { quote(iso(r.until)) }},\"id\":${quote(r.id)},\"is_current\":${r.id == current},\"last_used_at\":${if r.used == 0 { "null" } else { quote(iso(r.used)) }},\"last_used_ip\":${maybe(r.from)},\"type\":\"${r.sort()}\"}"
+}
+
+/// An address as it is written; one that came as a number is made readable.
+fn written_address(s: str) -> str {
+    // Of IPv6, the first half: see `caller`.
+    if s.ends_with("/64") {
+        let hi = std.num.parse_u64(s[..s.len() - 3]) catch { _ => return cut(s, 64) }
+        let b: Vec<u8> = []
+        for i in 0..8u64 { b.push((hi >> (56 - 8 * i) & 255).to_u8()) }
+        let h = std.enc.hex_str(b)
+        return "${h[..4]}:${h[4..8]}:${h[8..12]}:${h[12..]}::/64"
+    }
+    let n = std.num.parse_u64(s) catch { _ => return cut(s, 64) }
+    "${n >> 24 & 255}.${n >> 16 & 255}.${n >> 8 & 255}.${n & 255}"
+}
+
+/// Notes that a sign-in serves. One that is made to last serves at every request: an hour is near enough.
+fn Home.served(mut h: Home, id: str, from: str, slack: i64) needs { std.sys.Clock } {
+    let .Some(i) = h.saved.refresh.find_index({ r => r.id == id }) else { return }
+    let now = wall()
+    if now - h.saved.refresh[i].used < slack { return }
+    h.saved.refresh[i].used = now
+    h.saved.refresh[i].from = written_address(from)
+    if h.saved.refresh[i].until != 0 { h.saved.refresh[i].until = now + UNUSED }
+    h.touch()
+}
+
+/// Ends what nobody used for long.
+pub fn Home.end_expired(mut h: Home) needs { std.sys.Clock } {
+    let now = wall()
+    let over: Vec<str> = []
+    for r in h.saved.refresh { if r.until != 0 && r.until < now { over.push(r.id.clone()) } }
+    for id in over { h.end_session(id) }
+}
+
+/// Gives an id to the sign-ins of before they had one.
+pub fn Saved.number_sessions(mut s: Saved) needs { std.sys.Random } { for i in 0..s.refresh.len() { if s.refresh[i].id.is_empty() { s.refresh[i].id = random_hex(16) } } }
+
+/// The user an access token belongs to. `from`: who holds it out.
+pub fn Home.user_of(mut h: Home, token: str, from: str) -> Option<User> needs { std.sys.Clock } { match h.holder(token, from) { .Some(x) => .Some(x.0), .None => .None } }
+
+/// The user an access token belongs to, and the id of the refresh token it came from.
+pub fn Home.holder(mut h: Home, token: str, from: str) -> Option<(User, str)> needs { std.sys.Clock } {
+    let .Some(a) = h.access.lookup(token) else {
+        let found = h.signed_for(token)
+        if found is .Some(x) { h.served(x.1, from, 3600000000000) }
+        return found
+    }
     if a.until < seconds() { return .None }
     for u in h.saved.users { if u.id == a.user { return .Some((u.clone(), a.refresh.clone())) } }
     .None
@@ -154,21 +210,24 @@ fn Home.signed_for(h: Home, token: str) -> Option<(User, str)> needs { std.sys.C
         let said = read_json(std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) catch { _ => return .None }))
         let head = read_json(std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad) catch { _ => return .None }))
         if word_at(head, "alg") != "HS256" || word_at(said, "iss") != r.id || ((said.member("exp") ?? .None).number() ?? 0.0) < (wall() / 1000000000).to_f64() { return .None }
-        for u in h.saved.users { if u.id == r.user { return .Some((u.clone(), r.token.clone())) } }
+        for u in h.saved.users { if u.id == r.user { return .Some((u.clone(), r.id.clone())) } }
     }
     .None
 }
 
 /// Forgets a refresh token, and closes what was opened with it.
 pub fn Home.revoke(mut h: Home, token: str) needs { std.sys.Clock } {
-    let before = h.saved.refresh.len()
     if token.is_empty() { return }
-    h.saved.refresh.retain({ r => r.token != token })
-    if h.saved.refresh.len() == before { return }
+    if h.saved.refresh.find_index({ r => r.token == token }) is .Some(i) { let id = h.saved.refresh[i].id.clone(); h.end_session(id) }
+}
+
+/// The same, by its id.
+pub fn Home.end_session(mut h: Home, id: str) needs { std.sys.Clock } {
+    h.saved.refresh.retain({ r => r.id != id })
     let dead: Vec<str> = []
-    h.access.for_each({ k, a => if a.refresh == token { dead.push(k.clone()) } })
+    h.access.for_each({ k, a => if a.refresh == id { dead.push(k.clone()) } })
     for k in dead { let _ = h.access.remove(k) }
-    h.revoked.push(token.clone())
+    h.revoked.push(id.clone())
     h.touch()
 }
 
@@ -187,18 +246,30 @@ pub fn Home.token(mut h: Home, request: Request, from: str, mut out: std.bytes.B
             if c.challenge.is_empty() != verifier.is_empty() { return refuse(mut out, "invalid_request") }
             if !c.challenge.is_empty() && !verifies(verifier, c.challenge) { return refuse(mut out, "invalid_grant") }
             let refresh = random_hex(64)
-            h.saved.refresh.push(Refresh { token: refresh.clone(), client, user: c.user.clone() })
-            h.touch()
-            let access = h.grant(c.user, refresh)
+            let mine = h.saved.refresh.filter { r => r.user == c.user && !r.token.is_empty() }
+            if mine.len() >= MOST_SIGNED {
+                // The one that served least lately makes room.
+                let least = mine[0].clone()
+                for r in mine { if std.num.max(r.used, r.created) < std.num.max(least.used, least.created) { least = r.clone() } }
+                h.end_session(least.id)
+            }
+            let id = random_hex(16)
+            let now = wall()
+            h.saved.refresh.push(Refresh { token: refresh.clone(), client, user: c.user.clone(), id: id.clone(), created: now, until: now + UNUSED })
+            h.served(id, from, 0)
+            let access = h.grant(c.user, id)
             json(mut out, "200 OK", "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"refresh_token\":\"$refresh\",\"expires_in\":1800,\"ha_auth_provider\":\"homeassistant\"}")
         },
         "refresh_token" => {
             let token = form(request, "refresh_token") ?? ""
             let user: str = ""
-            for r in h.saved.refresh { if !token.is_empty() && same(r.token, token) && (client.is_empty() || r.client == client) { user = r.user.clone() } }
+            let id: str = ""
+            h.end_expired()
+            for r in h.saved.refresh { if !token.is_empty() && same(r.token, token) && (client.is_empty() || r.client == client) { user = r.user.clone(); id = r.id.clone() } }
             if user.is_empty() { return refuse(mut out, "invalid_grant") }
             h.befriend(from, user)
-            let access = h.grant(user, token)
+            h.served(id, from, 0)
+            let access = h.grant(user, id)
             json(mut out, "200 OK", "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"expires_in\":1800}")
         },
         _ => refuse(mut out, "unsupported_grant_type"),

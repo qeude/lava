@@ -1,0 +1,35 @@
+/// The time of the one thread, shared among the accounts. What one of them asks takes at most a moment at a time, so that the others are answered
+/// in between, and in the long run a part of the machine. Nothing is refused: a question over the share stays unread until its turn.
+namespace lava
+
+/// What an account may still take, in nanoseconds; below zero when its last question took more. `spent`: what it took in this turn of the loop.
+pub struct Share { left: i64, at: i64, turn: u64, spent: i64 }
+
+/// What an account that asked nothing for a while may take: many times what the whole interface needs when it opens.
+const SHARE: i64 = 3000000000
+/// What it gets back: a second for each of these.
+const SLOWER: i64 = 4
+/// What it may take before the others get their turn.
+const MOMENT: i64 = 50000000
+
+fn Home.share(h: Home, user: str) -> Share needs { std.sys.Clock } {
+    let now = std.sys.Clock.now().to_i64()
+    let s = h.shares.lookup(user) ?? Share { left: SHARE, at: now, turn: h.turn, spent: 0 }
+    Share { left: std.num.min(SHARE, s.left + (now - s.at) / SLOWER), at: now, turn: h.turn, spent: if s.turn == h.turn { s.spent } else { 0 } }
+}
+
+/// How long what `user` asks must wait, in nanoseconds: 0 when it is its turn. A connection of nobody yet does not wait.
+pub fn Home.wait_of(h: Home, user: str) -> i64 needs { std.sys.Clock } {
+    if user.is_empty() { return 0 }
+    let s = h.share(user)
+    if s.left <= 0 { std.num.clamp(0 - s.left * SLOWER, 1000000, 1000000000) } else if s.spent >= MOMENT { 1 } else { 0 }
+}
+
+/// Counts what was done for `user` since `began`.
+pub fn Home.took(mut h: Home, user: str, began: u64) needs { std.sys.Clock } {
+    if user.is_empty() { return }
+    let s = h.share(user)
+    let much = (std.sys.Clock.now() - began).to_i64()
+    // One question that was very long does not shut its account out for more than a moment.
+    h.shares.insert(user.clone(), Share { left: std.num.max(s.left - much, -5 * SHARE), at: s.at, turn: s.turn, spent: s.spent + much })
+}

@@ -111,6 +111,14 @@ fn run_tool(argv: Vec<str>, input: str, move out: std.sys.Stream) -> Option<str>
     } catch { _ => .None }
 }
 
+/// A file of the archive `file`; none when it is not there, or is longer than `most` bytes: a small archive may hold an endless one.
+fn unpacked(file: str, name: str, most: u64, move out: std.sys.Stream) -> Option<str> needs { std.sys.Process } {
+    run_tool(["bash", "-c", "set -o pipefail; unzip -p -- \"$$1\" \"$$2\" | { head -c \"$$3\"; [ $$(head -c 1 | wc -c) = 0 ]; }", "unpack", file.clone(), name.clone(), "$most"], "", move out)
+}
+
+/// The settings and the small picture of a print are a few KB, its model without its shapes too.
+const MOST_UNPACKED: u64 = 8388608
+
 /// Runs curl, which may take minutes, and drops it when Lava stops: `turns` is closed then.
 fn fetched(argv: Vec<str>, input: str, turns: std.sync.Channel<Turn>) -> bool needs { std.sys.Process, std.sys.Clock } {
     try {
@@ -138,14 +146,14 @@ fn Printer.look_up(set: Printer, mut p: Print, dir: str, trust: str, turns: std.
         // The access code goes through its input: every user of the machine can read the arguments.
         let argv: Vec<str> = ["curl", "-sS", "-f", "-m", "300", "--connect-timeout", "10", "--max-filesize", "200000000", "-K", "-", "--cacert", trust.clone(), "--connect-to", "${set.serial}:990:${set.host}:990", "-o", file.clone(), "ftps://${set.serial}/$place"]
         if !fetched(argv, "user = ${quote("bblp:${set.code}")}\n", turns) { if turns.is_closed() { return false }; continue }
-        let .Some(doc) = run_tool(["unzip", "-p", file.clone(), "Metadata/slice_info.config"], "", .Capture) else { continue }
+        let .Some(doc) = unpacked(file, "Metadata/slice_info.config", MOST_UNPACKED, .Capture) else { continue }
         let plate = p.learn(doc)
         p.plate = plate.clone()
         p.file = place.replace(name, p.name)
         // A model of MakerWorld goes by its settings, "0.2mm layer, 2 walls, 15% infill".
-        if p.name.contains("mm layer") && run_tool(["unzip", "-p", file.clone(), "3D/3dmodel.model"], "", .Capture) is .Some(model) { p.title = title_of(model) }
+        if p.name.contains("mm layer") && unpacked(file, "3D/3dmodel.model", MOST_UNPACKED, .Capture) is .Some(model) { p.title = title_of(model) }
         let picture = "$dir/prints/${p.began}.png"
-        let drawn = run_tool(["unzip", "-p", file.clone(), "Metadata/plate_${plate}_small.png"], "", .File { path: picture.clone() })
+        let drawn = unpacked(file, "Metadata/plate_${plate}_small.png", MOST_UNPACKED, .File { path: picture.clone() })
         p.picture = drawn is .Some(_)
         if drawn is .None { std.sys.Fs.remove(picture) catch { _ => () } }
         return true
@@ -507,4 +515,19 @@ test "what the slicer wrote" {
     assert p.grams == 15.91 && p.planned == 54 && p.spools == [Reel { kind: "TPU-AMS", color: "#000000", id: 1 }, Reel { kind: "PLA", color: "#FFFFFF", id: 2 }]
     assert p.learn("<html>") == "1"
     assert title_of("<metadata name=\"Title\">Tom &amp;amp; Jerry </metadata>") == "Tom & Jerry" && title_of("<model>") == ""
+}
+
+test "a file of an archive, unless it is endless" {
+    provide { std.sys.Host } {
+        let dir = "build/unpacking"
+        std.sys.Fs.make_dir_all(dir)?
+        let made = run_tool(["python3", "-I", "-c", "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); z.writestr('a/small','x'*1000); z.writestr('a/long','x'*50000000); z.close()", "$dir/a.3mf"], "", .Null)
+        if made is .None || run_tool(["unzip", "-v"], "", .Null) is .None { std.sys.Stdio.eprintln("skipped: needs python3 and unzip"); return }
+        assert (unpacked("$dir/a.3mf", "a/small", 1000, .Capture) ?? "").len() == 1000
+        assert unpacked("$dir/a.3mf", "a/small", 999, .Capture) is .None
+        assert unpacked("$dir/a.3mf", "a/long", MOST_UNPACKED, .Capture) is .None
+        assert unpacked("$dir/a.3mf", "a/none", 1000, .Capture) is .None
+        let _ = unpacked("$dir/a.3mf", "a/long", 5000, .File { path: "$dir/out" })
+        assert std.sys.Fs.stat("$dir/out")?.len <= 5000
+    }
 }

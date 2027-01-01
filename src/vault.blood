@@ -128,7 +128,10 @@ fn Vault.keep(v: Vault, dir: str, tools: str, zone: time.TimeZone, language: str
     let size: f64 = 0.0
     if v.password.is_empty() { wrong = "there is no password for the backups" }
     else if run_program(["bash", "$tools/backup.sh", dir.clone(), "$folder/$name"], v.password) is .Some(s) {
-        size = parse_float(s.trim()) ?? 0.0
+        // The script gives its size and its path: its name has a mark that only the password makes.
+        size = parse_float(s.trim().split(" ")[0]) ?? 0.0
+        let path = s.trim().split("/")
+        name = path[path.len() - 1].clone()
         let old: Vec<str> = []
         for e in std.sys.Fs.list(folder) ?? [] { if e.name.starts_with("Lava_") && e.name.ends_with(".tar.gz.enc") { old.push(e.name.clone()) } }
         old.sort()

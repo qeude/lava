@@ -4,9 +4,10 @@ namespace lava
 @derive(std.Json)
 pub struct User { id: str, name: str, username: str, salt: str, hash: str, rounds: u64, admin: bool = true, picture: str = "", unseen: bool = false }
 
-/// `id` and `key`: the access tokens Home Assistant signed for it are still good. A token meant to last has no `token` of its own.
+/// What one sign-in left. `key`: the access tokens Home Assistant signed for it are still good. A token meant to last has no `token` of its own, and `name` or `client` says whose it is.
+/// `created`, `used`: ns since 1970, 0 when it was before they were kept. `until`: when it ends if nobody uses it, 0 for never.
 @derive(std.Json)
-pub struct Refresh { token: str, client: str, user: str, id: str = "", key: str = "" }
+pub struct Refresh { token: str, client: str, user: str, id: str = "", key: str = "", name: str = "", created: i64 = 0, used: i64 = 0, from: str = "", until: i64 = 0 }
 
 @derive(std.Json)
 pub struct Sensor { unique: str, entity: str, off: bool = false }
@@ -101,7 +102,7 @@ pub struct Home {
     checked: u64 = 0, checking: u64 = 0,  // the passwords checked for strangers in the minute that began at `checking`
     friends: Vec<(str, str)> = [],        // the addresses that signed in, with the user they signed in
     proxies: Vec<u32> = [],               // the addresses whose X-Forwarded-For is believed
-    revoked: Vec<str> = [],     // refresh tokens whose connections must close
+    revoked: Vec<str> = [],     // the ids of the refresh tokens whose connections must close
     recipes: Vec<Recipe> = [],          // automations and scripts
     doing: Vec<Doing> = [],             // their runs
     happenings: Vec<Happening> = [], count: u64 = 0, minute: i64 = 0,
@@ -114,10 +115,16 @@ pub struct Home {
     weather: str = "", outlooks: Vec<Outlook> = [], weather_due: i64 = 0, weather_hour: i64 = 0,
     readings: Vec<Reading> = [], reading_due: Map<str, i64> = Map.new(), browse_due: i64 = 0,
     sky_due: i64 = 0,                   // when to look at the sun again
+    modules: Vec<str> = [],             // their names
     matter: bool = false,               // there is a Matter server
     complaints: Vec<str> = [],          // what the log must say
+    purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
+    shares: Map<str, Share> = Map.new(), turn: u64 = 0,   // the time each account may take, and the number of this turn of the loop
+    speaking: str = "",                 // the owner of the phone that is being listened to
+    pages: Map<str, Pages> = Map.new(),   // what each account may still have written in the history
+    voices: Map<str, Voice> = Map.new(),  // what each account had the log say lately
     // The history: what is not written yet, and how far its upkeep got.
-    recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0,
+    recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0, muffled: u64 = 0,
     origins: Vec<Line> = [],            // the first line of each recent context
     dirty: u64,     // when unsaved changes appeared, 0 when there are none
 }
@@ -178,6 +185,33 @@ pub fn slug(name: str) -> str {
         out.push(plain)
     }
     if out.is_empty() { "unknown" } else { out }
+}
+
+/// The first `most` bytes of `s` at most, without cutting a letter.
+pub fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let n = most
+    while n > 0 && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    s[..n].clone()
+}
+
+/// What the log says, on one line whoever wrote it, and not for ever.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let said = cut(s, 1024)
+    for i in 0..said.len() {
+        let b = said.byte(i)
+        // Also the second half of the controls of Latin-1, and the line and paragraph separators of Unicode.
+        let wide: u64 = if b == 0xc2 && i + 1 < said.len() && said.byte(i + 1) < 0xa0 { 2 } else if b == 0xe2 && i + 2 < said.len() && said.byte(i + 1) == 0x80 && (said.byte(i + 2) == 0xa8 || said.byte(i + 2) == 0xa9) { 3 } else { 1 }
+        if b >= 32 && b != 127 && wide == 1 || i < from { continue }
+        out.push(said[from..i])
+        out.push(match b { 10 => "\\n", 13 => "\\r", 9 => "\\t", _ => "?" })
+        from = i + wide
+    }
+    out.push(said[from..])
+    if said.len() < s.len() { out.push("...") }
+    out
 }
 
 /// A JSON object from names and values already in JSON.
@@ -252,6 +286,8 @@ pub fn Home.add(mut h: Home, id: str, name: str, platform: str, device: str, sta
         attrs.for_each({ k, v => if h.saved.entities[i].attrs.lookup(k) is .None { h.saved.entities[i].attrs.insert(k.clone(), v.clone()) } })
         return
     }
+    // One that is already there stays, whatever its name: this is for those that come.
+    if !looks_like_entity(id) { h.complain(id, "is not the id of an entity: it is made of a-z, 0-9 and _, as in light.desk"); return }
     let now = wall()
     h.index.insert(id.clone(), h.saved.entities.len())
     let e = Entity { id: id.clone(), name: name.clone(), platform: platform.clone(), device: device.clone(), state: state.clone(), attrs, changed: now, updated: now, context: context_id(), by: "" }
@@ -363,11 +399,13 @@ pub fn notice_json(n: Notice) -> str {
 }
 
 pub fn Home.notify(mut h: Home, id: str, title: str, message: str) needs { std.sys.Clock, std.sys.Random } {
-    let n = Notice { id: if id.is_empty() { random_hex(16) } else { id.clone() }, title: title.clone(), message: message.clone(), at: wall() }
+    let n = Notice { id: if id.is_empty() { random_hex(16) } else { id.clone() }, title: cut(title, 1024), message: cut(message, 32768), at: wall() }
     let known = false
     for i in 0..h.notices.len() { if h.notices[i].id == n.id { h.notices[i] = Notice { id: n.id.clone(), title: n.title.clone(), message: n.message.clone(), at: n.at }; known = true } }
     h.news.push(.Notices { kind: if known { "updated" } else { "added" }, body: "{${quote(n.id)}:${notice_json(n)}}" })
-    if !known { h.notices.push(move n) }
+    if known { return }
+    if h.notices.len() >= 200 { let oldest = h.notices[0].id.clone(); h.dismiss(oldest) }
+    h.notices.push(move n)
 }
 
 pub fn Home.dismiss(mut h: Home, id: str) {
@@ -429,17 +467,22 @@ pub fn Home.run_due(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
 
 // ---- services ----
 
-/// The entities a call names, in `target` or in its data, by themselves or by their device.
+fn once(mut out: Vec<str>, mut seen: Map<str, bool>, s: str) { if !seen.contains(s) { seen.insert(s.clone(), true); out.push(s.clone()) } }
+
+/// The entities a call names, in `target` or in its data, by themselves or by their device; each once.
 fn Home.targets(h: Home, data: std.json.Value, target: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
     for v in [data.get_view("entity_id"), target.get_view("entity_id")] {
         let .Some(x) = v else { continue }
-        if x.as_str() is .Some(s) { for p in s.split(",") { out.push(p.trim()) } }
-        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { out.push(s) } } }
+        if x.as_str() is .Some(s) { for p in s.split(",") { once(mut out, mut seen, p.trim()) } }
+        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { once(mut out, mut seen, s) } } }
     }
     for v in [data.get_view("device_id"), target.get_view("device_id")] {
         let .Some(x) = v else { continue }
-        for d in as_list(.Some(from_json(x))) { for e in h.saved.entities { if !e.device.is_empty() && equals(d, text(e.device)) { out.push(e.id.clone()) } } }
+        let devices: Map<str, bool> = Map.new()
+        for d in as_list(.Some(from_json(x))) { if d is .Text(s) { devices.insert(s.clone(), true) } }
+        for e in h.saved.entities { if !e.device.is_empty() && devices.contains(e.device) { once(mut out, mut seen, e.id) } }
     }
     out
 }
@@ -574,7 +617,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
     }
     if domain == "logbook" && service == "log" {
         let about: Vec<Member> = []
-        for m in as_members(.Some(from_json(data))) { if !(m.value is .None) { put(mut about, m.key, if m.key == "message" { .Text(m.value.show(h.zone)) } else { m.value.clone() }) } }
+        for m in as_members(.Some(from_json(data))) { if !(m.value is .None) { about.push(Member { key: m.key.clone(), value: if m.key == "message" { .Text(m.value.show(h.zone)) } else { m.value.clone() } }) } }
         h.fire_as("logbook_entry", Val.Dict(about).json(h.zone), context, user)
         return true
     }
@@ -591,7 +634,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
                     let own: Vec<Member> = [Member { key: "context", value: context_val(context, user) }, Member { key: "trigger", value: .Dict([Member { key: "platform", value: .None }]) }]
                     let given = if direct { from_json(data) } else { from_json(data).member("variables") ?? .None }
                     for m in h.recipes[i].variables { put(mut own, m.key, h.fill(m.value, own, wall()) catch { BadTemplate { .. } => .None }) }
-                    for m in as_members(.Some(given)) { put(mut own, m.key, m.value.clone()) }
+                    put_each(mut own, as_members(.Some(given)))
                     h.start(i, own, context, user, "", wall())
                 } else if domain == "automation" {
                     h.set(id, if service == "turn_on" || (service == "toggle" && !on) { "on" } else { "off" }, Map.new(), context, user)

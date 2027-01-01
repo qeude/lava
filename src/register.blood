@@ -70,6 +70,7 @@ pub fn Home.related(h: Home, kind: str, id: str) -> str needs { std.sys.Fs } {
 /// Changes the name, the icon, the room, the labels or the visibility of an entity. The answer is its new entry; or why not.
 pub fn Home.amend(mut h: Home, entity: str, v: std.json.Value) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(e) = h.entity(entity) else { return .Err("Entity not found") }
+    if !names_file(entity) { return .Err("Invalid entity ID") }
     // These would change what the drivers and the automations know it by.
     let new_id = text_at(v, "new_entity_id")
     if !new_id.is_empty() && new_id != entity { return .Err(h.says("Lava does not change the id of an entity", "Lava ne change pas l'identifiant d'une entité")) }

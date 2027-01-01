@@ -101,3 +101,97 @@ test "a template can't grow without end" {
         assert equals(h.value("{{ [1, 2, 3] | join(', ') ~ '!' }}", [], false)?, .Text("1, 2, 3!"))
     }
 }
+
+/// Every name a template may use, with nothing, with names only, with things of the wrong kind and with numbers at the edge. An argument that was not there once ended the server.
+test "no function, filter or test stops the server" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[{\"entity_id\":\"light.a\",\"state\":\"on\",\"attributes\":{\"friendly_name\":\"é\",\"n\":1}}]")?)?
+        let things = ["", "none", "zz", "true", "0", "-1", "9223372036854775807", "-9223372036854775807 - 1", "1e308", "1e308 * 10", "1e308 * 10 - 1e308 * 10", "-1e-320", "'é'", "''", "'[1, 2]'", "'light.a'", "'9999-12-31'", "[]", "[1, 'a', none]", "(1,)", "{}", "{'a': [1]}", "now()", "now().date()", "now().date() - timedelta(days=79000)", "timedelta(days=80000)", "timedelta(days=-80000)", "states", "states.light", "states.light.a", "namespace(a=1)"]
+        let words = ["value", "entity_id", "default", "attribute", "time_str", "state", "name", "days", "precision", "filter", "amount", "find", "replace", "start", "reverse", "date_format"]
+        let calls: Vec<str> = []
+        let named: Vec<(str, str)> = []
+        for f in FUNCTIONS { named.push((f.clone(), "f")) }
+        for f in SHARED { named.push((f.clone(), "f")); named.push((f.clone(), "|")) }
+        for f in FILTERS { named.push((f.clone(), "|")) }
+        for f in TESTS { named.push((f.clone(), "is")) }
+        for n in named {
+            let name = n.0.clone()
+            for a in things {
+                if n.1 == "f" { calls.push("$name($a)") } else if n.1 == "|" { calls.push("($a) | $name") } else { calls.push("($a) is $name") }
+                if a.is_empty() { continue }
+                for b in things {
+                    if b.is_empty() { continue }
+                    if n.1 == "f" { calls.push("$name($a, $b)"); calls.push("$name($a, $b, $a)") } else if n.1 == "|" { calls.push("($a) | $name($b)"); calls.push("($a) | $name($b, $a)"); calls.push("[$a] | map('$name', $b) | list") } else { calls.push("($a) is $name($b)"); calls.push("[$a] | select('$name', $b) | list") }
+                }
+                for w in words { calls.push(if n.1 == "f" { "$name($w=$a)" } else if n.1 == "|" { "($a) | $name($w=$a)" } else { "($a) is $name($w=$a)" }) }
+            }
+        }
+        for a in things { if !a.is_empty() { for b in things { if !b.is_empty() { for op in ["+", "-", "*", "/", "//", "%", "**", "~", "<", "in"] { calls.push("($a) $op ($b)") }; calls.push("($a)[$b]") } } } }
+        for m in ["lower", "strip", "startswith", "replace", "split", "join", "count", "find", "index", "get", "items", "strftime", "timestamp", "isoformat", "date", "weekday", "total_seconds", "year", "days"] { for a in things { if !a.is_empty() { calls.push("($a).$m"); for b in things { calls.push("($a).$m($b)") } } } }
+        for c in calls { let _ = h.render("{{ $c }}", [], false) catch { BadTemplate { .. } => "" } }
+        assert calls.len() > 100000
+        for (source, why) in [("{{ min() }}", "'value'"), ("{{ is_state() }}", "'entity_id'"), ("{{ today_at(time_str='x') }}", "could not convert 'x'")] { match try h.render(source, [], false) { .Ok(_) => { assert false }, .Err(e) => { assert e.why.contains(why) } } }
+        assert h.render("{{ float(value='1') }} {{ is_state(entity_id='light.a', state='on') }} {{ states(entity_id='light.a') }}", [], false)? == "1.0 True on"
+        assert h.render("{{ (now().date() - (now().date() - timedelta(days=2))).days }}", [], false)? == "2"
+    }
+}
+
+/// One thread answers everybody: whatever a template asks, the others wait only a moment.
+test "no template holds the house" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let grow = "{% set ns = namespace(x=[]) %}{% for i in range(30000) %}"
+        for source in [
+            "$grow{% set ns.x = ns.x + ['a' * 200000] %}{% endfor %}", "{% set a = [1] * 1000 %}{% set b = [a] * 100000 %}{% set c = [b] * 1000 %}", "$grow{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x }}",
+            "{% for i in range(100000) %}{{ ('a' * 260000)[1] }}{% endfor %}", "{% for i in range(100000) %}{% set x = ('a' * 260000) | title %}{% endfor %}", "{% for i in range(100000) %}{% set x = 'a' is match('[a-z]{1,40}x' ~ i) %}{% endfor %}",
+            "{{ range(100000) | map('default', range(1000) | list) | list | length }}", "{{ range(100000) | select('in', range(100000) | list) | list | length }}", "{{ ([range(1000) | list] * 100) | sum(start=[]) | length }}",
+            "{% macro m(x) %}${"{{ 1 }}".repeat(5000)}{% endmacro %}{% for i in range(100000) %}{% set x = m(1) %}{% endfor %}", "{% set v = range(1000) | list %}{% for i in v %}{% for j in v %}{{ v[j] }}{% endfor %}{% endfor %}",
+            "{% for i in range(100000) %}{% set x = now().strftime('%A' * 80000) %}{% endfor %}", "{% for i in range(100000) %}{% set x = ('a' * 260000) is search('(a|b)*c') %}{% endfor %}", "{% for i in range(100000) %}{% set x = ('ab' * 130000) | regex_findall('a[ab]{0,90}c|b') %}{% endfor %}", "{{ ('ab' * 130000) | regex_findall('a[ab]*c|b') }}", "{% for i in range(100000) %}{% set x = ('éa' * 50000) is search('(a|b|é)*?(aé){3,9}c$') %}{% endfor %}", "{% set d = 'x' * 200000 %}{% for i in range(100000) %}{% set x = d | slugify %}{% endfor %}", "{% for a in range(100000) %}{% for b in range(100000) %}{% endfor %}{% endfor %}",
+            "{% for i in range(100000) %}{% set x = ('ab ' * 80000) | regex_replace('b', 'c') %}{% endfor %}", "{% for i in range(100000) %}{% set x = '${"[1,".repeat(100)}1${"]".repeat(100)}' | from_json %}{% endfor %}", "{% for i in range(100000) %}{% set x = ('1,' * 80000).split(',') %}{% endfor %}",
+        ] {
+            let began = std.sys.Clock.now()
+            assert (try h.value(source, [], false)) is .Err(_)
+            // A tenth of a second once optimized, which a test is not.
+            assert std.sys.Clock.now() - began < 3000000000
+        }
+    }
+}
+
+test "nor does one that looks for a name among many" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let many: Vec<Member> = []
+        for i in 0..20000u64 { many.push(Member { key: "k$i", value: .Int(1) }) }
+        let names: Vec<str> = []
+        let ones: Vec<Val> = []
+        for i in 0..700u64 { names.push("n$i"); ones.push(.Int(1)) }
+        let vars: Vec<Member> = [Member { key: "d", value: .Dict(many.clone()) }, Member { key: "l", value: .List(ones) }]
+        let each = "{% for i in range(100000) %}"
+        for source in [
+            "$each{{ d.k19999 }}{% endfor %}", "$each{{ d['k19999'] }}{% endfor %}", "{% set ns = namespace(d) %}$each{{ ns.k19999 }}{% endfor %}", "{% set ns = namespace(d) %}$each{% set ns.k19999 = 1 %}{% endfor %}",
+            "$each{% set ${std.text.join(names, ",")} = l %}{% endfor %}", "{% macro m(${std.text.join(names, "=1,")}=1) %}{% endmacro %}$each{{ m(${std.text.join(names, "=1,")}=1) }}{% endfor %}",
+            "$each{% set x = ('é' * 50000).strip('à' * 50000 ~ 'é') %}{% endfor %}", "$each{% set x = ('é' * 50000) | trim('à' * 50000 ~ 'é') %}{% endfor %}",
+            "$each{% set x %}${"z".repeat(200000)}{% endset %}{% endfor %}", "$each{{ ('a' if 1 else [${"1,".repeat(1400)}]).lower() }}{% endfor %}", "$each{{ ('a' if 1 else '${"z".repeat(200000)}').lower() }}{% endfor %}",
+        ] {
+            let began = std.sys.Clock.now()
+            assert (try h.value(source, vars, false)) is .Err(_)
+            assert std.sys.Clock.now() - began < 3000000000
+        }
+        // As many names as there are variables.
+        let began = std.sys.Clock.now()
+        assert (try h.value("$each{{ k0 }}{% endfor %}", many, false)) is .Err(_)
+        assert std.sys.Clock.now() - began < 3000000000
+        // What a card does with a large dictionary of its own still works.
+        assert h.render("{% for i in range(100) %}{{ d['k' ~ i] }}{% endfor %}", vars, false)?.len() == 100
+    }
+}
+
+test "what an ordinary template needs" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        assert h.render("{{ range(100000) | unique | list | length }} {{ ([1, 1.0, true, 'a', 'A', [1], [1], {'a': 1, 'b': 2}, {'b': 2, 'a': 1}] | unique | list) }} {{ range(50000) | reverse | sort | first }}", [], false)? == "100000 [1, 'a', [1], {'a': 1, 'b': 2}] 0"
+        assert h.render("{% set ns = namespace(t='') %}{% for i in range(500) %}{% set ns.t = ns.t ~ 'line ' ~ i ~ ', ' %}{% endfor %}{{ ns.t | length }}", [], false)? == "4890"
+        assert h.render("{{ [[1, 2], [1]] | sort }} {{ [none, 1] < [none, 2] }} {{ {'a': 1, 'b': 2} == {'b': 2, 'a': 1} }}", [], false)? == "[[1], [1, 2]] True True"
+        assert h.render("{{ 'aébb' | regex_replace('b*', '-') }} {{ 'a1b22' | regex_findall('[0-9]+') }} {{ 'xax' | regex_findall('x?') }}", [], false)? == "-a-é- ['1', '22'] ['x', 'x']"
+    }
+}
