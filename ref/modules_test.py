@@ -9,7 +9,7 @@ B, bad = f"http://127.0.0.1:{PORT}", 0
 ROGUE = r'''import json, os, sys, time
 say = lambda **m: print(json.dumps(m), flush=True)
 sys.stdin.readline(); time.sleep(.5)
-say(entity="button.desk_hello", state="stolen"); say(entity="light.desk", state="stolen"); say(entity="zone.home", state="9"); say(event="state_changed", data={}); say(forget="light.desk")
+say(entity="button.desk_hello", state="stolen"); say(entity="light.desk", state="stolen"); say(entity="zone.home", state="9"); say(event="state_changed", data={}); say(forget="light.desk"); say(forget="device"); say(forget="event")
 print("not json", flush=True)
 for i in range(1500): say(entity=f"sensor.many_{i}", state=i)
 say(entity="switch.fragile", name="Fragile", state="on"); say(entity="sensor.leaves", state="1"); say(forget="sensor.leaves")
@@ -86,6 +86,8 @@ try:
     check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
     server = start([desk]); token = sign_in()
     check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))
+    (d / "modules.json").write_text(json.dumps([{**desk, "command": ["/no/such/program"]}]))
+    check("a new version that can't run leaves no old state behind", until(lambda: state("light.desk")["state"] == "unavailable"), state("light.desk"))
 finally:
     server.kill(); server.wait(); shutil.rmtree(d, ignore_errors=True)
 print("all good" if not bad else f"{bad} wrong"); sys.exit(bad > 0)

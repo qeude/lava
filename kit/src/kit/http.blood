@@ -83,7 +83,7 @@ fn with_body(status: u64, head: str, b: [u8]) -> Answer { let raw: Vec<u8> = [];
 fn whole(b: [u8], ended: bool) -> Option<Answer> {
     let .Some(cut) = place_in(b, [13, 10, 13, 10], 0) else { return .None }
     let head = std.text.from_utf8_lossy(b[..cut])
-    let words = head.lines()[0].split(" ")
+    let words = head.split("\r\n")[0].split(" ")
     let status = if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) ?? 0 }
     let from = cut + 4
     if status == 204 || status == 304 { return .Some(Answer { status, head }) }
@@ -134,7 +134,7 @@ fn through_curl(a: Ask) -> Answer needs { Host } {
         // A "100 Continue" may come before the answer. curl has undone the chunks already.
         while all.starts_with("HTTP/1.1 100") { all = (std.text.split_once(all, "\r\n\r\n") catch { _ => return Answer {} }).after.clone() }
         let p = std.text.split_once(all, "\r\n\r\n") catch { _ => return Answer {} }
-        let words = p.before.lines()[0].split(" ")
+        let words = p.before.split("\r\n")[0].split(" ")
         Answer { status: if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) ?? 0 }, head: p.before.clone(), body: p.after.clone() }
     } catch { _ => Answer {} }
 }
@@ -159,3 +159,4 @@ test "an answer that is not text" {
     b.push_bytes([1, 0, 255, 128])
     assert (whole(b, false) ?? Answer {}).raw == [1, 0, 255, 128]
 }
+test "an answer without a head" { assert (whole([13, 10, 13, 10], true) ?? Answer {}).status == 0 }

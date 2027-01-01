@@ -192,10 +192,12 @@ def call_out(nets, to, packets, seconds, hear):
 
 def describe(url, ip):
     """What a UPnP device says of itself. Only the one that answered is asked."""
-    u = urllib.parse.urlsplit(url)
-    if u.scheme != "http" or u.hostname != ip: return {}
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a): return None
     try:
-        with urllib.request.urlopen(url, timeout=3) as r: text = r.read(200_000).decode("utf-8", "replace")
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "http" or u.hostname != ip: return {}
+        with urllib.request.build_opener(Stay).open(url, timeout=3) as r: text = r.read(200_000).decode("utf-8", "replace")
     except (OSError, ValueError): return {}
     return {k: m.group(1).strip() for k in ("deviceType", "friendlyName", "manufacturer", "manufacturerURL", "modelName", "modelDescription", "modelNumber", "serialNumber") if (m := re.search(rf"<{k}>([^<]*)</{k}>", text))}
 

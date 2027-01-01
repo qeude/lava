@@ -128,9 +128,9 @@ subprocess.run([lava, "user", str(house), "Test", "test"], input=b"test-password
 for x in ("web", "release"): (d / x).mkdir()
 
 # Before any server runs: a module is checked without the house.
-code, r = module("check", d / "wled", "--settings", "-", *order("light.wled", "turn_on", brightness=40, rgb_color=[1, 2, 3], effect="Été"), *order("light.wled", "turn_off"), settings=WLED)
+code, r = module("check", d / "wled", "--settings", "-", *order("light.wled", "turn_on", brightness=40, rgb_color=[1, 2, 3], effect="Été"), *order("light.wled", "turn_off"), *order("light.wled", "turn_off"), settings=WLED)
 check("its device is shown as it was described", [(x["name"], x["version"]) for x in r["devices"]] == [("Shelf", "0.15.0")], r["devices"])
-check("check: a good module, its orders and what came of them", code == 0 and r["ok"] and [o["state"] for o in r["orders"]] == ["on", "off"], r)
+check("check: a good module, its orders and what came of them", code == 0 and r["ok"] and [o["state"] for o in r["orders"]] == ["on", "off", "off"], r)
 check("the strip got the words it knows", Strip.said[0]["bri"] == 40 and Strip.state["seg"][0]["col"] == [[1, 2, 3]] and Strip.state["seg"][0]["fx"] == 2, (Strip.said, Strip.state))
 check(f"a module in Blood takes little memory ({r.get('memory_peak_kb')} kB at most)", 0 < r.get("memory_peak_kb", 0) < 3000, r.get("memory_peak_kb"))
 check("check leaves the house as it was", not (house / "modules.json").exists() and not (house / "modules").exists())

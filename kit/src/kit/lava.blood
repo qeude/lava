@@ -121,6 +121,8 @@ pub fn Lava.next(mut l: Lava, ms: u64, other: i32 = -1) -> Cue needs { Host } {
     while true {
         while l.line() is .Some(s) {
             let v = json(s)
+            // What is said after an order is its answer, even when nothing changed.
+            if l.told.lookup(text(v, "entity")) is .Some(was) { l.told.insert(text(v, "entity"), "$was\n") }
             if !text(v, "entity").is_empty() { return .Order { order: Order { entity: text(v, "entity"), service: text(v, "service"), data: at(v, ["data"]) } } }
         }
         if l.over { return .End }

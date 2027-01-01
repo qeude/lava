@@ -26,6 +26,7 @@ pub fn read_modules(text: str) -> Vec<Module> fails { std.Malformed, std.json.Ba
     out
 }
 
+fn may_bring(entity: str) -> bool { let p = std.text.split_once(entity, ".") catch { _ => return false }; KINDS.contains(" ${p.before} ") && proper_name(p.after) }
 fn misheard(module: str, why: str) -> Report { Report { entity: "module $module", state: "", trouble: why.clone() } }
 
 /// One line of a module, as a report; `trouble` says what is wrong with it.
@@ -50,10 +51,11 @@ fn module_says(module: str, line: str) -> Report {
         return Report { entity: "device", state: id.clone(), module: module.clone(), device: device_of(module, id), more: [("name", if text_at(v, "name").is_empty() { id.clone() } else { text_at(v, "name") }), ("manufacturer", text_at(v, "manufacturer")), ("model", text_at(v, "model")), ("version", text_at(v, "version"))] }
     }
     let forget = text_at(v, "forget")
+    if !forget.is_empty() && !may_bring(forget) { return misheard(module, "$forget is not an entity a module may bring") }
     if !forget.is_empty() { return Report { entity: forget, state: "", module: module.clone(), gone: true } }
     let entity = text_at(v, "entity")
-    let p = std.text.split_once(entity, ".") catch { _ => return misheard(module, "a message needs entity, event, notice or forget") }
-    if !KINDS.contains(" ${p.before} ") || !proper_name(p.after) { return misheard(module, "$entity is not an entity a module may bring") }
+    if entity.is_empty() { return misheard(module, "a message needs entity, event, notice or forget") }
+    if !may_bring(entity) { return misheard(module, "$entity is not an entity a module may bring") }
     for m in as_members(.Some(from_json(v.get_view("attributes") ?? std.json.Value.Null))) { if m.key != "friendly_name" { more.push((m.key.clone(), m.value.json(time.TimeZone.utc()))) } }
     let state = match v.get_view("state") { .Some(x) => x.as_str() ?? x.encode(), .None => "" }
     if state == "null" { state = "unknown" }
@@ -69,7 +71,11 @@ fn device_of(module: str, id: str) -> str { "$module:$id" }
 pub fn Home.admit(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
     let platform = platform_of(r.module)
     if r.entity == "device" { h.know_device(r); return }
-    // The whole module leaves.
+    // The whole module stops, or leaves.
+    if r.entity.is_empty() && !r.gone {
+        for e in h.saved.entities.clone() { if e.platform == platform { h.set(e.id, "unavailable", Map.new(), context_id(), "") } }
+        return
+    }
     if r.entity.is_empty() {
         for e in h.saved.entities.clone() { if e.platform == platform { h.drop(e.id) } }
         for id in h.made.keys() { if id.starts_with("${r.module}:") { let _ = h.made.remove(id); h.fire("device_registry_updated", "{\"action\":\"remove\",\"device_id\":${quote(id)}}", "") } }
@@ -299,7 +305,8 @@ pub fn work_modules(dir: str, orders: std.sync.Channel<Order>, reports: std.sync
                 if wanted.contains(r.print) { left.push(move r); continue }
                 let name = r.name.clone()
                 Running.end(move r)
-                if !all.any({ m => m.name == name }) {
+                // Another version of it may never speak.
+                if all.any({ m => m.name == name }) { let _ = reports.send(Report { entity: "", state: "unavailable", module: name }); bell.wake() } else {
                     let _ = std.sys.Fs.remove(status_file(dir, name)) ?? ()
                     std.sys.Stdio.eprintln("lava: module $name is taken out")
                     let _ = reports.send(Report { entity: "", state: "", module: name, gone: true })
@@ -331,7 +338,7 @@ test "what a module may say" {
     assert module_says("garden", "{\"entity\":\"sensor.rain\",\"state\":null}").state == "unknown"
     assert module_says("garden", "{\"event\":\"garden_rain\",\"data\":{\"mm\":3}}").state == "garden_rain"
     assert module_says("garden", "{\"notice\":\"dry\",\"message\":\"Water it\"}").state == "garden_dry"
-    for bad in ["no", "[]", "{}", "{\"entity\":\"light\"}", "{\"entity\":\"person.me\",\"state\":\"home\"}", "{\"entity\":\"automation.x\",\"state\":\"on\"}", "{\"entity\":\"light.Shed\",\"state\":\"on\"}", "{\"event\":\"state_changed\"}", "{\"notice\":\"A b\"}"] { assert !module_says("garden", bad).trouble.is_empty() }
+    for bad in ["no", "[]", "{}", "{\"entity\":\"light\"}", "{\"entity\":\"person.me\",\"state\":\"home\"}", "{\"entity\":\"automation.x\",\"state\":\"on\"}", "{\"entity\":\"light.Shed\",\"state\":\"on\"}", "{\"forget\":\"device\"}", "{\"forget\":\"event\"}", "{\"event\":\"state_changed\"}", "{\"notice\":\"A b\"}"] { assert !module_says("garden", bad).trouble.is_empty() }
 }
 
 test "modules.json" {

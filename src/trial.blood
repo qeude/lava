@@ -95,6 +95,8 @@ fn try_module(m: Module, dir: str, span: u64, orders: Vec<Order>) -> (bool, str)
             for p in r.more { put(mut all[at].attrs, p.0, read_json(p.1)) }
             all[at].spoke = now
         }
+        if rx.len() > LONGEST { wrong.push("a message is longer than 1 MB"); break }
+        if ex.len() > LONGEST { ex.clear() }
         // The order before this one has been answered, or had its five seconds.
         if given > 0 {
             let o = orders[next - 1].clone()
@@ -225,7 +227,7 @@ pub fn mind_modules(args: Vec<str>) -> u8 needs { Modules } {
         // A module that is already there keeps its settings.
         if all.find_index({ x => x.name == p.name }) is .Some(k) { m.settings = all[k].settings.clone() }
         for c in p.command { if c.starts_with("./") { files.push(c[2..].clone()) } }
-        for f in p.files { files.push(f.clone()) }
+        for f in p.files { if !files.contains(f) { files.push(f.clone()) } }
         for f in files {
             if !in_folder(f) { return not_done("$f is not a file of the module's folder") }
             if !(std.sys.Fs.exists("$what/$f") ?? false) { return not_done("$what/$f is not there: build the module first") }
@@ -242,13 +244,13 @@ pub fn mind_modules(args: Vec<str>) -> u8 needs { Modules } {
     if verb == "check" { print_json(said); return if ok { 0 } else { 1 } }
     if !ok && !force { print_json("{\"ok\":false,\"problems\":[\"not added: the check below found something wrong; --force adds it all the same\"],\"check\":$said}"); return 1 }
     try {
+        let place = "$dir/modules/${m.name}"
+        // All beside, then in their place: the old ones may be running. The programs come last, since a new one starts the module anew.
         for f in files {
-            let to = "$dir/modules/${m.name}/$f"
-            std.sys.Fs.make_dir_all(std.path.parent(to)?)?
-            // Beside, then in its place: the old one may be running.
-            let _ = std.sys.Fs.copy_file("$what/$f", "$to.new")?
-            std.sys.Fs.rename("$to.new", to)?
+            std.sys.Fs.make_dir_all(std.path.parent("$place/$f")?)?
+            let _ = std.sys.Fs.copy_file("$what/$f", "$place/$f.new")?
         }
+        for i in 0..files.len() { let to = "$place/${files[files.len() - 1 - i]}"; std.sys.Fs.rename("$to.new", to)? }
         all.retain({ x => x.name != m.name })
         all.push(m.clone())
         keep_modules(dir, all)?
