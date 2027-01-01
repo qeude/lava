@@ -204,12 +204,18 @@ pub fn local_ask(host: str, port: u16, method: str, path: str, head: str, body: 
     let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => return Heard {} }
     let got = std.bytes.Bytes.new()
     let out = Heard {}
+    let need: u64 = 0
     try {
         std.sys.Net.send(fd, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: $host:$port\r\n${head}Connection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
         std.sys.Net.set_nonblocking(fd, true)?
         while std.sys.Clock.now() < limit {
             let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
             if n == -2 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+            // Read once it can be whole: each time something came would take time by the square of its length.
+            if n > 0 && got.len() <= 2097152 {
+                if need == 0 { need = answer_length(got) }
+                if need == 0 || got.len() < need { continue }
+            }
             if whole_answer(std.text.from_utf8_lossy(got), n == 0) is .Some(a) { out = a; break }
             if n <= 0 || got.len() > 2097152 { break }
         }
@@ -225,6 +231,15 @@ pub fn local_post(host: str, path: str, body: str, patience: u64) -> Option<str>
 
 /// The status at the start of `s`; 0 when there is none.
 pub fn three_digits(s: str) -> u64 { let .Some(x) = std.text.get_view(s, 0, 3) else { return 0 }; std.num.parse_u64(x) ?? 0 }
+
+/// How long an answer is, head and all; 0 while its head is not whole, and no number is as great when it lasts until the end.
+fn answer_length(got: [u8]) -> u64 {
+    let end = std.bytes.find(got, 0, got.len(), std.bytes.of_str("\r\n\r\n"))
+    if end == got.len() { return 0 }
+    let size = header(std.text.from_utf8_lossy(got[..end]), "content-length").trim()
+    if size.is_empty() { return 18446744073709551615 }
+    end + 4 + std.num.min(std.num.parse_u64(size) ?? 0, 4294967296)
+}
 
 /// An answer, once all of it is there: as long as it says, or up to the end when it does not say.
 fn whole_answer(all: str, ended: bool) -> Option<Heard> {

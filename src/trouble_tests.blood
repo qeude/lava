@@ -1,0 +1,19 @@
+namespace lava
+
+// What a device may say, out of its wits or on purpose. A sum that overflows, or a place past the end, ends the whole server and not the thread it happens in.
+
+/// Numbers no device should send.
+const WILD: [str; 9] = ["9223372036854775807", "-9223372036854775808", "18446744073709551615", "1e300", "-1e300", "\"1e300\"", "\"-1e300\"", "-1", "0.5"]
+
+test "a request that comes slowly is read again only when it may be whole" {
+    let head = "POST / HTTP/1.1\r\nContent-Length: 100000\r\n\r\n"
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str(head))
+    assert parse_request(b) is .More { need } && need == head.len() + 100000
+    let p = Parley { fd: 1, plain: std.bytes.Bytes.new() }
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(Vec.zeroed_u8(MOST_KNOCK))
+    assert p.receive(mut rx)
+    rx.push_bytes([0u8])
+    assert !p.receive(mut rx)
+}

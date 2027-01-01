@@ -79,10 +79,10 @@ fn read_tlv(from: [u8]) -> Map<u64, Vec<u8>> {
         let end = at + 2 + from[at + 1].to_u64()
         if end > from.len() { break }
         let tag = from[at].to_u64()
-        let all = out.lookup(tag) ?? []
-        let whole = all.clone()
+        // Taken out, added to and put back: a copy for each piece would take time by the square of what came.
+        let whole = out.remove(tag) ?? []
         add_all(mut whole, from[at + 2..end])
-        out.insert(tag, whole)
+        out.insert(tag, move whole)
         at = end
     }
     out
@@ -308,9 +308,12 @@ fn Parley.send(mut p: Parley, mut out: std.bytes.Bytes, what: [u8]) {
         at += n
     }
 }
-/// Opens what came; false when it was not sealed by who we talk to.
+/// The most that may wait to be read from who has not said who they are, head and body: a pairing takes less than 1 KB.
+const MOST_KNOCK: u64 = 8192
+
+/// Opens what came; false when it was not sealed by who we talk to, or is too long from a stranger.
 fn Parley.receive(mut p: Parley, mut rx: std.bytes.Bytes) -> bool {
-    if !p.sealed { let all = rx.len(); p.plain.push_bytes(copy(rx, 0, all)); rx.consume(all); return true }
+    if !p.sealed { let all = rx.len(); if p.plain.len() + all > MOST_KNOCK { return false }; p.plain.push_bytes(copy(rx, 0, all)); rx.consume(all); return true }
     while rx.len() >= 18 {
         let n = rx.byte(0).to_u64() + rx.byte(1).to_u64() * 256
         if rx.len() < n + 18 { return true }
@@ -505,7 +508,7 @@ pub fn Apple.digest(mut a: Apple, mut h: Home, mut p: Parley, mut rx: std.bytes.
     if !p.receive(mut rx) { return false }
     while true {
         match parse_request(p.plain) {
-            .More => return true,
+            .More { .. } => return true,
             .Bad => return false,
             .Got { request, used } => {
                 let size = std.num.parse_u64(header(request.head, "content-length")) ?? 0

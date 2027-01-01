@@ -27,6 +27,7 @@ struct Settings { version: str, time_zone: str, place: Place, listen: str = "127
 struct Conn {
     from: u32,                     // the address it came from
     inbox: std.bytes.Bytes,
+    need: u64 = 0,                 // it is not read again before it holds that much
     outbox: std.bytes.Bytes,
     message: Vec<u8> = [],         // the parts of a WebSocket message received so far
     session: Option<Session> = .None,
@@ -255,10 +256,12 @@ fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Intere
 fn digest(mut server: Server, mut c: Conn, fd: i32) needs { Sys } {
     while !c.close && c.awaits is .None {
         if c.session is .None {
+            if c.inbox.len() < c.need { return }
             match parse_request(c.inbox) {
-                .More => return,
+                .More { need } => { c.need = need; return },
                 .Bad => { answer(mut c.outbox, "400 Bad Request", "text/plain", "Connection: close\r\n", []); c.close = true },
                 .Got { request, used } => {
+                    c.need = 0
                     c.inbox.consume(used)
                     if std.text.eq_ignore_ascii_case(header(request.head, "connection"), "close") { c.close = true }
                     route(mut server, request, mut c, fd)

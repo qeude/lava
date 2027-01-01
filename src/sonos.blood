@@ -37,9 +37,11 @@ pub fn safe_xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").re
 /// What the first `<name ...>` holds, as it is written; "" when there is none.
 pub fn inside(doc: str, name: str) -> str {
     let from: u64 = 0
+    let end: u64 = 0
     while true {
         let at = std.text.find_from(doc, "<$name", from) catch { _ => return "" }
-        let end = std.text.find_from(doc, ">", at) catch { _ => return "" }
+        // The same ">" may end many of them: it is looked for once.
+        if end <= at { end = std.text.find_from(doc, ">", at) catch { _ => return "" } }
         let next = at + 1 + name.len()
         from = next
         // "<res" is not "<resMD".
