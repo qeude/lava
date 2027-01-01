@@ -37,6 +37,7 @@ struct Conn {
     close: bool = false,           // once the outbox is empty
     awaits: Option<Piece> = .None,  // a picture being fetched; nothing else is answered before it
     held: str = "",                // the account whose turn it waits for; nothing more is read before it
+    served: u64 = 0,               // when it last had its turn
 }
 
 struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [], look: bool = false, view: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, turn: i64 = 0, printed: str = "" }
@@ -453,12 +454,17 @@ fn tell_apple(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     }
 }
 
-/// Goes on with the connections whose turn has come.
+/// Goes on with the connections whose turn has come, first the one that had its turn the longest ago: those of one account share its time.
 fn go_round(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
-    for fd in server.conns.keys() {
+    let waiting: Vec<(u64, i32)> = []
+    server.conns.for_each({ fd, c => if !c.held.is_empty() { waiting.push((c.served, fd)) } })
+    waiting.sort_by { a, b => a.0.cmp(b.0) }
+    for w in waiting {
+        let fd = w.1
         let .Some(seen) = server.conns.get_view(fd) else { continue }
         if seen.held.is_empty() || server.home.wait_of(seen.held) > 0 { continue }
         let .Some(c) = server.conns.remove(fd) else { continue }
+        c.served = std.sys.Clock.now()
         digest(mut server, mut c, fd)
         let going = flush(mut poll, fd, mut c)
         server.conns.insert(fd, move c)
@@ -507,6 +513,8 @@ fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     let now = seconds()
     for fd in server.conns.keys() {
         let .Some(c) = server.conns.remove(fd) else { continue }
+        // One that waits for its turn is not read, so its silence says nothing.
+        if !c.held.is_empty() && c.outbox.len() == 0 { c.seen = now }
         let quiet = now - c.seen
         let going = true
         let behind = if c.session is .Some(s) { s.behind } else { false }

@@ -135,6 +135,17 @@ def turns():
     past = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)); names = [f"sensor.no_{i}" for i in range(1000)]
     w = Socket(guest); w.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(150)]); worst = waits(); check("150 long questions in one message hold nobody", worst < 1, worst)
     got = [m for m in w.listen(20 if worst < 1 else 1) if m["type"] == "result"]; check("each gets its answer, in order", [m["id"] for m in got] == list(range(1, 151)) and all(m["success"] for m in got), (len(got), got[-1:]))
+    took = []
+    for place in range(3):   # whichever of the three the server looks at first
+        three = [Socket(guest) for _ in range(3)]; few = three[place]
+        for s in three: s.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(10 if s is few else 70)])
+        a = time.time()
+        while few.next()["id"] < 10: pass
+        mine = time.time() - a
+        for s in three:
+            while s is not few and s.next()["id"] < 70: pass
+        took.append(mine / (time.time() - a))
+    check("another connection of the same account gets its part of the time meanwhile", max(took) < .15, took)
     those = [Socket(guest) for _ in range(5)]
     for s in those:
         for i in range(25): s.send({"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names})
