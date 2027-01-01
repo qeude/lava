@@ -169,7 +169,7 @@ fn Book.filming(b: Book, status: str, dir: str) -> str {
     "film $every $dir/prints/film-${b.prints[i].began}"
 }
 
-/// Makes the films of what is done. ffmpeg works at leisure: nobody waits for it. 8 MB at most, which is what a page is sent at once.
+/// Makes the films of what is done. ffmpeg works at leisure: nobody waits for it. One thread and a short look ahead: 150 MB, where the service of deploy/ is held to 200. 8 MB at most, which is what a page is sent at once.
 fn Book.develop(mut b: Book, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let changed = false
     for i in 0..b.prints.len() {
@@ -177,7 +177,7 @@ fn Book.develop(mut b: Book, dir: str) -> bool needs { std.sys.Process, std.sys.
         if b.prints[i].result.is_empty() || !(std.sys.Fs.exists(folder) ?? false) { continue }
         let n = (std.sys.Fs.list(folder) catch { _ => [] }).len()
         let out = "$dir/prints/${b.prints[i].began}.mp4"
-        let argv: Vec<str> = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-framerate", "30", "-pattern_type", "glob", "-i", "$folder/*.jpg", "-vf", "scale=1280:-2", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "26", "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-fs", "8000000", out.clone()]
+        let argv: Vec<str> = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-threads", "1", "-framerate", "30", "-pattern_type", "glob", "-i", "$folder/*.jpg", "-vf", "scale=1280:-2", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-rc-lookahead", "10", "-bf", "0", "-crf", "26", "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-fs", "8000000", out.clone()]
         if n >= 20 && run_tool(argv, "", .Null) is .Some(_) { b.prints[i].video = true; changed = true } else { std.sys.Fs.remove(out) catch { _ => () } }
         std.sys.Fs.remove_tree(folder) catch { _ => () }
     }
