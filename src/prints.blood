@@ -170,7 +170,7 @@ fn Book.filming(b: Book, status: str, dir: str) -> str {
     "film $every $dir/prints/film-${b.prints[i].began}"
 }
 
-/// Makes the films of what is done. ffmpeg works at leisure: nobody waits for it. One thread and a short look ahead: 150 MB, where the service of deploy/ is held to 200. 8 MB at most, which is what a page is sent at once.
+/// Makes the films of what is done. ffmpeg works at leisure: nobody waits for it. One thread and no look ahead: 125 MB, where the service of deploy/ is held to 200. 8 MB at most, which is what a page is sent at once.
 fn Book.develop(mut b: Book, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let changed = false
     for i in 0..b.prints.len() {
@@ -178,7 +178,7 @@ fn Book.develop(mut b: Book, dir: str) -> bool needs { std.sys.Process, std.sys.
         if b.prints[i].result.is_empty() || !(std.sys.Fs.exists(folder) ?? false) { continue }
         let n = (std.sys.Fs.list(folder) catch { _ => [] }).len()
         let out = "$dir/prints/${b.prints[i].began}.mp4"
-        let argv: Vec<str> = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-threads", "1", "-framerate", "30", "-pattern_type", "glob", "-i", "$folder/*.jpg", "-vf", "scale=1280:-2", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-rc-lookahead", "10", "-bf", "0", "-crf", "26", "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-fs", "8000000", out.clone()]
+        let argv: Vec<str> = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-threads", "1", "-framerate", "30", "-pattern_type", "glob", "-i", "$folder/*.jpg", "-vf", "scale=1280:-2", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-rc-lookahead", "0", "-bf", "0", "-crf", "26", "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-fs", "8000000", out.clone()]
         if n >= 20 && run_tool(argv, "", .Null) is .Some(_) { b.prints[i].video = true; changed = true } else { std.sys.Fs.remove(out) catch { _ => () } }
         std.sys.Fs.remove_tree(folder) catch { _ => () }
     }
@@ -262,8 +262,9 @@ fn Book.next_tape(mut b: Book, dir: str, shelf: Vec<(str, u64)>, zone: time.Time
 }
 
 /// Takes one picture out of `every` from a file of the card, as it comes: the file itself is never kept.
+/// Its pictures are JPEG already: they are copied as they are, and only the first is decoded, to see whether the camera is covered.
 fn Printer.tape(set: Printer, trust: str, name: str, every: u64, folder: str) -> Fetching {
-    let script = "set -o pipefail; curl -sS -f --connect-timeout 10 --speed-limit 1000 --speed-time 60 -K - --cacert \"$1\" --connect-to \"$2\" \"$3\" | nice -n 15 ffmpeg -nostdin -y -loglevel quiet -threads 1 -f avi -i pipe:0 -vf \"select=not(mod(n\\,$4)),scale=1280:-2\" -fps_mode passthrough -q:v 4 \"$5\" -vf scale=160:-2:flags=area -frames:v 1 -q:v 4 -f image2 -update 1 \"$6\""
+    let script = "set -o pipefail; curl -sS -f --connect-timeout 10 --speed-limit 1000 --speed-time 60 -K - --cacert \"$1\" --connect-to \"$2\" \"$3\" | nice -n 15 ffmpeg -nostdin -y -loglevel quiet -filter_threads 1 -threads 1 -f avi -i pipe:0 -c:v copy -bsf:v \"noise=drop=mod(n\\,$4)\" -fps_mode passthrough \"$5\" -vf scale=160:-2:flags=area -frames:v 1 -threads 1 -q:v 4 -f image2 -update 1 \"$6\""
     Fetching { argv: ["bash", "-c", script, "tape", trust.clone(), "${set.serial}:990:${set.host}:990", "ftps://${set.serial}/ipcam/$name", "$every", "$folder/$name-%05d.jpg", "$folder/eye"], input: "user = ${quote("bblp:${set.code}")}\n" }
 }
 
