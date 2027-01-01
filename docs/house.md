@@ -22,7 +22,7 @@ docker exec -i lava sh -c 'cat > /house/home.json' < home.json && docker restart
 | `bridge.json`, `accessories.json` | the pairing with Apple Home |
 | `backups/` | the nightly backups, when they are [set up](devices.md#a-backup-each-night) |
 
-The folder holds keys. Keep it readable by its user only.
+The folder holds keys. Keep it readable by its user only: what Lava writes there is, and `chmod -R go= DIR` does it for what was there before.
 
 ## Settings
 

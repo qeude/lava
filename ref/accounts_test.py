@@ -98,6 +98,11 @@ for x in ("web", "release", "covers"): (d / x).mkdir()
 (d / "modules.json").write_text(json.dumps([{"name": "garden", "command": ["sleep", "1000"]}]))
 user("Alice", "alice"); user("Guest", "guest", "guest")
 
+def modes():
+    """What the house keeps is for its user alone, whatever started Lava."""
+    Phone(alice, "Kept", "k1"); time.sleep(2.5); files = [f for f in d.iterdir() if f.name in ("state.json", "home-assistant_v2.db")]
+    check("its files cannot be read by others", len(files) == 2 and not any(f.stat().st_mode & 0o077 for f in files), {f.name: oct(f.stat().st_mode & 0o777) for f in files})
+
 def templates():
     """One template, or one question, neither stops Lava nor holds it."""
     one = lambda t: raw("/api/template", {"template": t}, guest)
@@ -236,7 +241,7 @@ def disk():
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (templates, phones, events, paths, lost_password, sessions, listening, journal, disk):
+    for part in (modes, templates, phones, events, paths, lost_password, sessions, listening, journal, disk):
         alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
         if only and part.__name__ not in only: continue
         print("----", part.__doc__, flush=True)

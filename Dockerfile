@@ -5,7 +5,7 @@
 # Debian 12, whose C library is old enough for a Raspberry Pi OS of 2023 and all that came since.
 FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS source
 ARG BLOOD=0.0.25 BLOOD_x86_64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 BLOOD_aarch64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bash ca-certificates curl clang-19 git lld-19 libc6-dev openssl procps python3 tzdata >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bash ca-certificates curl clang-19 git lld-19 libc6-dev openssl procps python3 tzdata unzip >/dev/null \
  && ln -s /usr/bin/clang-19 /usr/local/bin/clang && ln -s /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
 WORKDIR /tools
 RUN m=$(uname -m); case $m in x86_64) a=x86_64 s=$BLOOD_x86_64;; aarch64) a=arm64 s=$BLOOD_aarch64;; *) echo "no Blood for $m"; exit 1;; esac \
@@ -26,9 +26,10 @@ COPY ref/templates ref/templates
 COPY ref/automations ref/automations
 RUN blood --frozen check && blood --frozen test && touch /passed
 FROM build AS modules
-COPY ref/modules_test.py ref/accounts_test.py ref/
+COPY ref/modules_test.py ref/accounts_test.py ref/backup_test.py ref/
+COPY page/backup.sh page/
 COPY examples examples
-RUN python3 ref/modules_test.py && python3 ref/accounts_test.py && touch /passed
+RUN python3 ref/modules_test.py && python3 ref/accounts_test.py && python3 ref/backup_test.py && touch /passed
 FROM build AS kit
 COPY ref/kit_test.py ref/
 COPY tools/module.py tools/

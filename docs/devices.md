@@ -46,10 +46,18 @@ This `devices.json` works as it is with the desk of [Modules](modules.md#try-the
 
 Each night, around five, Lava writes the whole house to `backups/`, encrypted with this password, and keeps the last three. `folder`, beside `password`, puts them elsewhere: another disk is better, since this one can fail. The action `backup.create_automatic` makes one at once.
 
-Keep the password outside of the house too. To open a backup, which asks for it:
+Keep the password outside of the house too. To open a backup in an empty folder, which asks for the password:
 
 ```sh
-mkdir restored && openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in Lava_*.tar.gz.enc | tar -xz -C restored
+bash release/backup.sh open Lava_2026-12-31_04.50.*.tar.gz.enc restored
+```
+
+With Docker, `release/` is `/opt/lava/release/` in the image. The name of a backup ends with a mark that only the password can make. The command checks it first: a file that was changed, or that got another date, is not opened. A backup made before there were marks opens with the word `unmarked` at the end of the command.
+
+Without this script, `openssl` and `tar` open every backup, and check nothing:
+
+```sh
+mkdir restored && openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in Lava_2026-12-31_04.50.*.tar.gz.enc | tar -xz -C restored
 ```
 
 Then `restored` is a house. Lava needs at least `state` in `entities` to make backups.

@@ -40,6 +40,8 @@ struct Conn {
 
 struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [], look: bool = false, view: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, turn: i64 = 0, printed: str = "" }
 
+shareable extern service Modes { fn keep_from(others: u32) -> u32 = "umask" }
+
 bundle Sys = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc }
 
 // ---- pages and files ----
@@ -682,7 +684,9 @@ fn furnish(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
 }
 
 pub fn main() -> u8 needs { std.os.Libc } {
-    provide { std.sys.Host, std.tasks.PoolTasks, Wires } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Wires, Modes } {
+        // What Lava and its modules write is for their user alone, whoever starts them: keys, passwords, where people are.
+        let _ = Modes.keep_from(63)
         let args = std.os.args()
         if (args.len() == 4 || args.len() == 5 && among(args[4], ["guest", "admin"])) && args[0] == "user" {
             return try {
