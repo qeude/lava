@@ -9,7 +9,7 @@ if not os.path.exists(DIR + '/sim.pem'):
     ssl_do('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650', '-keyout', 'ca.key', '-out', 'bambu.pem', '-subj', '/C=CN/O=Test/CN=Test CA')
     ssl_do('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'sim.key', '-out', 'sim.csr', '-subj', '/CN=' + SERIAL)
     ssl_do('x509', '-req', '-in', 'sim.csr', '-CA', 'bambu.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '3650', '-out', 'sim.pem')
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2; ctx.load_cert_chain(DIR + '/sim.pem', DIR + '/sim.key')
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version = ssl.TLSVersion.TLSv1_2; ctx.maximum_version = ssl.TLSVersion.TLSv1_2; ctx.load_cert_chain(DIR + '/sim.pem', DIR + '/sim.key')
 tray = lambda i, kind, color, tag, left: {'id': str(i), 'tray_type': kind.split(' ')[0], 'tray_sub_brands': kind, 'tray_color': color, 'tag_uid': tag, 'remain': left}
 state = {'gcode_state': 'IDLE', 'stg_cur': 0, 'mc_percent': 0, 'mc_remaining_time': 0, 'subtask_name': '', 'layer_num': 0, 'total_layer_num': 0, 'nozzle_temper': 21.0, 'nozzle_target_temper': 0, 'bed_temper': 21.0, 'bed_target_temper': 0, 'spd_lvl': 2, 'wifi_signal': '-53dBm', 'print_error': 0, 'hms': [], 'flag3': 0x1b628f, 'ipcam': {'ipcam_dev': '1', 'ipcam_record': 'enable', 'timelapse': 'disable', 'resolution': '1080p'},
          'lights_report': [{'node': 'chamber_light', 'mode': 'off'}], 'vt_tray': {'id': '254', 'tray_type': '', 'tray_color': '00000000', 'remain': 0},
