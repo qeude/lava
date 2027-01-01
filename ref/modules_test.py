@@ -1,0 +1,87 @@
+"""Modules on a fresh server: what one brings, its orders, its faults, and what it may not touch. Needs build/lava only. python3 ref/modules_test.py [LAVA]"""
+import json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+root = pathlib.Path(__file__).resolve().parent.parent
+lava = sys.argv[1] if len(sys.argv) > 1 else str(root / "build/lava")
+d = pathlib.Path(tempfile.mkdtemp())
+with socket.socket() as s: s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
+B, bad = f"http://127.0.0.1:{PORT}", 0
+
+ROGUE = r'''import json, os, sys, time
+say = lambda **m: print(json.dumps(m), flush=True)
+sys.stdin.readline()
+say(entity="light.desk", state="stolen"); say(entity="zone.home", state="9"); say(event="state_changed", data={}); say(forget="light.desk")
+print("not json", flush=True)
+for i in range(1500): say(entity=f"sensor.many_{i}", state=i)
+say(entity="switch.fragile", name="Fragile", state="on"); say(entity="sensor.leaves", state="1"); say(forget="sensor.leaves")
+for line in sys.stdin:
+    if json.loads(line)["service"] == "turn_off": os._exit(3)
+'''
+
+def check(name, ok, got=""):
+    global bad
+    bad += not ok; print("ok  " if ok else "FAIL", name, "" if ok else str(got)[:300], flush=True)
+
+def ask(path, body=None, token=None, form=False):
+    data = None if body is None else (urllib.parse.urlencode(body) if form else json.dumps(body)).encode()
+    head = {} if form else {"Content-Type": "application/json"}
+    if token: head["Authorization"] = "Bearer " + token
+    try:
+        with urllib.request.urlopen(urllib.request.Request(B + path, data, head), timeout=10) as r: return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e: return {"status": e.code}
+
+def until(what, seconds=12):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if what(): return True
+        except (OSError, KeyError): pass
+        time.sleep(.05)
+    return False
+
+def start(modules):
+    (d / "modules.json").write_text(json.dumps(modules))
+    p = subprocess.Popen([lava, "serve", str(d), str(d / "web"), str(d / "release"), str(PORT)], stderr=open(d / "log", "a"))
+    if not until(lambda: ask("/auth/providers") is not None): print(open(d / "log").read()); sys.exit("the server does not start")
+    return p
+
+def sign_in():
+    c = B + "/"
+    f = ask("/auth/login_flow", {"client_id": c, "handler": ["homeassistant", None], "redirect_uri": c})
+    r = ask("/auth/login_flow/" + f["flow_id"], {"client_id": c, "username": "test", "password": "test-password"})
+    return ask("/auth/token", {"grant_type": "authorization_code", "code": r["result"], "client_id": c}, form=True)["access_token"]
+
+for x in ("web", "release", "modules"): (d / x).mkdir()
+(d / "home.json").write_text(json.dumps({"time_zone": "Europe/Paris", "version": "2026.12.4", "listen": "127.0.0.1", "place": {"name": "Test", "latitude": 48.85, "longitude": 2.35, "elevation": 35, "radius": 100}}))
+shutil.copytree(root / "examples/modules/desk", d / "modules/desk")
+(d / "modules/rogue").mkdir(); (d / "modules/rogue/rogue.py").write_text(ROGUE)
+subprocess.run([lava, "user", str(d), "Test", "test"], input=b"test-password", check=True)
+desk = json.loads((root / "examples/modules.json").read_text())[0]
+rogue = {"name": "rogue", "command": [sys.executable, "./rogue.py"]}
+server = start([desk, rogue, {"name": "absent", "command": ["/no/such/program"]}])
+try:
+    token = sign_in()
+    state = lambda e: ask("/api/states/" + e, token=token)
+    call = lambda service, e, **k: ask("/api/services/" + service, {"entity_id": e, **k}, token)
+    check("a lamp, a sensor and a button arrive", until(lambda: state("light.desk")["state"] == "off" and state("sensor.desk_temperature")["attributes"]["unit_of_measurement"] == "°C" and state("button.desk_hello")["state"] == "unknown"), state("light.desk"))
+    check("1500 entities at once, none lost", until(lambda: state("sensor.many_1499")["state"] == "1499") and sum(e["entity_id"].startswith("sensor.many_") for e in ask("/api/states", token=token)) == 1500)
+    t = time.time(); call("light/turn_on", "light.desk", brightness=40)
+    check("an order, and what became of it", until(lambda: state("light.desk")["state"] == "on" and state("light.desk")["attributes"]["brightness"] == 40), state("light.desk"))
+    check(f"in less than half a second ({time.time() - t:.2f} s)", time.time() - t < .5)
+    check("who asked is kept", state("light.desk")["context"]["user_id"], state("light.desk")["context"])
+    call("light/toggle", "light.desk"); check("toggle", until(lambda: state("light.desk")["state"] == "off"))
+    call("button/press", "button.desk_hello")
+    check("a module cannot take what is not its own", state("zone.home")["state"] == "0" and state("light.desk")["state"] == "off")
+    check("what it forgets leaves", state("sensor.leaves").get("status") == 404, state("sensor.leaves"))
+    call("switch/turn_off", "switch.fragile")
+    check("when it falls, its entities are unavailable", until(lambda: state("switch.fragile")["state"] == "unavailable"), state("switch.fragile"))
+    check("then it starts again", until(lambda: state("switch.fragile")["state"] == "on"), state("switch.fragile"))
+    check("the others did not notice", state("light.desk")["state"] == "off")
+    log = open(d / "log").read()
+    check("its faults are in the log", all(x in log for x in ("light.desk is not one of its entities", "not JSON", "can't run /no/such/program")), log[-600:])
+    t = time.time(); server.send_signal(signal.SIGTERM); server.wait(10); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
+    check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
+    server = start([desk]); token = sign_in()
+    check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))
+finally:
+    server.kill(); server.wait(); shutil.rmtree(d, ignore_errors=True)
+print("all good" if not bad else f"{bad} wrong"); sys.exit(bad > 0)

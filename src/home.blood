@@ -584,7 +584,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
     if domain == "button" && service == "press" {
         for id in h.targets(data, target) {
             if h.entity(id) is .Some(e) { if !e.device.is_empty() && e.device != "essai" {
-                if (e.platform == "zha" || e.platform == "matter" || e.platform == "bambu_lab") && e.state == "unavailable" { continue }
+                if (e.platform == "zha" || e.platform == "matter" || e.platform == "bambu_lab" || from_module(e.platform)) && e.state == "unavailable" { continue }
                 h.commands.push(Command { entity: id.clone(), service: service.clone(), data: .None, context: context.clone(), user: user.clone() })
                 h.set(id, iso(wall()), Map.new(), context, user)
                 continue
@@ -623,7 +623,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
                 continue
             }
             // What the lamp becomes is for its driver to say. One that is out of reach gets no order.
-            if e.platform == "zha" || e.platform == "matter" || e.platform == "bambu_lab" { if e.state != "unavailable" { h.commands.push(Command { entity: id.clone(), service: to, data: from_json(data), context: context.clone(), user: user.clone() }) }; continue }
+            if e.platform == "zha" || e.platform == "matter" || e.platform == "bambu_lab" || from_module(e.platform) { if e.state != "unavailable" { h.commands.push(Command { entity: id.clone(), service: to, data: from_json(data), context: context.clone(), user: user.clone() }) }; continue }
             if e.platform == "meross_lan" { h.commands.push(Command { entity: id.clone(), service: to, data: .None, context: context.clone(), user: user.clone() }); continue }
             let on = if service == "toggle" { e.state != "on" } else { service == "turn_on" }
             h.set(id, if on { "on" } else { "off" }, light_attributes(e, on, data), context, user)

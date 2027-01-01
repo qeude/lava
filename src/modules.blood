@@ -1,0 +1,183 @@
+/// Modules: programs of the owner, in any language, that bring devices Lava does not know. docs/modules.md is their manual.
+/// Each runs in a process of its own and speaks JSON, one message per line: what it says on its standard output, orders on its standard input.
+namespace lava
+
+/// DIR/modules.json is a list of these. `settings` is any JSON value, given to the module when it starts.
+@derive(std.Json)
+pub struct Module { name: str, command: Vec<str>, settings: std.json.Value = std.json.Value.Null }
+
+const LONGEST: u64 = 1048576   // bytes of one message
+const MODULE_WAIT: u64 = 50000000   // ns an order may wait
+/// The kinds of entity a module may bring: those whose orders Lava knows, and those that only tell.
+const KINDS: str = " binary_sensor button climate cover device_tracker fan humidifier light lock media_player number select sensor switch text time update vacuum "
+
+fn proper_name(s: str) -> bool { !s.is_empty() && s.len() <= 64 && s == slug(s) }
+fn platform_of(module: str) -> str { "module:$module" }
+pub fn from_module(platform: str) -> bool { platform.starts_with("module:") }
+
+/// Reads `text`, the content of modules.json.
+pub fn read_modules(text: str) -> Vec<Module> fails { std.Malformed, std.json.Bad } {
+    let all = std.json.decode<Vec<Module>>(text)?
+    let out: Vec<Module> = []
+    for m in all { if proper_name(m.name) && !m.command.is_empty() && !out.any({ x => x.name == m.name }) { out.push(m.clone()) } }
+    out
+}
+
+fn misheard(module: str, why: str) -> Report { Report { entity: "module $module", state: "", trouble: why.clone() } }
+
+/// One line of a module, as a report; `trouble` says what is wrong with it.
+fn module_says(module: str, line: str) -> Report {
+    let v = std.json.Value.parse(line) catch { _ => return misheard(module, "a line is not JSON") }
+    let more: Vec<(str, str)> = []
+    let event = text_at(v, "event")
+    if !event.is_empty() {
+        if !proper_name(event) || !event.starts_with("${module}_") { return misheard(module, "the event $event must begin with ${module}_") }
+        for m in as_members(.Some(from_json(v.get_view("data") ?? std.json.Value.Null))) { more.push((m.key.clone(), m.value.json(time.TimeZone.utc()))) }
+        return Report { entity: "event", state: event, more }
+    }
+    let notice = text_at(v, "notice")
+    if !notice.is_empty() {
+        if !proper_name(notice) { return misheard(module, "the notice $notice must be made of a-z, 0-9 and _") }
+        return Report { entity: "notice", state: "${module}_$notice", more: [("title", text_at(v, "title")), ("message", text_at(v, "message"))] }
+    }
+    let forget = text_at(v, "forget")
+    if !forget.is_empty() { return Report { entity: forget, state: "", module: module.clone(), gone: true } }
+    let entity = text_at(v, "entity")
+    let p = std.text.split_once(entity, ".") catch { _ => return misheard(module, "a message needs entity, event, notice or forget") }
+    if !KINDS.contains(" ${p.before} ") || !proper_name(p.after) { return misheard(module, "$entity is not an entity a module may bring") }
+    for m in as_members(.Some(from_json(v.get_view("attributes") ?? std.json.Value.Null))) { if m.key != "friendly_name" { more.push((m.key.clone(), m.value.json(time.TimeZone.utc()))) } }
+    let state = match v.get_view("state") { .Some(x) => x.as_str() ?? x.encode(), .None => "" }
+    if state == "null" { state = "unknown" }
+    if state.len() > 255 { return misheard(module, "the state of $entity is longer than 255 bytes") }
+    Report { entity, state, more, module: module.clone(), name: text_at(v, "name") }
+}
+
+/// Takes in what a module says of one of its entities, which it brings by naming it. Those of others are out of its reach.
+pub fn Home.admit(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
+    let platform = platform_of(r.module)
+    let known = h.entity(r.entity)
+    if known is .Some(e) { if e.platform != platform { h.complain("module ${r.module}", "${r.entity} is not one of its entities"); return } }
+    if r.gone { h.drop(r.entity); return }
+    let more: Map<str, str> = Map.new()
+    for p in r.more { more.insert(p.0.clone(), p.1.clone()) }
+    let .Some(e) = known else {
+        h.add(r.entity, if r.name.is_empty() { r.entity } else { r.name }, platform, r.module, if r.state.is_empty() { "unknown" } else { r.state }, move more)
+        return
+    }
+    if !r.name.is_empty() && h.saved.names.lookup(r.entity) is .None { more.insert("friendly_name", quote(r.name)); if let_name(mut h, r.entity, r.name) { h.touch() } }
+    h.set(r.entity, if r.state.is_empty() { e.state } else { r.state }, more, if r.context.is_empty() { context_id() } else { r.context }, r.user)
+}
+
+fn let_name(mut h: Home, id: str, name: str) -> bool {
+    let .Some(i) = h.index.lookup(id) else { return false }
+    if h.saved.entities[i].name == name { return false }
+    h.saved.entities[i].name = name.clone()
+    true
+}
+
+/// At the start: the entities of a module that is gone leave, the others are unavailable until it speaks.
+pub fn Home.expect_modules(mut h: Home, all: Vec<Module>) needs { std.sys.Clock, std.sys.Random } {
+    for e in h.saved.entities.clone() {
+        if !from_module(e.platform) { continue }
+        if all.any({ m => platform_of(m.name) == e.platform }) { h.set(e.id, "unavailable", Map.new(), context_id(), "") } else { h.drop(e.id) }
+    }
+}
+
+/// An argument that begins with ./ is a file of the module's own folder, DIR/modules/NAME.
+fn Module.argv(m: Module, dir: str) -> Vec<str> { m.command.map { a => if a.starts_with("./") { "$dir/modules/${m.name}/${a[2..]}" } else { a.clone() } } }
+
+/// Gives a report to the house. When the house is behind, the module waits: nothing is lost.
+fn hand_over(r: Report, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Clock } {
+    while !(reports.try_send(r.clone()) is .Ok(_)) { if orders.is_closed() { return }; bell.wake(); std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// Keeps one module running and carries messages both ways.
+pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let pause: u64 = 0
+    let mine: Map<str, bool> = Map.new()
+    while true {
+        let until = std.sys.Clock.now() + pause * 1000000000
+        while true {
+            let now = std.sys.Clock.now()
+            match move orders.recv_timeout(if until > now { until - now } else { 0 }) { .Ok(_) => (), .Err(.Closed) => return, .Err(.Timeout) => break }
+        }
+        pause = if pause == 0 { 2 } else { std.num.min(pause * 2, 300) }
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(std.sys.argv_command(m.argv(dir)), options) catch { _ => { std.sys.Stdio.eprintln("lava: module ${m.name}: can't run ${m.command[0]}"); continue } }
+        let began = std.sys.Clock.now()
+        let open = true
+        let rx = std.bytes.Bytes.new()
+        let asked: Map<str, (str, str, u64)> = Map.new()
+        child.write_all(std.bytes.of_str("{\"settings\":${m.settings.encode()}}\n")) catch { _ => open = false }
+        while open {
+            let n = child.read_stdout_within(mut rx, MODULE_WAIT) catch { _ => 0 }
+            if n == 0 { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+            let rang = false
+            while rx.view_of().find_index({ b => b == 10 }) is .Some(at) {
+                let line = std.text.from_utf8_lossy(rx.view_of()[..at]).trim()
+                rx.consume(at + 1)
+                if line.is_empty() { continue }
+                let r = module_says(m.name, line)
+                if !r.module.is_empty() && !r.gone {
+                    mine.insert(r.entity.clone(), true)
+                    // What follows an order within ten seconds is its doing.
+                    if asked.lookup(r.entity) is .Some(a) { if std.sys.Clock.now() < a.2 + 10000000000 { r.context = a.0.clone(); r.user = a.1.clone() } }
+                }
+                if r.gone { let _ = mine.remove(r.entity) }
+                hand_over(r, orders, reports, bell)
+                rang = true
+            }
+            if rang { bell.wake() }
+            if rx.len() > LONGEST { std.sys.Stdio.eprintln("lava: module ${m.name}: a message is longer than 1 MB"); break }
+            while open {
+                match move orders.try_recv() {
+                    .Ok(o) => {
+                        if mine.lookup(o.entity) is .None { continue }
+                        asked.insert(o.entity.clone(), (o.context.clone(), o.user.clone(), std.sys.Clock.now()))
+                        child.write_all(std.bytes.of_str("{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"data\":${if o.data.is_empty() { "null" } else { o.data }}}\n")) catch { _ => open = false }
+                    },
+                    .Err(.Closed) => { std.sys.IoChild.abort(move child); return },
+                    .Err(.Empty) => break,
+                }
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        // One that held a minute starts again at once.
+        if std.sys.Clock.now() > began + 60000000000 { pause = 0 }
+        std.sys.Stdio.eprintln("lava: module ${m.name} stopped, and starts again${if pause == 0 { "" } else { " in $pause s" }}")
+        mine.for_each({ e, _ => hand_over(Report { entity: e.clone(), state: "unavailable", module: m.name.clone() }, orders, reports, bell) })
+        bell.wake()
+    }
+}
+
+/// Runs every module, each in a thread of its own, and hands the orders on to all: each takes what is for it.
+pub fn work_modules(all: Vec<Module>, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lines: Vec<std.sync.Channel<Order>> = []
+    for _ in all { lines.push(std.sync.Channel.new(64)) }
+    defer { for q in move lines { std.sync.Channel.release(move q) } }
+    scope {
+        let tasks = Vec.new()
+        for i in 0..all.len() { tasks.push(fork { work_module(all[i], dir, lines[i], reports, bell) }) }
+        while true {
+            let o = orders.recv() catch { _ => break }
+            for q in lines { let _ = q.try_send(o.clone()) }
+        }
+        for q in lines { std.sync.Channel.close(q) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+test "what a module may say" {
+    let r = module_says("garden", "{\"entity\":\"light.shed\",\"name\":\"Shed\",\"state\":\"on\",\"attributes\":{\"brightness\":12,\"friendly_name\":\"no\"}}")
+    assert r.trouble.is_empty() && r.module == "garden" && r.entity == "light.shed" && r.state == "on" && r.name == "Shed" && r.more == [("brightness", "12")]
+    assert module_says("garden", "{\"entity\":\"sensor.rain\",\"state\":1.5}").state == "1.5"
+    assert module_says("garden", "{\"entity\":\"sensor.rain\",\"state\":null}").state == "unknown"
+    assert module_says("garden", "{\"event\":\"garden_rain\",\"data\":{\"mm\":3}}").state == "garden_rain"
+    assert module_says("garden", "{\"notice\":\"dry\",\"message\":\"Water it\"}").state == "garden_dry"
+    for bad in ["no", "[]", "{}", "{\"entity\":\"light\"}", "{\"entity\":\"person.me\",\"state\":\"home\"}", "{\"entity\":\"automation.x\",\"state\":\"on\"}", "{\"entity\":\"light.Shed\",\"state\":\"on\"}", "{\"event\":\"state_changed\"}", "{\"notice\":\"A b\"}"] { assert !module_says("garden", bad).trouble.is_empty() }
+}
+
+test "modules.json" {
+    let all = read_modules("[{\"name\":\"a\",\"command\":[\"python3\",\"./a.py\"],\"settings\":{\"host\":\"x\"}},{\"name\":\"a\",\"command\":[\"b\"]},{\"name\":\"A b\",\"command\":[\"c\"]},{\"name\":\"d\",\"command\":[]}]") catch { _ => { assert false; return } }
+    assert all.len() == 1 && all[0].argv("/house") == ["python3", "/house/modules/a/a.py"]
+}

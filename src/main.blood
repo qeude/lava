@@ -620,6 +620,11 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let gear = Gear { names: Map.new() }
             if std.sys.Fs.exists("${args[1]}/devices.json")? { gear = std.json.decode<Gear>(std.sys.Fs.read_text("${args[1]}/devices.json")?)? }
             home.equip(gear)
+            let modules: Vec<Module> = []
+            if std.sys.Fs.exists("${args[1]}/modules.json")? { modules = read_modules(std.sys.Fs.read_text("${args[1]}/modules.json")?) catch { _ => { std.sys.Stdio.eprintln("lava: modules.json can't be read, no module runs"); [] } } }
+            home.expect_modules(modules)
+            // A trial gives no order, and Lava cannot hold back what a module does.
+            if home.mute { modules = [] }
             if home.mute { gear.matter = Matter {} }
             home.await_matter(gear.matter)
             home.raise_sky()
@@ -652,7 +657,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let posts: std.sync.Channel<Post> = std.sync.Channel.new(64)
             defer std.sync.Channel.release(move posts)
             let orders: Vec<std.sync.Channel<Order>> = []
-            for _ in 0..12u64 { orders.push(std.sync.Channel.new(64)) }
+            for _ in 0..13u64 { orders.push(std.sync.Channel.new(64)) }
             defer { for q in move orders { std.sync.Channel.release(move q) } }
             let reports: std.sync.Channel<Report> = std.sync.Channel.new(512)
             defer std.sync.Channel.release(move reports)
@@ -709,6 +714,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], orders[11], turns, reports, bell) }
                 let printer_book = fork { work_prints(gear.printer, dir, args[3], turns, reports, bell) }
                 let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
+                let module_hands = fork { work_modules(modules, dir, orders[12], reports, bell) }
                 let cover_ears = fork { hear_covers(passes, orders[6]) }
                 try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
                 // Asked to stop: what is not kept yet is kept first.
@@ -741,6 +747,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.tasks.Task.join_ok(move printer_hands)
                 std.tasks.Task.join_ok(move printer_eye)
                 std.tasks.Task.join_ok(move printer_book)
+                std.tasks.Task.join_ok(move module_hands)
             }
             1
         } catch { _ => { std.sys.Stdio.eprintln("lava: can't start: home.json, state.json or the port"); 1 } }

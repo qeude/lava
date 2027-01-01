@@ -23,7 +23,8 @@ pub struct Group { entity: str, members: Vec<str>, all: bool, icon: str = "" }
 pub struct Order { entity: str, service: str, data: str, context: str, user: str }
 
 /// What a device says of one of its entities. An empty context: it said so by itself.
-pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "" }
+/// `module`: the module that says it, `name`: what it calls the entity, `gone`: the entity leaves.
+pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "", module: str = "", name: str = "", gone: bool = false }
 
 /// The entities of the devices; each stays "unavailable" until its device answers.
 pub fn Home.equip(mut h: Home, gear: Gear) needs { std.sys.Clock, std.sys.Random } {
@@ -113,6 +114,7 @@ fn Home.place(mut h: Home, id: str, name: str, platform: str, device: str, state
 /// Takes in what the devices said.
 pub fn Home.learn(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
     if !r.trouble.is_empty() { h.complain(r.entity, r.trouble) }
+    if !r.module.is_empty() { h.admit(r); return }
     if r.entity == "notice" { if r.more[1].1.is_empty() { h.dismiss(r.state) } else { h.notify(r.state, r.more[0].1, r.more[1].1) }; return }
     if r.state.is_empty() && r.more.is_empty() { return }
     let more: Map<str, str> = Map.new()
