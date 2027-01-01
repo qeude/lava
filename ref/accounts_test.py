@@ -255,10 +255,14 @@ def listening():
 def journal():
     """Nobody writes the log in the name of Lava, nor without end."""
     w = Socket(guest); say = lambda m: w.call("call_service", domain="system_log", service="write", service_data={"message": m})["success"]
-    say("one\nlava: forged line\r\x1b[2Jtwo\u2028three\u0085four"); check("a message is one line", "lava: forged" not in "".join("|" + x for x in log().split("\n") if x.startswith("lava: forged")) and "one\\nlava: forged line\\r?[2Jtwo?three?four" in log(), log()[-300:])
-    say("é" * 100000); check("and not a long one", max(map(len, log().split("\n"))) < 1200)
-    before = log().count("\n"); [say(f"again {i}") for i in range(300)]; check("nor one of many", log().count("\n") - before <= 62, log().count("\n") - before)
-    Phone(guest, "Two\nlava: forged name", "l1").say("fire_event", {"event_type": "state_changed"}); check("nor does the name of a phone", "\nlava: forged name" not in log())
+    def written(what):
+        """Waits for the log, which comes just after the answer."""
+        end = time.time() + 5
+        while what not in log() and time.time() < end: time.sleep(.02)
+    say("one\nlava: forged line\r\x1b[2Jtwo\u2028three\u0085four"); written("four"); check("a message is one line", "lava: forged" not in "".join("|" + x for x in log().split("\n") if x.startswith("lava: forged")) and "one\\nlava: forged line\\r?[2Jtwo?three?four" in log(), log()[-300:])
+    say("é" * 100000); written("éé"); check("and not a long one", max(map(len, log().split("\n"))) < 1200)
+    before = log().count("\n"); [say(f"again {i}") for i in range(300)]; written("left out"); check("nor one of many", "left out" in log() and log().count("\n") - before <= 62, log().count("\n") - before)
+    Phone(guest, "Two\nlava: forged name", "l1").say("fire_event", {"event_type": "state_changed"}); time.sleep(.5); check("nor does the name of a phone", "\nlava: forged name" not in log())
 
 def disk():
     """An account fills neither the disk nor the memory."""
