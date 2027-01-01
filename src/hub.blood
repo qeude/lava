@@ -66,6 +66,7 @@ pub fn new_hub(v: Vaulted, seed: [u8], now: u64) -> Option<Hub> {
     for t in v.nodes { h.peers.push(peer_of(t, now)) }
     .Some(h)
 }
+fn ip4_of(s: str) -> Option<std.sys.Ipv4Addr> { .Some(std.sys.Ipv4Addr.parse(s) catch { _ => return .None }) }
 fn ip_of(s: str) -> Option<std.sys.Ipv6Addr> { .Some(std.sys.Ipv6Addr.parse(s) catch { _ => return .None }) }
 fn peer_of(t: Tenant, now: u64) -> Peer {
     let p = Peer { id: t.id, late: now + GRACE * SECOND, again: now }

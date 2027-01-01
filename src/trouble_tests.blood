@@ -206,3 +206,16 @@ test "a request that comes slowly is read again only when it may be whole" {
     rx.push_bytes([0u8])
     assert !p.receive(mut rx)
 }
+
+test "a cover comes from the internet only" {
+    for a in ["8.8.8.8", "100.63.0.1", "100.128.0.1", "172.32.0.1", "192.0.1.1", "2606:4700::1111"] { assert is_public(a) }
+    for a in ["", "localhost", "0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.0.0.1", "192.168.1.1", "198.18.0.1", "224.0.0.251", "255.255.255.255",
+        "::", "::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "64:ff9b::7f00:1", "2001::1", "2002:7f00:1::", "fc00::1", "fd7a:115c:a1e0::1", "fe80::1", "ff02::fb"] { assert !is_public(a) }
+    provide { std.sys.Host } {
+        assert cover_source("http://192.168.1.9:1400/getaa?s=1", "192.168.1.9") == "192.168.1.9"
+        assert cover_source("http://8.8.8.8/a.jpg", "192.168.1.9") == "8.8.8.8"
+        for bad in ["http://192.168.1.9/a", "http://192.168.1.9:80/a", "http://192.168.1.8:1400/a", "http://127.0.0.1:8123/", "http://2130706433/", "http://0x7f.1/", "http://localhost/", "http://[::1]/", "http://[::ffff:127.0.0.1]/", "http://-h/", "nothing", ""] { assert cover_source(bad, "192.168.1.9") == "" }
+    }
+    assert is_picture(hex("ffd8ffe000104a4649460001")) && is_picture(hex("89504e470d0a1a0a0000000d")) && is_picture(hex("474946383961010001000000")) && is_picture(hex("524946460000000057454250"))
+    assert !is_picture(hex("524946460000000057415645")) && !is_picture(std.bytes.of_str("<html><body></body></html>")) && !is_picture([])
+}
