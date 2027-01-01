@@ -39,6 +39,7 @@ LONG = int(os.environ.get("LONG", 80))
 # A print of LONG seconds, which pauses and stops as a real one.
 def pretend(d):
     slot = next((s for s in d['ams_mapping'] if s >= 0), 254)
+    time.sleep(3)  # as the real one, it says nothing at first
     change({'gcode_state': 'PREPARE', 'stg_cur': 2, 'subtask_name': d['subtask_name'], 'mc_percent': 0, 'layer_num': 0, 'total_layer_num': 160, 'mc_remaining_time': 30, 'print_error': 0, 'nozzle_temper': 120, 'nozzle_target_temper': 220, 'bed_temper': 48, 'bed_target_temper': 65}); time.sleep(6)
     change({'gcode_state': 'RUNNING', 'stg_cur': 0, 'nozzle_temper': 220, 'bed_temper': 65, 'ams': {'tray_now': str(slot)}})
     at = 0

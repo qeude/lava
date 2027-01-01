@@ -165,7 +165,7 @@ const BLIND: u64 = 1200
 fn Book.filming(b: Book, status: str, dir: str) -> str {
     let .Some(i) = b.open() else { return "film" }
     if !b.film || status == "pause" || status.is_empty() { return "film" }
-    let every = if b.prints[i].planned == 0 { 10 } else { std.num.max(b.prints[i].planned * 60 / FRAMES, 2) }
+    let every = if b.prints[i].planned == 0 { 10 } else { std.num.max((b.prints[i].planned * 60 + FRAMES / 2) / FRAMES, 2) }
     "film $every $dir/prints/film-${b.prints[i].began}"
 }
 
@@ -251,7 +251,7 @@ fn Book.next_tape(mut b: Book, dir: str, shelf: Vec<(str, u64)>, zone: time.Time
         let folder = "$dir/prints/tape-$began"
         let size: u64 = 0
         for f in all { size += f.1 }
-        for f in all { if !(std.sys.Fs.exists("$folder/${f.0}.ok") ?? false) { return .Some((f.0.clone(), began, std.num.max(size / FRAME_BYTES / FRAMES.to_u64(), 1))) } }
+        for f in all { if !(std.sys.Fs.exists("$folder/${f.0}.ok") ?? false) { return .Some((f.0.clone(), began, std.num.max((size / FRAME_BYTES + FRAMES.to_u64() / 2) / FRAMES.to_u64(), 1))) } }
         std.sys.Fs.rename(folder, "$dir/prints/film-$began") catch { _ => () }
         let _ = b.develop(dir)
         b.prints[i].taped = true
@@ -278,8 +278,8 @@ fn drop_pictures(folder: str, name: str) needs { std.sys.Fs } {
 // ---- its card ----
 
 /// What the printer filmed by itself: a file every ten minutes.
-fn Printer.recordings(set: Printer, trust: str) -> Option<Vec<(str, u64)>> needs { std.sys.Process } {
-    let .Some(text) = set.card(trust, "ipcam/", []) else { return .None }
+fn Printer.recordings(set: Printer, trust: str, dir: str, turns: std.sync.Channel<Turn>) -> Option<Vec<(str, u64)>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(text) = set.card(trust, "ipcam/", [], dir, turns) else { return .None }
     let all: Vec<(str, u64)> = []
     for row in text.split("\n") {
         let l = row.clone()
@@ -293,10 +293,15 @@ fn Printer.recordings(set: Printer, trust: str) -> Option<Vec<(str, u64)>> needs
     all.sort_by({ a, c => a.0.cmp(c.0) })
     .Some(all)
 }
-fn Printer.card(set: Printer, trust: str, folder: str, orders: Vec<str>) -> Option<str> needs { std.sys.Process } {
+fn Printer.card(set: Printer, trust: str, folder: str, orders: Vec<str>, dir: str, turns: std.sync.Channel<Turn>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let config = "user = ${quote("bblp:${set.code}")}\n"
     for o in orders { config.push("quote = ${quote("*$o")}\n") }
-    run_tool(["curl", "-sS", "-m", "120", "--connect-timeout", "10", "-K", "-", "--cacert", trust.clone(), "--connect-to", "${set.serial}:990:${set.host}:990", "ftps://${set.serial}/$folder"], config, .Capture)
+    let list = "$dir/prints/card"
+    std.sys.Fs.make_dir_all("$dir/prints") catch { _ => return .None }
+    defer { std.sys.Fs.remove(list) catch { _ => () } }
+    if !fetched(["curl", "-sS", "-m", "120", "--connect-timeout", "10", "-K", "-", "--cacert", trust.clone(), "--connect-to", "${set.serial}:990:${set.host}:990", "-o", list.clone(), "ftps://${set.serial}/$folder"], config, turns) { return .None }
+    // An empty folder leaves no file.
+    .Some(std.sys.Fs.read_text(list) catch { _ => "" })
 }
 
 /// Keeps the book. `dir`: the folder of the house; `release`: the words of the faults, and who vouches for the printers.
@@ -361,7 +366,7 @@ pub fn work_prints(set: Printer, dir: str, release: str, zone: time.TimeZone, er
                 changed = true
             }
         } else if b.film && rests && wanted == 0 && std.sys.Clock.now() > after {
-            if shelf is .None { shelf = set.recordings(trust) }
+            if shelf is .None { shelf = set.recordings(trust, dir, turns) }
             if shelf is .Some(all) {
                 let before = b.awaited(dir, all, zone).0
                 if b.next_tape(dir, all, zone) is .Some(t) {
@@ -386,14 +391,17 @@ pub fn work_prints(set: Printer, dir: str, release: str, zone: time.TimeZone, er
                         let _ = line.try_send(Order { entity: shown.clone(), service: "start", data: ask, context: o.context.clone(), user: o.user.clone() })
                     } },
                     "erase_video" => for i in 0..b.prints.len() { if b.prints[i].began == began { b.prints[i].video = false; b.prints[i].taped = true; changed = true; std.sys.Fs.remove("$dir/prints/$began.mp4") catch { _ => () } } },
-                    "look_at_card" | "erase_card" => if set.recordings(trust) is .Some(all) {
+                    "look_at_card" | "erase_card" => if set.recordings(trust, dir, turns) is .Some(all) {
                         let kept = all.clone()
                         if o.service == "erase_card" {
                             // The last one may be under way.
                             let busy = b.open() is .Some(_)
                             let gone = if busy && !all.is_empty() { all[..all.len() - 1].to_vec() } else { all.clone() }
-                            let _ = set.card(trust, "timelapse/", gone.map { f => "DELE ipcam/${f.0}" })
-                            kept = set.recordings(trust) ?? all
+                            let _ = set.card(trust, "timelapse/", gone.map { f => "DELE ipcam/${f.0}" }, dir, turns)
+                            // What was half fetched will not be whole.
+                            if !taping.0.is_empty() { let _ = errands.try_send(Fetching {}) }
+                            for p in b.prints { let half = "$dir/prints/tape-${p.began}"; if std.sys.Fs.exists(half) ?? false { std.sys.Fs.remove_tree(half) catch { _ => () } } }
+                            kept = set.recordings(trust, dir, turns) ?? all
                         }
                         shelf = .Some(kept)
                         changed = true

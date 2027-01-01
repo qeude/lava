@@ -81,7 +81,7 @@ fn mqtt_read(rx: [u8]) -> Option<Packet> {
 // ---- what it says ----
 
 /// What is known of the printer. `told`: what was last said of each entity, so that only news goes out.
-struct Printing { got: Map<str, Val> = Map.new(), told: Map<str, str> = Map.new(), warm: Map<str, i64> = Map.new(), ends: i64 = 0, signal: i64 = 0, key: str = "", deaf: bool = false }
+struct Printing { got: Map<str, Val> = Map.new(), told: Map<str, str> = Map.new(), warm: Map<str, i64> = Map.new(), ends: i64 = 0, signal: i64 = 0, key: str = "", deaf: bool = false, sent: u64 = 0 }
 
 /// The name by which the things of a list are told apart.
 fn named(v: Val) -> str { for k in ["id", "node"] { if v.member(k) is .Some(x) { return x.show(time.TimeZone.utc()) } }; "" }
@@ -332,7 +332,7 @@ fn melts(kind: str) -> str { let k = std.text.ascii_upper_str(kind).trim().clone
 /// Prints a file of its card again. `slots`: for each filament of the file, the spool that gives it, 0 to 3, or -1 for the one hung outside.
 fn Printing.start(p: Printing, v: Val) -> (str, str) {
     if !p.free() { return ("", "the printer takes this order only in developer mode") }
-    if p.status() == "unknown" || p.busy() { return ("", "the printer is busy") }
+    if !among(p.status(), ["idle", "finish", "failed"]) { return ("", "the printer is busy") }
     let slots = as_list(v.member("slots"))
     let reels = as_list(v.member("spools"))
     if slots.is_empty() || slots.len() != reels.len() { return ("", "each filament needs its spool") }
@@ -342,6 +342,7 @@ fn Printing.start(p: Printing, v: Val) -> (str, str) {
     for i in 0..reels.len() {
         let slot = nearest(amount(slots[i]) ?? -2.0)
         let kind = word_at(reels[i], "kind")
+        if melts(kind).is_empty() { return ("", "the file does not name its filaments") }
         let fits = false
         for s in held { if nearest(amount(s.member("slot") ?? .None) ?? -5.0) == slot + 1 && melts(word_at(s, "type")) == melts(kind) { fits = true } }
         if !fits || slot < -1 || slot > 3 { return ("", "spool ${slot + 1} does not hold $kind") }
@@ -434,6 +435,8 @@ pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>,
                             let role = set.role(o.entity)
                             if role.is_empty() { continue }
                             let (line, no) = p.order(role, o)
+                            // It takes the printer seconds to say that it prints: a second touch must not send the print twice.
+                            if role == "history" && !line.is_empty() { if p.sent != 0 && now < p.sent + 30 * SECONDS { line = ""; no = "a print was just sent" } else { p.sent = now } }
                             if !line.is_empty() && up { child.write_all(mqtt_say("device/${set.serial}/request", line)) catch { _ => open = false } }
                             if !no.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: no }) }
                         },
@@ -602,8 +605,9 @@ test "printing a file again" {
         // Never with a filament that melts otherwise, a spool that is not there, or while it prints.
         assert p.start(ask("0")).0.is_empty() && p.start(ask("1")).0.is_empty() && p.start(ask("-1")).0.is_empty() && p.start(ask("")).0.is_empty()
         assert melts("PLA Basic") == melts("pla") && melts("PETG") != melts("PLA")
-        p.got.insert("gcode_state", text("RUNNING"))
-        assert p.start(ask("3")).0.is_empty()
+        // Nor with a filament without a name, which an empty spool would suit.
+        assert p.start(read_json("{\"file\":\"cache/A.3mf\",\"plate\":\"1\",\"spools\":[{\"id\":1,\"kind\":\"\"}],\"slots\":[-1]}")).0.is_empty()
+        for s in ["RUNNING", "INIT"] { p.got.insert("gcode_state", text(s)); assert p.start(ask("3")).0.is_empty() }
     }
 }
 

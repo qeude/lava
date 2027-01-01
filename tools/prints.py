@@ -60,10 +60,12 @@ for f in loose:
 path = f'{DIR}/prints.json'
 book = json.load(open(path)) if os.path.exists(path) else {'prints': []}
 mine = {(row['began'], row['name']) for row, _ in found}
+films = {p['began']: {k: p[k] for k in ('video', 'taped') if k in p} for p in book['prints'] if (p['began'], p['name']) in mine}
 book['prints'] = [p for p in book['prints'] if p['result'] != 'unknown' or p['ended'] or (p['began'], p['name']) not in mine]  # found again: written anew
 have = {p['began'] for p in book['prints']}
 os.makedirs(f'{DIR}/prints', mode=0o700, exist_ok=True)
 for row, picture in found:
+    row.update(films.get(row['began'], {}))
     while row['began'] in have: row['began'] += 1
     have.add(row['began'])
     if picture:
