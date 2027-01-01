@@ -61,7 +61,7 @@ fn memory_of(pid: u32, what: str) -> u64 needs { std.sys.Fs } {
 fn try_module(m: Module, dir: str, span: u64, orders: Vec<Order>) -> (bool, str) needs { Modules } {
     let (wrong, advice, log, more): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
     let all: Vec<Tried> = []
-    let devices: Vec<str> = []
+    let (devices, told): (Vec<str>, Vec<str>) = ([], [])
     let done: Vec<str> = []
     let began = std.sys.Clock.now()
     let .Some(child) = m.start(dir) else { return (false, "{\"ok\":false,\"name\":${quote(m.name)},\"problems\":[${quote("can't run ${m.argv(dir)[0]}")}]}") }
@@ -83,7 +83,10 @@ fn try_module(m: Module, dir: str, span: u64, orders: Vec<Order>) -> (bool, str)
             if first == 0 { first = now }
             if !r.trouble.is_empty() { wrong.push("${r.trouble}: ${line[..line.floor_char_boundary(std.num.min(line.len(), 200))].clone()}"); continue }
             if r.entity == "event" || r.entity == "notice" { more.push(line.clone()); continue }
-            if r.entity == "device" { devices.push(r.state.clone()); continue }
+            if r.entity == "device" {
+                match devices.find_index({ x => x == r.state }) { .Some(i) => { told[i] = line.clone() }, .None => { devices.push(r.state.clone()); told.push(line.clone()) } }
+                continue
+            }
             if r.gone { all.retain({ x => x.entity != r.entity }); continue }
             let at = match all.find_index({ x => x.entity == r.entity }) { .Some(i) => i, .None => { all.push(Tried { entity: r.entity.clone() }); all.len() - 1 } }
             if !r.name.is_empty() { all[at].name = r.name.clone() }
@@ -138,7 +141,7 @@ fn try_module(m: Module, dir: str, span: u64, orders: Vec<Order>) -> (bool, str)
         shown.push("{\"entity\":${quote(x.entity)},\"name\":${quote(x.name)},\"state\":${quote(x.state)},\"device\":${quote(x.device)},\"attributes\":${Val.Dict(x.attrs.clone()).json(time.TimeZone.utc())}}")
     }
     let ok = wrong.is_empty()
-    let out = "{\"ok\":$ok,\"name\":${quote(m.name)},\"problems\":${json_list(wrong)},\"advice\":${json_list(advice)},\"first_word_ms\":${if first == 0 { "null" } else { "${(first - began) / 1000000}" }},\"memory_kb\":$now_kb,\"memory_peak_kb\":$peak,\"devices\":${json_list(devices)},\"entities\":[${std.text.join(shown, ",")}],\"orders\":[${std.text.join(done, ",")}],\"events\":[${std.text.join(more, ",")}],\"log\":${json_list(log)}}"
+    let out = "{\"ok\":$ok,\"name\":${quote(m.name)},\"problems\":${json_list(wrong)},\"advice\":${json_list(advice)},\"first_word_ms\":${if first == 0 { "null" } else { "${(first - began) / 1000000}" }},\"memory_kb\":$now_kb,\"memory_peak_kb\":$peak,\"devices\":[${std.text.join(told, ",")}],\"entities\":[${std.text.join(shown, ",")}],\"orders\":[${std.text.join(done, ",")}],\"events\":[${std.text.join(more, ",")}],\"log\":${json_list(log)}}"
     (ok, out)
 }
 

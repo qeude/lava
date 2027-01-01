@@ -99,7 +99,7 @@ def search(words):
         if not all_in(words, text): continue
         also = m.get("supported_by")
         out.append({"domain": d, "name": m.get("name"), "iot_class": m.get("iot_class"), "libraries": m.get("requirements", []), "port": also or d, "hurdles": hurdles(all.get(also, m) if also else m)})
-    return {"ok": bool(out), "integrations": out}
+    return {"ok": bool(out), "integrations": out, **({} if out else {"problems": ["no integration has this in its name. Many go by what the device speaks, such as ipp for printers: see what `find` says of it"]})}
 
 
 def all_in(words, text): return all(w in text for w in words)
@@ -166,6 +166,12 @@ def hear_names(b, sender, found):
 
 def call_out(nets, to, packets, seconds, hear):
     socks = []
+    # An answer to a port of ours is 512 bytes at most, and a printer shared by a computer says more: what is told to everyone is heard too.
+    for n in nets if to[1] == 5353 else []:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        try: s.bind((to[0], to[1])); s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(to[0]) + n.ip.packed); s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, n.ip.packed)
+        except OSError: s.close(); continue
+        s.setblocking(False); socks.append(s)
     for n in nets:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((str(n.ip), 0)); s.setblocking(False); socks.append(s)
     began, told = time.time(), 0
@@ -194,7 +200,7 @@ def describe(url, ip):
     return {k: m.group(1).strip() for k in ("deviceType", "friendlyName", "manufacturer", "manufacturerURL", "modelName", "modelDescription", "modelNumber", "serialNumber") if (m := re.search(rf"<{k}>([^<]*)</{k}>", text))}
 
 
-def find(seconds):
+def find(words, seconds):
     z = home_assistant(); known = manifests(z)
     zeroconf, homekit = generated(z, "zeroconf", "ZEROCONF"), generated(z, "zeroconf", "HOMEKIT")
     ssdp, dhcp = generated(z, "ssdp", "SSDP"), generated(z, "dhcp", "DHCP")
@@ -204,7 +210,7 @@ def find(seconds):
     asks = []
     for i in range(0, len(types), 20):
         some = types[i:i + 20]
-        asks.append(struct.pack("!6H", 0, 0, len(some), 0, 0, 0) + b"".join(b"".join(bytes([len(p)]) + p.encode() for p in t.split(".")) + b"\0\0\x0c\x80\x01" for t in some))
+        asks.append(struct.pack("!6H", 0, 0, len(some), 0, 0, 0) + b"".join(b"".join(bytes([len(p)]) + p.encode() for p in t.split(".")) + b"\0\0\x0c\0\x01" for t in some))
     names, upnp, devices = {}, {}, {}
     call_out(nets, ("224.0.0.251", 5353), asks, seconds, lambda b, who: hear_names(b, who, names))
     search_all = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n"
@@ -242,8 +248,10 @@ def find(seconds):
     out = []
     for d in sorted(devices.values(), key=lambda d: (not d["integrations"], ipaddress.ip_address(d["ip"]))):
         d["integrations"] = [{"domain": k, "name": known.get(k, {}).get("name"), "why": v, "hurdles": hurdles(known.get(k, {}))} for k, v in d["integrations"].items()]
+        if not all_in([w.lower() for w in words], json.dumps(d, ensure_ascii=False).lower()): continue
+        if not words: del d["says"]
         out.append(d)
-    return {"ok": True, "devices": out, "note": "No integration does not mean no device: many are only known by their address. Ask the owner what it is, then use search."}
+    return {"ok": bool(out), "devices": out, "note": "`find WORD` shows all that the devices with this word say of themselves." if out and not words else "No integration does not mean no device: many are only known by their address. Ask the owner what it is, then use search."}
 
 
 # ---- a module to fill in ----
@@ -319,7 +327,7 @@ def port(domain, d):
     strings = json.loads(z.read(base + "strings.json")) if base + "strings.json" in files else {}
     fields = {}
     for step in strings.get("config", {}).get("step", {}).values():
-        for k, v in step.get("data", {}).items(): fields.setdefault(k, step.get("data_description", {}).get(k) or v)
+        for k, v in step.get("data", {}).items(): fields.setdefault(k, next((x for x in (step.get("data_description", {}).get(k), v) if x and not x.startswith("[%key")), ""))
     said = new(domain, d, {k: "" for k in fields} or {"host": ""})
     spec = d / "spec"
     for n in files: out = spec / "integration" / n[len(base):]; out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(z.read(n))
@@ -334,10 +342,10 @@ def port(domain, d):
              f"- Home Assistant {HA}, `{domain}`, {m.get('iot_class') or 'no iot_class'}: {m.get('documentation')}", f"- It talks by: {', '.join(ways) or 'see the library'}",
              f"- Kinds a module may bring: {', '.join(k for k in kinds if k in KINDS) or 'none'}", *([f"- Left out, no module may bring them: {', '.join(k for k in kinds if k not in KINDS)}"] if set(kinds) - KINDS else []),
              *[f"- Hurdle: {h}" for h in hurdles(m)], *([f"- It is found by: {json.dumps({k: m[k] for k in ('zeroconf', 'ssdp', 'homekit', 'dhcp') if k in m}, ensure_ascii=False)}"] if {"zeroconf", "ssdp", "homekit", "dhcp"} & set(m) else []), "",
-             "## Settings that the integration asks for", "", *([f"- `{k}`: {v}" for k, v in fields.items()] or ["None: see config_flow.py."]), "",
+             "## Settings that the integration asks for", "", *([f"- `{k}`" + (f": {v}" if v else "") for k, v in fields.items()] or ["None."]), "", "Their defaults are in `spec/integration/config_flow.py`. Put them in `module.json`, with numbers as numbers.", "",
              "## To read", "", *[f"- `{p.relative_to(d)}`, {size(p)} lines" for p in sorted(spec.glob("integration/*.py"))], "",
              *[f"- `spec/library/{l['library'].split('=')[0].split('[')[0]}`: {l['library']}, " + (l["problem"] if "problem" in l else f"{l['lines']} lines, licence {l['licence'] or 'not said'}, stands on {', '.join(l['needs']) or 'nothing'}") for l in libs],
-             *([f"- `spec/tests`: {tests} files of Home Assistant's tests. `fixtures/` is what real devices answered, `snapshots/` the entities that come of it."] if tests else ["- No tests could be fetched."]), ""]
+             *([f"- `spec/tests`: {tests} files of Home Assistant's tests. `fixtures/` is what real devices answered, at times already read by the library, `snapshots/` the entities that come of it."] if tests else ["- No tests could be fetched."]), ""]
     (d / "PORT.md").write_text("\n".join(brief))
     return {**said, "read_first": str(d / "PORT.md"), "talks_by": ways, "hurdles": hurdles(m), "kinds": kinds, "libraries": libs, "test_files": tests}
 
@@ -384,13 +392,13 @@ def build(d, arch):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); s = p.add_subparsers(dest="verb", required=True)
-    s.add_parser("find").add_argument("--seconds", type=float, default=4)
+    q = s.add_parser("find"); q.add_argument("words", nargs="*"); q.add_argument("--seconds", type=float, default=4)
     s.add_parser("search").add_argument("words", nargs="+")
     for v in ("port", "new"): q = s.add_parser(v); q.add_argument("name"); q.add_argument("dir", nargs="?")
     q = s.add_parser("build"); q.add_argument("dir"); q.add_argument("--arch", choices=sorted(DEBS), default={"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine()))
     a = p.parse_args()
     try:
-        if a.verb == "find": out = find(a.seconds)
+        if a.verb == "find": out = find(a.words, a.seconds)
         elif a.verb == "search": out = search(a.words)
         elif a.verb == "build": out = build(pathlib.Path(a.dir).resolve(), a.arch)
         else: out = (port if a.verb == "port" else new)(a.name, pathlib.Path(a.dir).resolve() if a.dir else ROOT / "build/modules" / a.name)
