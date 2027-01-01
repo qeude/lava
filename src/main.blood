@@ -750,8 +750,8 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
                 let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
                 let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }
-                let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], orders[11], turns, reports, bell) }
-                let printer_book = fork { work_prints(gear.printer, dir, args[3], zone, fetchings, fetched_well, orders[13], turns, orders[11], looks, reports, bell) }
+                let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], language, orders[11], turns, reports, bell) }
+                let printer_book = fork { work_prints(gear.printer, dir, args[3], language, zone, fetchings, fetched_well, orders[13], turns, orders[11], looks, reports, bell) }
                 let printer_errands = fork { work_fetching(fetchings, fetched_well) }
                 let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
                 let module_hands = fork { work_modules(modules, dir, orders[12], reports, bell) }
