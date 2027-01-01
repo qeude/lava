@@ -61,4 +61,4 @@ This works for the devices listed in the README, and for a Home Assistant in Doc
 3. `ref/whole.sh build/trial` runs the trial, and compares every entity with the real one.
 4. `tools/build.sh` builds for the Raspberry Pi, then `tools/switch.sh go` stops Home Assistant and starts Lava in its place, on a 64-bit Raspberry Pi. If a step fails, Home Assistant starts again. Nothing of it is removed, and the script says how to go back.
 
-Other tools: `tools/matter.sh` pairs Matter devices, and `tools/printer.py` adds a Bambu Lab A1 mini.
+Other tools: `tools/matter.sh` pairs Matter devices, and `tools/printer.py` adds a Bambu Lab A1 mini. Its history reads the files of the printer with `unzip`, and its films are made with `ffmpeg`.

@@ -3,15 +3,15 @@
 namespace lava
 
 @derive(std.Json, std.Eq)
-pub struct Reel { kind: str = "", color: str = "" }
+pub struct Reel { kind: str = "", color: str = "", id: i64 = 0 }
 
-/// One print. `title`: what it is called when its name only tells its settings. `began`, `ended` in seconds, `planned` in minutes. `result`: empty while it runs, then "finish", "failed", "cancelled", or "unknown" when nobody was there to see.
+/// One print. `file`, `plate`: where it is on the card; `video`: whether it was filmed; `taped`: nothing more to hope from the films of the card. `title`: what it is called when its name only tells its settings. `began`, `ended` in seconds, `planned` in minutes. `result`: empty while it runs, then "finish", "failed", "cancelled", or "unknown" when nobody was there to see.
 @derive(std.Json)
-pub struct Print { began: i64, ended: i64 = 0, name: str = "", title: str = "", result: str = "", grams: f64 = 0.0, planned: i64 = 0, layers: i64 = 0, spools: Vec<Reel> = [], picture: bool = false }
+pub struct Print { began: i64, ended: i64 = 0, name: str = "", title: str = "", result: str = "", grams: f64 = 0.0, planned: i64 = 0, layers: i64 = 0, spools: Vec<Reel> = [], picture: bool = false, file: str = "", plate: str = "", video: bool = false, taped: bool = false }
 
-/// `told`: the last wait that was told of, so that it is told once.
+/// `film`: whether prints are filmed. `told`: the last wait that was told of, so that it is told once.
 @derive(std.Json)
-pub struct Book { prints: Vec<Print> = [], told: str = "" }
+pub struct Book { prints: Vec<Print> = [], told: str = "", film: bool = false }
 
 /// What the driver says of the print under way.
 @derive(std.Eq)
@@ -94,7 +94,7 @@ fn Print.learn(mut p: Print, doc: str) -> str {
     p.grams = parse_float(quoted_after(doc, "key=\"weight\" value=\"")) ?? 0.0
     p.planned = nearest(parse_float(quoted_after(doc, "key=\"prediction\" value=\"")) ?? 0.0) / 60
     let all: Vec<Reel> = []
-    for part in doc.split("<filament id") { if !part.contains("used_g=") { continue }; all.push(Reel { kind: quoted_after(part, " type=\""), color: quoted_after(part, " color=\"") }) }
+    for part in doc.split("<filament id") { if !part.contains("used_g=") { continue }; all.push(Reel { kind: quoted_after(part, " type=\""), color: quoted_after(part, " color=\""), id: std.num.parse_i64(quoted_after(part, "=\"")) ?? 0 }) }
     if !all.is_empty() { p.spools = all }
     let plate = quoted_after(doc, "key=\"index\" value=\"")
     if plate.is_empty() || plate.len() > 3 || !all_digits(plate) { "1" } else { plate }
@@ -139,6 +139,8 @@ fn Printer.look_up(set: Printer, mut p: Print, dir: str, trust: str, turns: std.
         if !fetched(argv, "user = ${quote("bblp:${set.code}")}\n", turns) { if turns.is_closed() { return false }; continue }
         let .Some(doc) = run_tool(["unzip", "-p", file.clone(), "Metadata/slice_info.config"], "", .Capture) else { continue }
         let plate = p.learn(doc)
+        p.plate = plate.clone()
+        p.file = place.replace(name, p.name)
         // A model of MakerWorld goes by its settings, "0.2mm layer, 2 walls, 15% infill".
         if p.name.contains("mm layer") && run_tool(["unzip", "-p", file.clone(), "3D/3dmodel.model"], "", .Capture) is .Some(model) { p.title = title_of(model) }
         let picture = "$dir/prints/${p.began}.png"
@@ -150,29 +152,268 @@ fn Printer.look_up(set: Printer, mut p: Print, dir: str, trust: str, turns: std.
     false
 }
 
+// ---- films ----
+
+/// How many pictures make a film: half a minute.
+const FRAMES: i64 = 900
+/// What a picture weighs on the card, about.
+const FRAME_BYTES: u64 = 172000
+/// A small picture lighter than this shows nothing: something covers the camera. A covered one weighs 600 bytes, a desk 4000.
+const BLIND: u64 = 1200
+
+/// What the camera is to film now, in its own words.
+fn Book.filming(b: Book, status: str, dir: str) -> str {
+    let .Some(i) = b.open() else { return "film" }
+    if !b.film || status == "pause" || status.is_empty() { return "film" }
+    let every = if b.prints[i].planned == 0 { 10 } else { std.num.max((b.prints[i].planned * 60 + FRAMES / 2) / FRAMES, 2) }
+    "film $every $dir/prints/film-${b.prints[i].began}"
+}
+
+/// Makes the films of what is done. ffmpeg works at leisure: nobody waits for it. One thread and a short look ahead: 150 MB, where the service of deploy/ is held to 200. 8 MB at most, which is what a page is sent at once.
+fn Book.develop(mut b: Book, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let changed = false
+    for i in 0..b.prints.len() {
+        let folder = "$dir/prints/film-${b.prints[i].began}"
+        if b.prints[i].result.is_empty() || !(std.sys.Fs.exists(folder) ?? false) { continue }
+        let n = (std.sys.Fs.list(folder) catch { _ => [] }).len()
+        let out = "$dir/prints/${b.prints[i].began}.mp4"
+        let argv: Vec<str> = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-threads", "1", "-framerate", "30", "-pattern_type", "glob", "-i", "$folder/*.jpg", "-vf", "scale=1280:-2", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-rc-lookahead", "10", "-bf", "0", "-crf", "26", "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-fs", "8000000", out.clone()]
+        if n >= 20 && run_tool(argv, "", .Null) is .Some(_) { b.prints[i].video = true; changed = true } else { std.sys.Fs.remove(out) catch { _ => () } }
+        std.sys.Fs.remove_tree(folder) catch { _ => () }
+    }
+    changed
+}
+
+// ---- the films of before ----
+// The printer films every print on its card, a file every ten minutes. It gives them at 200 KB a second, whatever one does: ten minutes of print take eleven to come.
+// So they come one by one while it does nothing, and only the pictures that serve are kept.
+
+/// Something long to run on the side. Without words, it stops what runs.
+pub struct Fetching { argv: Vec<str> = [], input: str = "" }
+
+/// Runs one errand after the other, and says of each, once, whether it went well.
+pub fn work_fetching(errands: std.sync.Channel<Fetching>, done: std.sync.Channel<bool>) needs { Prints } {
+    while true {
+        let job = errands.recv() catch { _ => return }
+        if job.argv.is_empty() { continue }
+        let well = false
+        let c = std.sys.spawn_io(std.sys.argv_command(job.argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => { let _ = done.try_send(false); continue } }
+        c.write_all(std.bytes.of_str(job.input)) catch { _ => () }
+        c.close_stdin()
+        let dropped = false
+        while !dropped {
+            let gone: Option<std.sys.Exit> = c.try_wait() catch { _ => .None }
+            if gone is .Some(e) { well = e is .Code { code: 0 }; break }
+            match move errands.recv_timeout(200000000) { .Ok(j) => dropped = j.argv.is_empty(), .Err(.Closed) => dropped = true, .Err(.Timeout) => () }
+        }
+        std.sys.IoChild.abort(move c)
+        let _ = done.try_send(well)
+    }
+}
+
+/// "ipcam-record.2026-12-22_23-06-49.142.avi" began then, by the clock of the printer.
+fn tape_began(name: str, zone: time.TimeZone) -> i64 {
+    if name.len() < 32 || !std.text.is_ascii(name) { return 0 }
+    let hour = name[24..32].clone()
+    parse_stamp(zone, "${name[13..23]} ${hour.replace("-", ":")}")
+}
+fn parse_stamp(zone: time.TimeZone, s: str) -> i64 { if parse_time(zone, s) is .Some(.Time { ns, .. }) { floor_div(ns, 1000000000) } else { 0 } }
+
+/// The files of the card that film print `i`. Only those printed before Lava knew the printer: their hours were read on the card, so both go by the same clock.
+fn Book.tapes(b: Book, i: u64, shelf: Vec<(str, u64)>, zone: time.TimeZone) -> Vec<(str, u64)> {
+    let p = b.prints[i].clone()
+    if p.video || p.taped || p.ended != 0 || p.result.is_empty() || p.planned == 0 { return [] }
+    let end = p.began + p.planned * 90 + 600
+    if i + 1 < b.prints.len() { end = std.num.min(end, b.prints[i + 1].began - 60) }
+    shelf.filter({ f => { let t = tape_began(f.0, zone); t >= p.began - 60 && t < end } })
+}
+
+/// What is still to come from the card: how many prints, and how many bytes.
+fn Book.awaited(b: Book, dir: str, shelf: Vec<(str, u64)>, zone: time.TimeZone) -> (u64, u64) needs { std.sys.Fs } {
+    let n: u64 = 0
+    let size: u64 = 0
+    for i in 0..b.prints.len() {
+        let all = b.tapes(i, shelf, zone)
+        if !all.is_empty() { n += 1 }
+        for f in all { if !(std.sys.Fs.exists("$dir/prints/tape-${b.prints[i].began}/${f.0}.ok") ?? false) { size += f.1 } }
+    }
+    (n, size)
+}
+
+/// The next file to take from the card, for which print, and one picture out of how many; the last prints come first. When all those of a print are there, its film is made.
+fn Book.next_tape(mut b: Book, dir: str, shelf: Vec<(str, u64)>, zone: time.TimeZone) -> Option<(str, i64, u64)> needs { std.sys.Process, std.sys.Fs } {
+    let i = b.prints.len()
+    while i > 0 {
+        i -= 1
+        let all = b.tapes(i, shelf, zone)
+        if all.is_empty() { continue }
+        let began = b.prints[i].began
+        let folder = "$dir/prints/tape-$began"
+        let size: u64 = 0
+        for f in all { size += f.1 }
+        for f in all { if !(std.sys.Fs.exists("$folder/${f.0}.ok") ?? false) { return .Some((f.0.clone(), began, std.num.max((size / FRAME_BYTES + FRAMES.to_u64() / 2) / FRAMES.to_u64(), 1))) } }
+        std.sys.Fs.rename(folder, "$dir/prints/film-$began") catch { _ => () }
+        let _ = b.develop(dir)
+        b.prints[i].taped = true
+        return .None
+    }
+    .None
+}
+
+/// Takes one picture out of `every` from a file of the card, as it comes: the file itself is never kept.
+fn Printer.tape(set: Printer, trust: str, name: str, every: u64, folder: str) -> Fetching {
+    let script = "set -o pipefail; curl -sS -f --connect-timeout 10 --speed-limit 1000 --speed-time 60 -K - --cacert \"$1\" --connect-to \"$2\" \"$3\" | nice -n 15 ffmpeg -nostdin -y -loglevel quiet -threads 1 -f avi -i pipe:0 -vf \"select=not(mod(n\\,$4)),scale=1280:-2\" -fps_mode passthrough -q:v 4 \"$5\" -vf scale=160:-2:flags=area -frames:v 1 -q:v 4 -f image2 -update 1 \"$6\""
+    Fetching { argv: ["bash", "-c", script, "tape", trust.clone(), "${set.serial}:990:${set.host}:990", "ftps://${set.serial}/ipcam/$name", "$every", "$folder/$name-%05d.jpg", "$folder/eye"], input: "user = ${quote("bblp:${set.code}")}\n" }
+}
+
+/// Whether the camera was covered, as soon as the first picture is there.
+fn blind(folder: str) -> bool needs { std.sys.Fs } {
+    let n = (std.sys.Fs.read("$folder/eye") catch { _ => return false }).len()
+    n > 0 && n < BLIND
+}
+fn drop_pictures(folder: str, name: str) needs { std.sys.Fs } {
+    for f in std.sys.Fs.list(folder) catch { _ => [] } { if f.name.starts_with(name) { std.sys.Fs.remove("$folder/${f.name}") catch { _ => () } } }
+}
+
+// ---- its card ----
+
+/// What the printer filmed by itself: a file every ten minutes.
+fn Printer.recordings(set: Printer, trust: str, dir: str, turns: std.sync.Channel<Turn>) -> Option<Vec<(str, u64)>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(text) = set.card(trust, "ipcam/", [], dir, turns) else { return .None }
+    let all: Vec<(str, u64)> = []
+    for row in text.split("\n") {
+        let l = row.clone()
+        let at = l.find("ipcam-record.") catch { _ => continue }
+        let words: Vec<str> = []
+        let front = l[..at].clone()
+        for w in front.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() < 5 { continue }
+        all.push((l[at..].trim().clone(), std.num.parse_u64(words[4]) ?? 0))
+    }
+    all.sort_by({ a, c => a.0.cmp(c.0) })
+    .Some(all)
+}
+fn Printer.card(set: Printer, trust: str, folder: str, orders: Vec<str>, dir: str, turns: std.sync.Channel<Turn>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let config = "user = ${quote("bblp:${set.code}")}\n"
+    for o in orders { config.push("quote = ${quote("*$o")}\n") }
+    let list = "$dir/prints/card"
+    std.sys.Fs.make_dir_all("$dir/prints") catch { _ => return .None }
+    defer { std.sys.Fs.remove(list) catch { _ => () } }
+    if !fetched(["curl", "-sS", "-m", "120", "--connect-timeout", "10", "-K", "-", "--cacert", trust.clone(), "--connect-to", "${set.serial}:990:${set.host}:990", "-o", list.clone(), "ftps://${set.serial}/$folder"], config, turns) { return .None }
+    // An empty folder leaves no file.
+    .Some(std.sys.Fs.read_text(list) catch { _ => "" })
+}
+
 /// Keeps the book. `dir`: the folder of the house; `release`: the words of the faults, and who vouches for the printers.
-pub fn work_prints(set: Printer, dir: str, release: str, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+/// `errands`, `done`: what runs on the side, and how it went.
+/// `line`: where the orders of the driver go; `looks`: those of the camera.
+pub fn work_prints(set: Printer, dir: str, release: str, zone: time.TimeZone, errands: std.sync.Channel<Fetching>, done: std.sync.Channel<bool>, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, line: std.sync.Channel<Order>, looks: std.sync.Channel<str>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
     let shown = set.entities.lookup("history") ?? ""
-    if shown.is_empty() { while true { let _ = turns.recv() catch { _ => return } } }
+    if shown.is_empty() { while true { let _ = orders.recv() catch { _ => return } } }
+    let trust = "$release/bambu.pem"
     let path = "$dir/prints.json"
     let b: Book = try { std.json.decode<Book>(std.sys.Fs.read_text(path)?)? } catch { _ => Book {} }
     let token = random_hex(16)
     let changed = true
     let edition: u64 = 0
+    let status = ""
+    let filmed = "film"
+    // What the card holds, once it was asked. `taping`: the file that comes, and for which print.
+    let shelf: Option<Vec<(str, u64)>> = .None
+    let taping: (str, i64) = ("", 0)
+    let after: u64 = 0
+    let misses: u64 = 0
     // The print whose file is still to be read, when, and how many times it was tried.
     let wanted: i64 = 0
     let due: u64 = 0
     let tries: u64 = 0
+    let _ = b.develop(dir)
     while true {
         if changed {
             changed = false
             edition += 1
-            let done = b.prints.filter { p => !p.result.is_empty() }.len()
-            let _ = reports.try_send(Report { entity: shown.clone(), state: "$done", more: [("book", quote("/api/lava/prints?token=$token")), ("edition", "$edition")] })
+            while b.prints.len() > MOST_PRINTS { for end in ["png", "mp4"] { std.sys.Fs.remove("$dir/prints/${b.prints[0].began}.$end") catch { _ => () } }; b.prints = b.prints[1..].to_vec() }
+            std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(b)), .Stable) catch { _ => { let _ = reports.try_send(Report { entity: shown.clone(), state: "", trouble: "prints.json can't be written" }) } }
+            let count = b.prints.filter { p => !p.result.is_empty() }.len()
+            let held = shelf.clone() ?? []
+            let size: u64 = 0
+            for f in held { size += f.1 }
+            let left = b.awaited(dir, held, zone)
+            let _ = reports.try_send(Report { entity: shown.clone(), state: "$count", more: [("book", quote("/api/lava/prints?token=$token")), ("edition", "$edition"), ("card_files", "${held.len()}"), ("card_bytes", "$size"), ("awaited", "${left.0}"), ("awaited_bytes", "${left.1}"), ("coming", "${taping.1}")] })
+            if set.entities.lookup("film") is .Some(e) { let _ = reports.try_send(Report { entity: e.clone(), state: if b.film { "on" } else { "off" } }) }
             bell.wake()
         }
-        let now = std.sys.Clock.now()
-        match move turns.recv_timeout(if wanted == 0 { 3600 * SECONDS } else if due > now { due - now } else { 0 }) {
+        let film = b.filming(status, dir)
+        if film != filmed {
+            filmed = film.clone()
+            if b.open() is .Some(i) { if film != "film" { std.sys.Fs.make_dir_all("$dir/prints/film-${b.prints[i].began}") catch { _ => () } } }
+            let _ = looks.send(film)
+        }
+        // The films of the card give way to a print, which needs the printer whole.
+        let rests = among(status, ["idle", "finish", "failed"]) && b.open() is .None
+        if !taping.0.is_empty() {
+            let folder = "$dir/prints/tape-${taping.1}"
+            if !rests || !b.film || blind(folder) { let _ = errands.try_send(Fetching {}) }
+            if done.try_recv() is .Ok(got) {
+                let covered = blind(folder)
+                let well = got || covered
+                if covered { drop_pictures(folder, taping.0) }
+                std.sys.Fs.remove("$folder/eye") catch { _ => () }
+                misses = if well { 0 } else { misses + 1 }
+                // A file that never comes whole gives what it gave.
+                if rests && b.film && (well || misses >= 3) { misses = 0; std.sys.Fs.write("$folder/${taping.0}.ok", []) catch { _ => () } } else if rests && b.film { after = std.sys.Clock.now() + 300 * SECONDS } else { misses = 0 }
+                taping = ("", 0)
+                changed = true
+            }
+        } else if b.film && rests && wanted == 0 && std.sys.Clock.now() > after {
+            if shelf is .None { shelf = set.recordings(trust, dir, turns) }
+            if shelf is .Some(all) {
+                let before = b.awaited(dir, all, zone).0
+                if b.next_tape(dir, all, zone) is .Some(t) {
+                    let folder = "$dir/prints/tape-${t.1}"
+                    std.sys.Fs.make_dir_all(folder) catch { _ => () }
+                    taping = (t.0.clone(), t.1)
+                    let _ = errands.try_send(set.tape(trust, t.0, t.2, folder))
+                    changed = true
+                } else if before > 0 { changed = true } else { after = std.sys.Clock.now() + 3600 * SECONDS }
+            } else { after = std.sys.Clock.now() + 300 * SECONDS }
+        }
+        // An order waits half a second at most.
+        match move orders.recv_timeout(500000000) {
+            .Ok(o) => {
+                if set.role(o.entity) == "film" { b.film = o.service == "turn_on"; after = 0; changed = true; continue }
+                if o.entity != shown { continue }
+                let data = read_json(o.data)
+                let began = nearest(amount(data.member("print") ?? .None) ?? 0.0)
+                match o.service {
+                    "print" => for p in b.prints { if p.began == began && !p.result.is_empty() {
+                        let ask = "{\"name\":${quote(p.name)},\"file\":${quote(p.file)},\"plate\":${quote(p.plate)},\"spools\":${std.json.encode(p.spools)},\"slots\":${(data.member("slots") ?? .None).json(time.TimeZone.utc())}}"
+                        let _ = line.try_send(Order { entity: shown.clone(), service: "start", data: ask, context: o.context.clone(), user: o.user.clone() })
+                    } },
+                    "erase_video" => for i in 0..b.prints.len() { if b.prints[i].began == began { b.prints[i].video = false; b.prints[i].taped = true; changed = true; std.sys.Fs.remove("$dir/prints/$began.mp4") catch { _ => () } } },
+                    "look_at_card" | "erase_card" => if set.recordings(trust, dir, turns) is .Some(all) {
+                        let kept = all.clone()
+                        if o.service == "erase_card" {
+                            // The last one may be under way.
+                            let busy = b.open() is .Some(_)
+                            let gone = if busy && !all.is_empty() { all[..all.len() - 1].to_vec() } else { all.clone() }
+                            let _ = set.card(trust, "timelapse/", gone.map { f => "DELE ipcam/${f.0}" }, dir, turns)
+                            // What was half fetched will not be whole.
+                            if !taping.0.is_empty() { let _ = errands.try_send(Fetching {}) }
+                            for p in b.prints { let half = "$dir/prints/tape-${p.began}"; if std.sys.Fs.exists(half) ?? false { std.sys.Fs.remove_tree(half) catch { _ => () } } }
+                            kept = set.recordings(trust, dir, turns) ?? all
+                        }
+                        shelf = .Some(kept)
+                        changed = true
+                    },
+                    _ => (),
+                }
+                continue
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => (),
+        }
+        match move turns.try_recv() {
             .Ok(t) => {
                 // The first one with words: an error comes before the remarks of its health system.
                 let words = ""
@@ -180,23 +421,22 @@ pub fn work_prints(set: Printer, dir: str, release: str, turns: std.sync.Channel
                 let news: Vec<Feat> = []
                 let was = match b.open() { .Some(i) => b.prints[i].name.clone(), .None => "" }
                 changed = b.turn(t, words, wall() / 1000000000, mut news)
+                status = t.status.clone()
                 for n in news {
                     let _ = reports.try_send(Report { entity: "event", state: "lava_print", more: [("what", quote(n.what)), ("name", quote(n.name)), ("title", quote(n.title)), ("message", quote(n.message))] })
                     bell.wake()
                 }
-                if b.open() is .Some(i) { if b.prints[i].name != was || b.prints[i].grams == 0.0 && tries == 0 { wanted = b.prints[i].began; tries = 0; due = std.sys.Clock.now() + 3 * SECONDS } }
+                match b.open() {
+                    .Some(i) => if b.prints[i].name != was || b.prints[i].grams == 0.0 && tries == 0 { wanted = b.prints[i].began; tries = 0; due = std.sys.Clock.now() + 3 * SECONDS },
+                    .None => if changed { if filmed != "film" { filmed = "film"; let _ = looks.send("film"); std.sys.Clock.sleep(std.time.seconds(1)) }; let _ = b.develop(dir) },
+                }
             },
-            .Err(.Closed) => return,
-            .Err(.Timeout) => if wanted != 0 {
+            .Err(_) => if wanted != 0 && std.sys.Clock.now() > due {
                 tries += 1
-                for i in 0..b.prints.len() { if b.prints[i].began == wanted { let p = b.prints[i].clone(); if set.look_up(mut p, dir, "$release/bambu.pem", turns) { b.prints[i] = p; wanted = 0; changed = true } } }
+                for i in 0..b.prints.len() { if b.prints[i].began == wanted { let p = b.prints[i].clone(); if set.look_up(mut p, dir, trust, turns) { b.prints[i] = p; wanted = 0; changed = true } } }
                 // The card may be busy taking the file in.
                 if tries >= 4 { wanted = 0 } else { due = std.sys.Clock.now() + 30 * SECONDS }
             },
-        }
-        if changed {
-            while b.prints.len() > MOST_PRINTS { std.sys.Fs.remove("$dir/prints/${b.prints[0].began}.png") catch { _ => () }; b.prints = b.prints[1..].to_vec() }
-            std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(b)), .Stable) catch { _ => { let _ = reports.try_send(Report { entity: shown.clone(), state: "", trouble: "prints.json can't be written" }) } }
         }
     }
 }
@@ -241,10 +481,23 @@ test "the book of prints" {
     assert b.turn(t, "", 30000, mut news) && b.prints.len() == 5 && b.prints[3].result == "unknown" && b.prints[4].name == "B" && news.len() == 3
 }
 
+test "the films of the card" {
+    let utc = time.TimeZone.utc()
+    let name: fn(str) -> str = { h => "ipcam-record.2026-12-22_$h.142.avi" }
+    let at = tape_began(name("23-06-49"), utc)
+    assert at == parse_stamp(utc, "2026-12-22 23:06:49") && at > 1700000000 && tape_began("index", utc) == 0
+    let b = Book { prints: [Print { began: at - 9000, planned: 300, result: "finish" }, Print { began: at - 9, planned: 20, result: "finish" }, Print { began: at - 9, ended: at, planned: 31, result: "finish" }] }
+    let shelf: Vec<(str, u64)> = [(name("22-06-49"), 5), (name("23-06-49"), 7), (name("23-17-52"), 7), (name("23-59-59"), 7)]
+    b.prints[2].began = at + 86400
+    assert b.tapes(0, shelf, utc).len() == 1 && b.tapes(1, shelf, utc).len() == 2 && b.tapes(2, shelf, utc).is_empty()
+    b.prints[1].taped = true
+    assert b.tapes(1, shelf, utc).is_empty()
+}
+
 test "what the slicer wrote" {
     let p = Print { began: 1 }
     assert p.learn("<plate><metadata key=\"index\" value=\"3\"/><metadata key=\"prediction\" value=\"3250\"/><metadata key=\"weight\" value=\"15.91\"/><filament id=\"1\" tray_info_idx=\"GFU02\" type=\"TPU-AMS\" color=\"#000000\" used_g=\"15.91\"/><filament id=\"2\" type=\"PLA\" color=\"#FFFFFF\" used_g=\"1\"/></plate>") == "3"
-    assert p.grams == 15.91 && p.planned == 54 && p.spools == [Reel { kind: "TPU-AMS", color: "#000000" }, Reel { kind: "PLA", color: "#FFFFFF" }]
+    assert p.grams == 15.91 && p.planned == 54 && p.spools == [Reel { kind: "TPU-AMS", color: "#000000", id: 1 }, Reel { kind: "PLA", color: "#FFFFFF", id: 2 }]
     assert p.learn("<html>") == "1"
     assert title_of("<metadata name=\"Title\">Tom &amp;amp; Jerry </metadata>") == "Tom & Jerry" && title_of("<model>") == ""
 }

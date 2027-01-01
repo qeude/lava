@@ -29,6 +29,8 @@ ALL = [
     ('stop', 'button.a1_mini_arreter', 'Arrêter', {'icon': 'mdi:stop'}, 0),
     ('camera', 'image.a1_mini_camera', 'Caméra', {}, 0),
     ('history', 'sensor.a1_mini_historique', 'Historique', {'unit_of_measurement': 'impressions', 'icon': 'mdi:history'}, 0),
+    ('film', 'switch.a1_mini_filmer', 'Filmer les impressions', {'icon': 'mdi:movie-open-play'}, 0),
+    ('record', 'switch.a1_mini_carte', 'Enregistrement sur la carte', {'icon': 'mdi:sd'}, 0),
     ('wifi', 'sensor.a1_mini_wifi', 'Wi-Fi', {'unit_of_measurement': 'dBm', 'device_class': 'signal_strength', 'state_class': 'measurement'}, 1),
 ]
 

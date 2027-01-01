@@ -44,7 +44,7 @@ for f in whole:
         z = zipfile.ZipFile(f'{KEEP}/{f}'); plate = xml.fromstring(z.read('Metadata/slice_info.config')).find('plate')
         if plate is None: continue
         meta = {m.get('key'): m.get('value') for m in plate.findall('metadata')}
-        row = {'began': days[f], 'name': f[:-4], 'title': title(z, f), 'grams': float(meta.get('weight') or 0), 'planned': int(meta.get('prediction') or 0) // 60, 'spools': [{'kind': x.get('type'), 'color': x.get('color')[:7]} for x in plate.findall('filament')]}
+        row = {'began': days[f], 'name': f[:-4], 'title': title(z, f), 'grams': float(meta.get('weight') or 0), 'planned': int(meta.get('prediction') or 0) // 60, 'spools': [{'kind': x.get('type'), 'color': x.get('color')[:7], 'id': int(x.get('id'))} for x in plate.findall('filament')], 'file': 'cache/' + f, 'plate': meta.get('index', '1')}
         small = f"Metadata/plate_{meta.get('index', 1)}_small.png"
         found.append((row, z.read(small) if small in z.namelist() else None))
     except (OSError, KeyError, zipfile.BadZipFile) as e: print('left out:', f, e)
@@ -59,6 +59,12 @@ for f in loose:
 
 path = f'{DIR}/prints.json'
 book = json.load(open(path)) if os.path.exists(path) else {'prints': []}
+# A print found again is written anew, but keeps its hour and its film. Two files of the same minute are a second apart in the book.
+for row, _ in found:
+    near = [p for p in book['prints'] if p['name'] == row['name'] and p['result'] == 'unknown' and not p['ended'] and 0 <= p['began'] - row['began'] < 60]
+    if near:
+        old = min(near, key=lambda p: p['began'])
+        book['prints'].remove(old); row.update({k: old[k] for k in ('began', 'video', 'taped') if k in old})
 have = {p['began'] for p in book['prints']}
 os.makedirs(f'{DIR}/prints', mode=0o700, exist_ok=True)
 for row, picture in found:

@@ -25,7 +25,7 @@
 | Govee thermometer | yes | none to give |
 | Zigbee bulb and remote | the dongle opens; both were already silent under Home Assistant | simulator: 192 steps against ZHA (`ref/zigbee_test.py`) |
 | Midea air conditioner | no, it is unplugged | simulator, against the original integration (`ref/midea_test.py`) |
-| Bambu Lab A1 mini | yes: state, spools, camera, book of prints; event `lava_print` when one ends, fails or waits for somebody | real lamp, camera and card; the rest on a simulator (`ref/printer.mjs` with `ref/bambu_sim.py`) |
+| Bambu Lab A1 mini | yes: state, spools, camera, book of prints with a film of each (those the printer kept on its card are fetched while it rests), printing again; event `lava_print` when one ends, fails or waits for somebody | real lamp, camera and card; the rest on a simulator (`ref/printer.mjs` and `ref/reprint.mjs` with `ref/bambu_sim.py`) |
 | Matter | none in the house yet | 12 virtual devices made with matter.js, against Home Assistant (`ref/matter_test.mjs`); the official sample application |
 
 ## With a real phone
