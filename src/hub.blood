@@ -534,7 +534,8 @@ pub fn Hub.packet(mut h: Hub, b: [u8], from: std.sys.SocketAddr, now: u64) needs
     if l.code == 5 { h.reported(k, l, p, now); return }
     if h.peers[k].chat == l.chat && h.peers[k].stage is .Filling {
         if l.code == 4 {
-            let span = uint_in(l.body, p, 2) ?? PULSE
+            // Never longer than what was asked for.
+            let span = std.num.min(uint_in(l.body, p, 2) ?? PULSE, SLOW_PULSE)
             h.mail.close(l.chat, now)
             h.peers[k].sub = uint_in(l.body, p, 0) ?? 0
             // The time to say it five times if it gets lost.

@@ -5,6 +5,195 @@ namespace lava
 /// Numbers no device should send.
 const WILD: [str; 9] = ["9223372036854775807", "-9223372036854775808", "18446744073709551615", "1e300", "-1e300", "\"1e300\"", "\"-1e300\"", "-1", "0.5"]
 
+test "a Matter device that wants to be quiet for centuries" {
+    provide { std.sys.Host } {
+        for span in [60u64, 601, 18446744073, 18446744073709551615] {
+            let v = KEYS.clone()
+            v.nodes.push(Tenant { id: SELF_NODE, at: "fe80::1", port: 5540, scope: 2 })
+            let t = toy_of(v)
+            let h = new_hub(v, Vec.filled(16, 4u8), 1) ?? Hub { vault: v, realm: Realm {}, mail: new_mail(Vec.filled(16, 4u8)) }
+            h.tick(1)
+            converse(mut h, mut t, 1)
+            let ask = t.last()
+            t.mail.say(ask.chat, DEVICE, 5, report_of(8, [("1/6/0", 0)], false, false), true, 1)
+            converse(mut h, mut t, 1)
+            t.mail.say(ask.chat, DEVICE, 4, agreed_to(8, span), true, 1)
+            converse(mut h, mut t, 1)
+            assert h.peers[0].stage is .Here && h.peers[0].span <= (SLOW_PULSE + 60) * SECOND
+        }
+    }
+}
+
+test "Matter values beyond all measure" {
+    for w in WILD {
+        let v = read_json(w)
+        let _ = openness(v)
+        for row in MATTER_ROWS {
+            let values: Map<str, Val> = Map.new()
+            for list in [of_row(row, "r"), of_row(row, "o")] { for p in list.split(",") { values.insert("1/$p", v.clone()) } }
+            let _ = read_as(row, values, 1, 1700000000)
+            let _ = write_as(row, v)
+        }
+    }
+    assert openness(.Int(2500)) == .Some(75) && openness(.Int(-5)) == .Some(100)
+}
+
+test "a printer that says anything" {
+    provide { std.sys.Host } {
+        for w in WILD {
+            let p = Printing {}
+            let _ = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"RUNNING\",\"stg_cur\":$w,\"mc_percent\":$w,\"mc_remaining_time\":$w,\"layer_num\":$w,\"total_layer_num\":$w,\"nozzle_temper\":$w,\"nozzle_target_temper\":5,\"bed_temper\":5,\"bed_target_temper\":$w,\"spd_lvl\":$w,\"wifi_signal\":$w,\"print_error\":$w,\"hms\":[{\"attr\":$w,\"code\":$w}],\"ams\":{\"tray_now\":$w,\"ams\":[{\"id\":$w,\"tray\":[{\"id\":$w,\"tray_type\":\"PLA\",\"tray_color\":\"12345é\"}]}]}}}")
+            let _ = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"RUNNING\",\"mc_remaining_time\":1,\"nozzle_temper\":-1e300,\"wifi_signal\":-1e300}}")
+            let _ = p.turn()
+            p.got.insert("gcode_state", text("IDLE"))
+            let _ = p.start(read_json("{\"file\":\"a\",\"plate\":\"1\",\"spools\":[{\"id\":$w,\"kind\":\"PLA\"}],\"slots\":[$w]}"))
+            let b = Book { prints: [Print { began: 1700000000, result: "finish" }, Print { began: 1700000100, result: "finish" }] }
+            let _ = b.prints[0].learn("key=\"prediction\" value=\"${w.replace("\"", "")}\"")
+            let _ = b.tapes(0, [("ipcam-record.2026-12-22_23-06-49.142.avi", 5)], time.TimeZone.utc())
+        }
+    }
+}
+
+test "a shutter and its group beyond all measure" {
+    for w in WILD {
+        let b = Blind {}
+        b.take(read_json("{\"current_position\":$w,\"target_position\":$w}"))
+        assert b.at >= -1 && b.at <= 100 && b.to >= -1 && b.to <= 100
+    }
+}
+
+test "a Zigbee remote with a battery beyond all measure" {
+    provide { std.sys.Host } {
+        let h = hive_of()
+        h.things[REMOTE].memo.build = "1.0.0"
+        // Attribute 33 of cluster 1, told as eight bytes where one is due.
+        let b: Vec<u8> = [0x18, 1, 10, 33, 0, 0x27]
+        for _ in 0..8u64 { b.push(255) }
+        h.heard_zcl(REMOTE, way_to(1), b, 1)
+        assert h.things[REMOTE].last("1:33") == 510
+    }
+}
+
+fn hive_of() -> Hive {
+    let all: Map<str, str> = Map.new()
+    for k in ["light", "battery", "firmware", "identify", "button_on", "button_off", "button_left", "button_right", "on_level", "start_up_behavior"] { all.insert(k.clone(), "test.$k") }
+    let bulb = ZigbeeThing { ieee: "00:11:22:33:44:55:66:77", nwk: 1, entities: all.clone() }
+    let remote = ZigbeeThing { ieee: "77:66:55:44:33:22:11:00", nwk: 2, entities: all }
+    Hive { set: Zigbee { bulb: bulb.clone(), remote: remote.clone() }, lamp: Lamp {}, things: [
+        Thing { memo: bulb.memo(), ieee: ieee_bytes(bulb.ieee), set: bulb.clone(), sleepy: false, silence: 7200, answers: true },
+        Thing { memo: remote.memo(), ieee: ieee_bytes(remote.ieee), set: remote.clone(), sleepy: true, silence: 21600, answers: true },
+    ] }
+}
+
+test "a Zigbee network that says anything stops nobody" {
+    provide { std.sys.Host, std.os.Libc } {
+        let w = Whim {}
+        let clusters: [u64; 12] = [0, 1, 3, 4, 5, 6, 8, 25, 0x20, 0x300, 0x13, 0x8000]
+        for version in [13u64, 14] {
+            let h = hive_of()
+            // Nobody is at the other end: what it would send goes nowhere.
+            let d = Dongle { version, lost: "none", ieee: Vec.filled(8, 9u8) }
+            for i in 0..6000u64 {
+                let now = i * SECOND / 50 + 1
+                let thing = w.roll(2)
+                if w.roll(4) == 0 { h.freshen(thing, now); for a in mut h.asks { if a.phase == 0 { a.phase = 1 + w.roll(2) } } }
+                // A message of a device: an answer to a reading, a report, a command, or none of these.
+                let data: Vec<u8> = [[0x18u8, 8, 9, 0, 1][w.roll(5)], if h.asks.is_empty() { w.roll(256).to_u8() } else { h.asks[w.roll(h.asks.len())].number }, w.roll(12).to_u8()]
+                for _ in 0..w.roll(4) { put_low(mut data, w.roll(40), 2); if w.roll(2) == 0 { data.push(0) }; data.push(w.roll(256).to_u8()); for _ in 0..w.roll(9) { data.push(w.roll(256).to_u8()) } }
+                let b: Vec<u8> = Vec.zeroed_u8(if version >= 14 { 31 } else { 19 })
+                b[0] = w.roll(5).to_u8()
+                let c = clusters[w.roll(clusters.len())]
+                b[3] = (c & 255).to_u8()
+                b[4] = (c >> 8).to_u8()
+                b[5] = if w.roll(4) == 0 { 0 } else { 1 }
+                b[6] = b[5]
+                let signal: u64 = if version >= 14 { 12 } else { 14 }
+                b[signal] = w.roll(4).to_u8()
+                b[b.len() - 1] = data.len().to_u8()
+                b.push_bytes(data)
+                if w.roll(4) == 0 { b = w.spoil(b) }
+                h.told(mut d, match w.roll(9) { 0 => 63, 1 => 36, 2 => 25, _ => 69 }, b)
+                if w.roll(20) == 0 { h.tick(now) }
+                h.said = []
+                if h.asks.len() > 200 { h.asks = []; h.duties = [] }
+                d.lost = "none"
+            }
+        }
+    }
+}
+
+test "packets that say anything stop nobody" {
+    let w = Whim {}
+    let token = hex("000102030405060708090a0b0c0d0e0f")
+    let miio = miio_pack(token, 7, 1000, "{\"id\":7,\"method\":\"miIO.info\"}")
+    let names = name_asks([("aa.b._matter._tcp.local", SRV), ("aa.local", AAAA)])
+    names[2] = 0x84
+    names[7] = 4
+    for (kind, body) in [(PTR, hex("0161c00c")), (SRV, hex("0000000015a40161c00c")), (TXT, hex("095349493d3530303030085341493d35303030")), (AAAA, hex("fe800000000000000000000000000001"))] {
+        names.push(0xc0)
+        names.push(12)
+        names.push_u16_be(kind.to_u16())
+        names.push_bytes([0u8, 1, 0, 0, 0, 9])
+        names.push_u16_be(body.len().to_u16())
+        names.push_bytes(body)
+    }
+    let message = mqtt_say("device/x/report", "{\"print\":{}}")
+    let ears = Ears {}
+    assert ears.hear(names, 2)
+    for _ in 0..20000u64 {
+        let _ = miio_open(token, w.spoil(miio))
+        let _ = ears.hear(w.spoil(names), 2)
+        let m = w.spoil(message)
+        let _ = mqtt_read(m)
+        let _ = camera_read(m)
+    }
+    // Serial line: noise, and whole frames with anything in them.
+    let line = Ash {}
+    line.reset()
+    line.take(hex("c1020b0a527e"), 0)
+    for i in 0..20000u64 {
+        line.out = []
+        let f = ash_frame(w.roll(256).to_u8(), w.spoil(hex("00000004")))
+        line.take(if w.roll(3) == 0 { w.spoil(f) } else { f }, i)
+        line.got = []
+        if w.roll(10) == 0 { line.send([1, 2, 3], i) }
+        if !line.open { line.reset(); line.take(hex("c1020b0a527e"), i) }
+    }
+}
+
+test "an air conditioner that says anything stops nobody" {
+    let w = Whim {}
+    let whole: Vec<u8> = Vec.filled(30, 0u8)
+    for _ in 0..20000u64 {
+        let u = Unit { air: Air {} }
+        let m = w.spoil(whole)
+        for k in 0..w.roll(20) { if k < m.len() { m[k] = w.roll(256).to_u8() } }
+        if !m.is_empty() { m[0] = [0xc0u8, 0xb0, 0xb1, 0xb5, 0xa0, 0xa1, 0xc1][w.roll(7)] }
+        u.take(air_frame(3, 3, m), 1000000000000)
+        u.take(w.spoil(air_frame(3, 3, m)), 1000000000000)
+        let _ = u.attrs()
+        let _ = u.state()
+        let t = Tunnel { cipher: Aes.new(Vec.filled(32, 7u8)) }
+        t.rest = w.spoil(hex("8370003020660000"))
+        let out: Vec<Vec<u8>> = []
+        let _ = t.unwrap(mut out)
+        let _ = air_unpack(w.spoil(air_pack(1, 1700000000000000000, m)))
+    }
+}
+
+test "a speaker that says anything stops nobody" {
+    let w = Whim {}
+    let doc = std.bytes.of_str("<item id=\"a\"><dc:title>Été</dc:title><resMD>no</resMD><res x=\"1\">x-sonosapi:s1?a=1&amp;b=2</res><empty/></item>")
+    for _ in 0..20000u64 {
+        let s = std.text.from_utf8_lossy(w.spoil(doc))
+        for k in ["res", "dc:title", "empty", "item"] { let _ = xml_of(s, k) }
+        let _ = mark_of(s, "x")
+        let _ = seconds_of(s.replace("<", ":"))
+        let _ = whole_answer(s, true)
+        let _ = answer_length(std.bytes.of_str(s))
+    }
+}
+
 test "a request that comes slowly is read again only when it may be whole" {
     let head = "POST / HTTP/1.1\r\nContent-Length: 100000\r\n\r\n"
     let b = std.bytes.Bytes.new()

@@ -113,7 +113,8 @@ fn amount(v: Val) -> Option<f64> {
     if v is .Text(s) { return parse_float(s.replace("dBm", "")) }
     v.number()
 }
-fn nearest(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+/// Never so great that a sum or a product of two overflows, which would end the server: the printer may say anything.
+fn nearest(x: f64) -> i64 { std.f64.floor(std.f64.clamp(x, -1.0e12, 1.0e12) + 0.5).to_i64() }
 fn apart(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
 
 fn Printing.at(p: Printing, key: str) -> Val { p.got.lookup(key) ?? .None }
@@ -187,7 +188,7 @@ fn spool(t: Val, slot: str, used: bool, mut all: Vec<str>, mut here: str) {
     let color = word_at(t, "tray_color")
     // What it says remains of a spool is left out: the holder of an A1 mini reads the chip and measures nothing.
     if used && !kind.is_empty() { here = kind.clone() }
-    all.push("{\"slot\":$slot,\"kind\":${quote(kind)},\"color\":${if color.len() < 6 || kind.is_empty() { "null" } else { quote("#${color[..6].clone()}") }},\"used\":$used,\"type\":${quote(word_at(t, "tray_type"))}}")
+    all.push("{\"slot\":$slot,\"kind\":${quote(kind)},\"color\":${if kind.is_empty() { "null" } else { match std.text.get_view(color, 0, 6) { .Some(c) => quote("#$c"), .None => "null" } }},\"used\":$used,\"type\":${quote(word_at(t, "tray_type"))}}")
 }
 
 /// Takes in one message. False when it says nothing of the state.
@@ -251,7 +252,8 @@ fn Printing.tell(mut p: Printing, set: Printer, now: i64, texts: str) -> Vec<Rep
     if name.is_empty() { name = p.words("gcode_file") }
     p.say(set, mut said, "task", if name.is_empty() { "unknown" } else if name.len() > 250 { "${std.text.from_utf8_lossy(std.bytes.of_str(name)[..240])}…" } else { name })
     p.say(set, mut said, "progress", if status == "idle" { "unknown" } else { "${std.num.clamp(p.n("mc_percent"), 0, 100)}" })
-    let left = p.n("mc_remaining_time")
+    // In minutes, two years at most.
+    let left = std.num.clamp(p.n("mc_remaining_time"), 0, 1051200)
     p.say(set, mut said, "remaining", if busy { "$left" } else { "unknown" })
     // It counts in minutes: the end moves only when it is off by more than that.
     let end = if busy && status != "pause" && left > 0 { now / 60000000000 + left } else { 0 }

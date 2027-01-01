@@ -33,8 +33,8 @@ fn Blind.report(b: Blind, entity: str) -> Report {
 }
 /// Where the service says it is. What we asked is forgotten once it is there, or once the service speaks of a move itself.
 fn Blind.take(mut b: Blind, v: Val) {
-    if (v.member("current_position") ?? .None).number() is .Some(x) { b.at = x.to_i64() }
-    if (v.member("target_position") ?? .None).number() is .Some(x) { b.to = x.to_i64() }
+    if (v.member("current_position") ?? .None).number() is .Some(x) { b.at = std.f64.clamp(x, -1.0, 100.0).to_i64() }
+    if (v.member("target_position") ?? .None).number() is .Some(x) { b.to = std.f64.clamp(x, -1.0, 100.0).to_i64() }
     if b.at >= 0 && (b.to >= 0 && b.at != b.to || b.at == b.aim) { b.aim = -1 }
 }
 
@@ -57,7 +57,7 @@ fn Shed.enter(mut s: Shed, b: Blinds, dir: str, fresh: bool) -> bool needs { She
             if got[0].status != 400 && got[0].status != 401 { return false }
             continue
         }
-        let lasts = ((v.member("expires_in") ?? v.member("expire_in") ?? .None).number() ?? 10800.0).to_i64()
+        let lasts = std.f64.clamp((v.member("expires_in") ?? v.member("expire_in") ?? .None).number() ?? 10800.0, 0.0, 31536000.0).to_i64()
         s.pass = Pass { access, refresh: word_at(v, "refresh_token"), expires: now + lasts }
         std.sys.Fs.write_durable("$dir/velux.json", std.bytes.of_str(std.json.encode(s.pass)), .Stable) catch { _ => s.trouble = "velux.json can't be written" }
         return true

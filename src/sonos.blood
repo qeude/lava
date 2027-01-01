@@ -284,7 +284,7 @@ fn Speaker.obey(s: Speaker, mut m: Ear, o: Order) -> str needs { Hands } {
     let bit = if on { "1" } else { "0" }
     let ok = true
     if !key.is_empty() {
-        let n = ((d.member("value") ?? .None).number() ?? 0.0).to_i64()
+        let n = std.f64.clamp((d.member("value") ?? .None).number() ?? 0.0, -1000.0, 1000.0).to_i64()
         for f in FACTS { if f.0 == key {
             let to = if f.2 == "n" { "$n" } else { bit.clone() }
             ok = if f.1.starts_with("EQ ") { !s.sound("SetEQ", "", [("EQType", f.1[3..].clone()), ("DesiredValue", to)]).is_empty() } else { !s.sound("Set${f.1}", if f.1 == "Loudness" { "Master" } else { "" }, [("Desired${f.1}", to)]).is_empty() }

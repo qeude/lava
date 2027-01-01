@@ -94,7 +94,7 @@ fn Home.follow_covers(mut h: Home, g: Group, context: str, user: str) needs { st
         if e.state != "unavailable" && e.state != "unknown" { known = true }
         match e.state { "open" => state = "open", "opening" => moving = "opening", "closing" => if moving.is_empty() { moving = "closing" }, _ => () }
         can = can | (std.num.parse_i64(e.attrs.lookup("supported_features") ?? "0") ?? 0)
-        if e.attrs.lookup("current_position") is .Some(p) { let n = std.num.parse_i64(p) catch { _ => continue }; sum += n; count += 1 }
+        if e.attrs.lookup("current_position") is .Some(p) { let n = std.num.parse_i64(p) catch { _ => continue }; sum += std.num.clamp(n, 0, 100); count += 1 }
     }
     let more: Map<str, str> = Map.new()
     more.insert("supported_features", "$can")

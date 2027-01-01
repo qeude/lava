@@ -290,7 +290,7 @@ fn Printer.recordings(set: Printer, trust: str, dir: str, turns: std.sync.Channe
         let front = l[..at].clone()
         for w in front.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
         if words.len() < 5 { continue }
-        all.push((l[at..].trim().clone(), std.num.parse_u64(words[4]) ?? 0))
+        all.push((l[at..].trim().clone(), std.num.min(std.num.parse_u64(words[4]) ?? 0, 1000000000000)))
     }
     all.sort_by({ a, c => a.0.cmp(c.0) })
     .Some(all)
