@@ -59,15 +59,15 @@ for f in loose:
 
 path = f'{DIR}/prints.json'
 book = json.load(open(path)) if os.path.exists(path) else {'prints': []}
-# A print found again is written anew, but keeps its film. Two files of the same minute are a second apart in the book.
-days_of = {row['name']: row['began'] for row, _ in found}
-again = [p for p in book['prints'] if p['result'] == 'unknown' and not p['ended'] and 0 <= p['began'] - days_of.get(p['name'], 1e12) < 60]
-films = {p['name']: {k: p[k] for k in ('video', 'taped', 'began') if k in p} for p in again}
-book['prints'] = [p for p in book['prints'] if p not in again]
+# A print found again is written anew, but keeps its hour and its film. Two files of the same minute are a second apart in the book.
+for row, _ in found:
+    near = [p for p in book['prints'] if p['name'] == row['name'] and p['result'] == 'unknown' and not p['ended'] and 0 <= p['began'] - row['began'] < 60]
+    if near:
+        old = min(near, key=lambda p: p['began'])
+        book['prints'].remove(old); row.update({k: old[k] for k in ('began', 'video', 'taped') if k in old})
 have = {p['began'] for p in book['prints']}
 os.makedirs(f'{DIR}/prints', mode=0o700, exist_ok=True)
 for row, picture in found:
-    row.update(films.get(row['name'], {}))
     while row['began'] in have: row['began'] += 1
     have.add(row['began'])
     if picture:
