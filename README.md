@@ -23,7 +23,7 @@ or any maker of the devices below.
 - The official app: registration, sensors, location and notifications.
 - Apple Home, with the pairing the house already had.
 - Devices: Meross plugs, a Xiaomi fan, a Dreame vacuum, Sonos, a Freebox, Velux shutters, an Ember mug, a Govee thermometer, a Midea air
-  conditioner, an IKEA bulb and remote over Zigbee, and the usual Matter devices.
+  conditioner, a Bambu Lab A1 mini printer, an IKEA bulb and remote over Zigbee, and the usual Matter devices.
 - The history stays in Home Assistant's own database format, so it can go back.
 - An encrypted backup each night.
 
@@ -50,6 +50,9 @@ random commands and templates each minute. It must still answer at the end.
 - `tools/switch.sh go|state`: gives the house to Lava. Home Assistant is stopped, not removed.
 - `tools/matter.sh pair CODE | list | remove NODE`: Matter devices, on the machine where Lava runs. Lava speaks to them itself, with no other server.
   A device must already be on the network: pairing over Bluetooth is not there.
+- `tools/printer.py HOUSE HOST SERIAL`: adds a Bambu Lab A1 mini to a house; it reads the access code from its standard input.
+- `tools/prints.py HOUSE`: fills the book of prints with the files still on the printer's card.
+- `tools/bambu.py`: refreshes who vouches for these printers and the words of their faults, `page/bambu.pem` and `page/bambu.txt`.
 - `tools/makers.py`: refreshes the list of makers Matter recognises, `page/makers.txt`.
 - `tools/house.env.example`: the settings of these scripts.
 - `deploy/lava.service`: the service, on Home Assistant's own port.

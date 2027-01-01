@@ -1,0 +1,250 @@
+/// The book of what the printer printed, kept in prints.json with a small picture of each model in prints/, and what there is to tell of a print.
+/// The printer keeps the file of a print on its card: the slicer wrote there its weight, its length, its filaments and its picture.
+namespace lava
+
+@derive(std.Json, std.Eq)
+pub struct Reel { kind: str = "", color: str = "" }
+
+/// One print. `title`: what it is called when its name only tells its settings. `began`, `ended` in seconds, `planned` in minutes. `result`: empty while it runs, then "finish", "failed", "cancelled", or "unknown" when nobody was there to see.
+@derive(std.Json)
+pub struct Print { began: i64, ended: i64 = 0, name: str = "", title: str = "", result: str = "", grams: f64 = 0.0, planned: i64 = 0, layers: i64 = 0, spools: Vec<Reel> = [], picture: bool = false }
+
+/// `told`: the last wait that was told of, so that it is told once.
+@derive(std.Json)
+pub struct Book { prints: Vec<Print> = [], told: str = "" }
+
+/// What the driver says of the print under way.
+@derive(std.Eq)
+pub struct Turn { status: str = "", stage: str = "", name: str = "", layers: i64 = 0, codes: Vec<str> = [], spools: Vec<Reel> = [] }
+
+/// Something to tell the house: the data of an event of kind `lava_print`.
+struct Feat { what: str, name: str, title: str, message: str }
+
+const MOST_PRINTS: u64 = 300
+/// The codes of a print stopped on purpose.
+const CANCELLED: [str; 2] = ["0300400C", "0500400E"]
+
+fn lasting(minutes: i64) -> str { if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${if minutes % 60 < 10 { "0" } else { "" }}${minutes % 60}" } }
+
+fn Print.called(p: Print) -> str { if p.title.is_empty() { p.name.clone() } else { p.title.clone() } }
+
+/// The place of the print under way.
+fn Book.open(b: Book) -> Option<u64> {
+    let n = b.prints.len()
+    if n > 0 && b.prints[n - 1].result.is_empty() { .Some(n - 1) } else { .None }
+}
+
+/// Writes down where the print stands. True when the book changed. `words`: what its faults mean.
+fn Book.turn(mut b: Book, t: Turn, words: str, now: i64, mut news: Vec<Feat>) -> bool {
+    let changed = false
+    if among(t.status, ["slicing", "prepare", "running", "pause"]) {
+        if b.open() is .Some(i) { if !t.name.is_empty() && b.prints[i].name != t.name {
+            changed = true
+            // At first it may still go by the name of the one before. Later, it is another print, and the end of this one was missed.
+            if now - b.prints[i].began < 180 { b.prints[i].name = t.name.clone() } else { b.prints[i].result = "unknown" }
+        } }
+        if b.open() is .None { b.prints.push(Print { began: now, name: t.name.clone() }); changed = true }
+        let i = b.prints.len() - 1
+        if t.layers > 0 && b.prints[i].layers != t.layers { b.prints[i].layers = t.layers; changed = true }
+        // Until its file says them all.
+        if b.prints[i].grams == 0.0 { for r in t.spools { if !b.prints[i].spools.contains(r) { b.prints[i].spools.push(r.clone()); changed = true } } }
+        if t.status == "running" && !b.told.is_empty() { b.told = ""; changed = true }
+        // A pause made by hand is no news.
+        if t.status == "pause" && t.stage != "paused_user" && (!t.codes.is_empty() || t.stage.contains("pause")) {
+            let key = "${b.prints[i].began} ${t.stage} ${std.text.join(t.codes, ",")}"
+            if b.told != key {
+                b.told = key
+                changed = true
+                let why = if !words.is_empty() { words.clone() } else if t.stage == "paused_filament_runout" { "Il n'y a plus de filament." } else if among(t.stage, ["m400_pause", "paused_user_gcode"]) { "Une pause était prévue dans le fichier." } else { "L'impression est en pause." }
+                news.push(Feat { what: "waiting", name: t.name.clone(), title: "L'imprimante attend", message: "${b.prints[i].called()} : $why" })
+            }
+        }
+        return changed
+    }
+    if !among(t.status, ["finish", "failed", "idle"]) { return false }
+    let .Some(i) = b.open() else { return false }
+    let name = b.prints[i].name.clone()
+    b.prints[i].ended = now
+    b.told = ""
+    let errors = t.codes.filter { c => c.len() == 8 }
+    b.prints[i].result = if t.status == "finish" { "finish" } else if t.status == "idle" { "unknown" } else if errors.is_empty() || errors.any({ c => CANCELLED[..].to_vec().contains(c) }) { "cancelled" } else { "failed" }
+    if t.status == "finish" { news.push(Feat { what: "finish", name, title: "Impression terminée", message: "${b.prints[i].called()}, en ${lasting(std.num.max((now - b.prints[i].began) / 60, 1))}." }) }
+    else if b.prints[i].result == "failed" { news.push(Feat { what: "failed", name, title: "Impression arrêtée", message: "${b.prints[i].called()} : ${if words.is_empty() { "l'imprimante ne dit pas pourquoi." } else { words.clone() }}" }) }
+    true
+}
+
+fn all_digits(s: str) -> bool { for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; true }
+/// What stands after `mark`, up to the next quote.
+fn quoted_after(s: str, mark: str) -> str {
+    let at = s.find(mark) catch { _ => return "" }
+    let rest = s[at + mark.len()..]
+    rest[..rest.find("\"") ?? 0].clone()
+}
+
+fn title_of(model: str) -> str {
+    let mark = "<metadata name=\"Title\">"
+    let at = model.find(mark) catch { _ => return "" }
+    let rest = model[at + mark.len()..]
+    // It is written twice over.
+    plain_xml(plain_xml(rest[..rest.find("<") ?? 0].clone())).trim().clone()
+}
+
+/// What the slicer wrote of the plate that is printed, and the number of that plate.
+fn Print.learn(mut p: Print, doc: str) -> str {
+    p.grams = parse_float(quoted_after(doc, "key=\"weight\" value=\"")) ?? 0.0
+    p.planned = nearest(parse_float(quoted_after(doc, "key=\"prediction\" value=\"")) ?? 0.0) / 60
+    let all: Vec<Reel> = []
+    for part in doc.split("<filament id") { if !part.contains("used_g=") { continue }; all.push(Reel { kind: quoted_after(part, " type=\""), color: quoted_after(part, " color=\"") }) }
+    if !all.is_empty() { p.spools = all }
+    let plate = quoted_after(doc, "key=\"index\" value=\"")
+    if plate.is_empty() || plate.len() > 3 || !all_digits(plate) { "1" } else { plate }
+}
+
+fn run_tool(argv: Vec<str>, input: str, move out: std.sys.Stream) -> Option<str> needs { std.sys.Process } {
+    try {
+        let c = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: out, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        c.write_all(std.bytes.of_str(input)) catch { _ => () }
+        c.close_stdin()
+        let done = std.sys.IoChild.close(move c)?
+        if done.status is .Code { code: 0 } { .Some(done.stdout) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Runs curl, which may take minutes, and drops it when Lava stops: `turns` is closed then.
+fn fetched(argv: Vec<str>, input: str, turns: std.sync.Channel<Turn>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let c = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        c.write_all(std.bytes.of_str(input)) catch { _ => () }
+        c.close_stdin()
+        while true {
+            let gone: Option<std.sys.Exit> = c.try_wait() catch { _ => .None }
+            if gone is .Some(_) { break }
+            if turns.is_closed() { std.sys.IoChild.abort(move c); return false }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        std.sys.IoChild.close(move c)?.status is .Code { code: 0 }
+    } catch { _ => false }
+}
+
+/// Fetches the file of a print from the card, for what it tells. False when it isn't there.
+fn Printer.look_up(set: Printer, mut p: Print, dir: str, trust: str, turns: std.sync.Channel<Turn>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let file = "$dir/prints/new.3mf"
+    std.sys.Fs.make_dir_all("$dir/prints") catch { _ => return false }
+    let name = ""
+    std.enc.push_percent(mut name, p.name, .Component)
+    defer { std.sys.Fs.remove(file) catch { _ => () } }
+    for place in ["cache/$name.3mf", "cache/$name.gcode.3mf", "$name.gcode.3mf", "$name.3mf"] {
+        // The access code goes through its input: every user of the machine can read the arguments.
+        let argv: Vec<str> = ["curl", "-sS", "-f", "-m", "300", "--connect-timeout", "10", "--max-filesize", "200000000", "-K", "-", "--cacert", trust.clone(), "--connect-to", "${set.serial}:990:${set.host}:990", "-o", file.clone(), "ftps://${set.serial}/$place"]
+        if !fetched(argv, "user = ${quote("bblp:${set.code}")}\n", turns) { if turns.is_closed() { return false }; continue }
+        let .Some(doc) = run_tool(["unzip", "-p", file.clone(), "Metadata/slice_info.config"], "", .Capture) else { continue }
+        let plate = p.learn(doc)
+        // A model of MakerWorld goes by its settings, "0.2mm layer, 2 walls, 15% infill".
+        if p.name.contains("mm layer") && run_tool(["unzip", "-p", file.clone(), "3D/3dmodel.model"], "", .Capture) is .Some(model) { p.title = title_of(model) }
+        let picture = "$dir/prints/${p.began}.png"
+        let drawn = run_tool(["unzip", "-p", file.clone(), "Metadata/plate_${plate}_small.png"], "", .File { path: picture.clone() })
+        p.picture = drawn is .Some(_)
+        if drawn is .None { std.sys.Fs.remove(picture) catch { _ => () } }
+        return true
+    }
+    false
+}
+
+/// Keeps the book. `dir`: the folder of the house; `release`: the words of the faults, and who vouches for the printers.
+pub fn work_prints(set: Printer, dir: str, release: str, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+    let shown = set.entities.lookup("history") ?? ""
+    if shown.is_empty() { while true { let _ = turns.recv() catch { _ => return } } }
+    let path = "$dir/prints.json"
+    let b: Book = try { std.json.decode<Book>(std.sys.Fs.read_text(path)?)? } catch { _ => Book {} }
+    let token = random_hex(16)
+    let changed = true
+    let edition: u64 = 0
+    // The print whose file is still to be read, when, and how many times it was tried.
+    let wanted: i64 = 0
+    let due: u64 = 0
+    let tries: u64 = 0
+    while true {
+        if changed {
+            changed = false
+            edition += 1
+            let done = b.prints.filter { p => !p.result.is_empty() }.len()
+            let _ = reports.try_send(Report { entity: shown.clone(), state: "$done", more: [("book", quote("/api/lava/prints?token=$token")), ("edition", "$edition")] })
+            bell.wake()
+        }
+        let now = std.sys.Clock.now()
+        match move turns.recv_timeout(if wanted == 0 { 3600 * SECONDS } else if due > now { due - now } else { 0 }) {
+            .Ok(t) => {
+                // The first one with words: an error comes before the remarks of its health system.
+                let words = ""
+                for c in t.codes { let s = fault_text("$release/bambu.txt", c); if words.is_empty() && s != c { words = s } }
+                let news: Vec<Feat> = []
+                let was = match b.open() { .Some(i) => b.prints[i].name.clone(), .None => "" }
+                changed = b.turn(t, words, wall() / 1000000000, mut news)
+                for n in news {
+                    let _ = reports.try_send(Report { entity: "event", state: "lava_print", more: [("what", quote(n.what)), ("name", quote(n.name)), ("title", quote(n.title)), ("message", quote(n.message))] })
+                    bell.wake()
+                }
+                if b.open() is .Some(i) { if b.prints[i].name != was || b.prints[i].grams == 0.0 && tries == 0 { wanted = b.prints[i].began; tries = 0; due = std.sys.Clock.now() + 3 * SECONDS } }
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => if wanted != 0 {
+                tries += 1
+                for i in 0..b.prints.len() { if b.prints[i].began == wanted { let p = b.prints[i].clone(); if set.look_up(mut p, dir, "$release/bambu.pem", turns) { b.prints[i] = p; wanted = 0; changed = true } } }
+                // The card may be busy taking the file in.
+                if tries >= 4 { wanted = 0 } else { due = std.sys.Clock.now() + 30 * SECONDS }
+            },
+        }
+        if changed {
+            while b.prints.len() > MOST_PRINTS { std.sys.Fs.remove("$dir/prints/${b.prints[0].began}.png") catch { _ => () }; b.prints = b.prints[1..].to_vec() }
+            std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(b)), .Stable) catch { _ => { let _ = reports.try_send(Report { entity: shown.clone(), state: "", trouble: "prints.json can't be written" }) } }
+        }
+    }
+}
+
+// ---- tests ----
+
+test "the book of prints" {
+    let b = Book {}
+    let news: Vec<Feat> = []
+    let t = Turn { status: "idle" }
+    assert !b.turn(t, "", 1000, mut news) && b.prints.is_empty()
+    t = Turn { status: "prepare", stage: "heatbed_preheating", name: "Old" }
+    assert b.turn(t, "", 1000, mut news)
+    t.name = "Boîte"
+    t.layers = 80
+    t.spools = [Reel { kind: "PLA", color: "#111111" }]
+    assert b.turn(t, "", 1010, mut news) && b.prints.len() == 1 && b.prints[0].name == "Boîte" && b.prints[0].layers == 80 && b.prints[0].spools.len() == 1
+    t.status = "running"
+    assert !b.turn(t, "", 1020, mut news)
+    // By hand: nothing to tell. For want of filament: once, even when it is said again.
+    t.status = "pause"
+    t.stage = "paused_user"
+    assert !b.turn(t, "", 2000, mut news) && news.is_empty()
+    t.stage = "paused_filament_runout"
+    t.codes = ["03008004"]
+    assert b.turn(t, "Le filament est épuisé.", 2100, mut news) && !b.turn(t, "Le filament est épuisé.", 2110, mut news)
+    assert news.len() == 1 && news[0].what == "waiting" && news[0].message == "Boîte : Le filament est épuisé."
+    let kept = std.json.encode(b)
+    assert (std.json.decode<Book>(kept) catch { _ => Book {} }).told == b.told
+    t = Turn { status: "finish", name: "Boîte" }
+    assert b.turn(t, "", 1000 + 72 * 60, mut news) && !b.turn(t, "", 9000, mut news) && b.prints[0].result == "finish" && news.len() == 2 && news[1].message == "Boîte, en 1 h 12."
+    // The same one again, stopped on purpose, then one that fails, then one whose end was missed.
+    for x in [("0300400C", "cancelled", 2u64), ("03008008", "failed", 3)] {
+        t = Turn { status: "running", name: "Boîte" }
+        assert b.turn(t, "", 10000, mut news)
+        t = Turn { status: "failed", name: "Boîte", codes: [x.0.clone()] }
+        assert b.turn(t, "", 10060, mut news) && b.prints[b.prints.len() - 1].result == x.1 && news.len() == x.2
+    }
+    t = Turn { status: "running", name: "A" }
+    assert b.turn(t, "", 20000, mut news)
+    t.name = "B"
+    assert b.turn(t, "", 30000, mut news) && b.prints.len() == 5 && b.prints[3].result == "unknown" && b.prints[4].name == "B" && news.len() == 3
+}
+
+test "what the slicer wrote" {
+    let p = Print { began: 1 }
+    assert p.learn("<plate><metadata key=\"index\" value=\"3\"/><metadata key=\"prediction\" value=\"3250\"/><metadata key=\"weight\" value=\"15.91\"/><filament id=\"1\" tray_info_idx=\"GFU02\" type=\"TPU-AMS\" color=\"#000000\" used_g=\"15.91\"/><filament id=\"2\" type=\"PLA\" color=\"#FFFFFF\" used_g=\"1\"/></plate>") == "3"
+    assert p.grams == 15.91 && p.planned == 54 && p.spools == [Reel { kind: "TPU-AMS", color: "#000000" }, Reel { kind: "PLA", color: "#FFFFFF" }]
+    assert p.learn("<html>") == "1"
+    assert title_of("<metadata name=\"Title\">Tom &amp;amp; Jerry </metadata>") == "Tom & Jerry" && title_of("<model>") == ""
+}

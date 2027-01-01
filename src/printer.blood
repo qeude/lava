@@ -1,0 +1,547 @@
+/// The Bambu Lab printer (A1 mini), over the local network: MQTT 3.1.1 on port 8883, and its camera, a run of JPEG pictures, on port 6000.
+/// It speaks TLS 1.2 only, which Blood's own does not: openssl carries the bytes, and checks that the printer is the one of this serial number.
+/// ha-bambulab and OpenBambuAPI found out what its messages mean.
+namespace lava
+
+/// `entities`: what each entity shows, by its name in the driver. `code`: the access code the printer shows on its screen.
+@derive(std.Json)
+pub struct Printer { host: str = "", serial: str = "", code: str = "", entities: Map<str, str> = Map.new() }
+
+bundle Prints = { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs }
+
+const MQTT_PORT: u16 = 8883
+const CAMERA_PORT: u16 = 6000
+const MOST_MQTT: u64 = 1048576
+const MOST_PICTURE: u64 = 4194304
+const SECONDS: u64 = 1000000000
+/// How long the camera stays open once nobody looks.
+const LOOK_ON: u64 = 10000000000
+/// How long an order may wait for its turn.
+const ORDER_WAIT: u64 = 40000000
+
+/// What is kept of its messages.
+const PRINT_KEYS: [str; 22] = ["gcode_state", "stg_cur", "mc_percent", "mc_remaining_time", "subtask_name", "gcode_file", "layer_num", "total_layer_num", "nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper", "spd_lvl", "wifi_signal", "ams", "vt_tray", "lights_report", "print_error", "hms", "fun", "flag3", "nozzle_diameter"]
+const PRINT_SPEEDS: [str; 4] = ["silent", "standard", "sport", "ludicrous"]
+const PRINT_STAGES: [str; 78] = ["printing", "auto_bed_leveling", "heatbed_preheating", "sweeping_xy_mech_mode", "changing_filament", "m400_pause", "paused_filament_runout", "heating_hotend", "calibrating_extrusion", "scanning_bed_surface", "inspecting_first_layer", "identifying_build_plate_type", "calibrating_micro_lidar", "homing_toolhead", "cleaning_nozzle_tip", "checking_extruder_temperature", "paused_user", "paused_front_cover_falling", "calibrating_micro_lidar", "calibrating_extrusion_flow",
+    "paused_nozzle_temperature_malfunction", "paused_heat_bed_temperature_malfunction", "filament_unloading", "paused_skipped_step", "filament_loading", "calibrating_motor_noise", "paused_ams_lost", "paused_low_fan_speed_heat_break", "paused_chamber_temperature_control_error", "cooling_chamber", "paused_user_gcode", "motor_noise_showoff", "paused_nozzle_filament_covered_detected", "paused_cutter_error", "paused_first_layer_error", "paused_nozzle_clog", "check_absolute_accuracy_before_calibration", "absolute_accuracy_calibration", "check_absolute_accuracy_after_calibration", "calibrate_nozzle_offset",
+    "bed_level_high_temperature", "check_quick_release", "check_door_and_cover", "laser_calibration", "check_plaform", "check_birdeye_camera_position", "calibrate_birdeye_camera", "bed_level_phase_1", "bed_level_phase_2", "heating_chamber", "heated_bedcooling", "print_calibration_lines", "check_material", "calibrating_live_view_camera", "waiting_for_heatbed_temperature", "check_material_position", "calibrating_cutter_model_offset", "measuring_surface", "thermal_preconditioning", "homing_blade_holder",
+    "calibrating_camera_offset", "calibrating_blade_holder_position", "hotend_pick_place_test", "waiting_chamber_temperature_equalize", "preparing_hotend", "calibrating_detection_nozzle_clumping", "purifying_chamber_air", "measuring_rotary_attachment", "moving_toolhead_above_purge_chute", "cooling_nozzle", "moving_toolhead_to_center_of_heatbed", "active_arc_fitting", "hotend_type_detection", "build_plate_alignment_detection", "heatbed_surface_foreign_object_detection", "heatbed_underside_foreign_object_detection", "pre_extrusion_before_printing", "preparing_ams"]
+
+// ---- MQTT ----
+
+fn mqtt_text(mut out: Vec<u8>, s: str) { out.push((s.len() >> 8).to_u8()); out.push((s.len() & 255).to_u8()); out.append_move(std.bytes.of_str(s)) }
+
+fn mqtt(head: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [head]
+    let n = body.len()
+    while true { let b = (n & 127).to_u8(); n = n >> 7; if n == 0 { out.push(b); break }; out.push(b | 0x80) }
+    out.push_bytes(body)
+    out
+}
+
+/// A session that starts afresh, and lasts as long as something is said every minute and a half.
+fn mqtt_hello(user: str, password: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    mqtt_text(mut b, "MQTT")
+    b.push_bytes([4u8, 0xc2, 0, 60])
+    for s in ["lava", user.clone(), password.clone()] { mqtt_text(mut b, s) }
+    mqtt(0x10, b)
+}
+fn mqtt_follow(topic: str) -> Vec<u8> { let b: Vec<u8> = [0, 1]; mqtt_text(mut b, topic); b.push(0); mqtt(0x82, b) }
+fn mqtt_say(topic: str, body: str) -> Vec<u8> { let b: Vec<u8> = []; mqtt_text(mut b, topic); b.append_move(std.bytes.of_str(body)); mqtt(0x30, b) }
+
+/// `kind` 0: nothing that can be read follows, and the talk is over.
+struct Packet { kind: u8, body: Vec<u8>, used: u64 }
+
+/// The first whole packet of `rx`. Of a message, `body` is the message alone.
+fn mqtt_read(rx: [u8]) -> Option<Packet> {
+    if rx.len() < 2 { return .None }
+    let size: u64 = 0
+    let at: u64 = 1
+    while true {
+        if at > 4 { return .Some(Packet { kind: 0, body: [], used: rx.len() }) }
+        if at >= rx.len() { return .None }
+        let b = rx[at].to_u64()
+        size += (b & 127) << (7 * (at - 1)).to_u32()
+        at += 1
+        if b < 128 { break }
+    }
+    if size > MOST_MQTT { return .Some(Packet { kind: 0, body: [], used: rx.len() }) }
+    if rx.len() < at + size { return .None }
+    let end = at + size
+    let kind = rx[0] >> 4
+    if kind == 3 {
+        let skip = if size < 2 { size + 1 } else { 2 + rx[at].to_u64() * 256 + rx[at + 1].to_u64() + (if rx[0] & 6 != 0 { 2 } else { 0 }) }
+        if skip > size { return .Some(Packet { kind: 0, body: [], used: rx.len() }) }
+        at += skip
+    }
+    .Some(Packet { kind, body: rx[at..end].to_vec(), used: end })
+}
+
+// ---- what it says ----
+
+/// What is known of the printer. `told`: what was last said of each entity, so that only news goes out.
+struct Printing { got: Map<str, Val> = Map.new(), told: Map<str, str> = Map.new(), warm: Map<str, i64> = Map.new(), ends: i64 = 0, signal: i64 = 0, key: str = "", deaf: bool = false }
+
+/// The name by which the things of a list are told apart.
+fn named(v: Val) -> str { for k in ["id", "node"] { if v.member(k) is .Some(x) { return x.show(time.TimeZone.utc()) } }; "" }
+
+/// A message holds only what changed, at every depth.
+fn merged(old: Val, new: Val) -> Val {
+    if new is .Dict(ms) {
+        // A place of the spool holder that is emptied says its number alone.
+        if new.member("tray_type") is .None && new.member("id") is .Some(_) && old.member("tray_type") is .Some(_) { return new.clone() }
+        let all = as_members(.Some(old.clone()))
+        for m in ms { put(mut all, m.key, merged(old.member(m.key) ?? .None, m.value)) }
+        return .Dict(all)
+    }
+    if new is .List(xs) {
+        if xs.is_empty() || named(xs[0]).is_empty() { return new.clone() }
+        let all = as_list(.Some(old.clone()))
+        for x in xs {
+            let known = false
+            for i in 0..all.len() { if named(all[i]) == named(x) { all[i] = merged(all[i], x); known = true; break } }
+            if !known { all.push(x.clone()) }
+        }
+        return .List(all)
+    }
+    new.clone()
+}
+
+/// A number, which some versions send as text, with or without its unit.
+fn amount(v: Val) -> Option<f64> {
+    if v is .Text(s) { return parse_float(s.replace("dBm", "")) }
+    v.number()
+}
+fn nearest(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+fn apart(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+fn Printing.at(p: Printing, key: str) -> Val { p.got.lookup(key) ?? .None }
+fn Printing.n(p: Printing, key: str, other: i64 = 0) -> i64 { match amount(p.at(key)) { .Some(x) => nearest(x), .None => other } }
+fn Printing.words(p: Printing, key: str) -> str { let v = p.at(key); if v is .None { "" } else { v.show(time.TimeZone.utc()) } }
+
+fn Printing.status(p: Printing) -> str {
+    let s = std.text.ascii_lower_str(p.words("gcode_state"))
+    if among(s, ["idle", "init", "slicing", "prepare", "running", "pause", "finish", "failed"]) { s } else { "unknown" }
+}
+fn Printing.busy(p: Printing) -> bool { among(p.status(), ["slicing", "prepare", "running", "pause"]) }
+
+/// Some printers give 0, "printing", when they do nothing.
+fn Printing.stage(p: Printing) -> str {
+    let n = p.n("stg_cur", -1)
+    if !p.busy() || n < 0 || n == 255 { return if p.status() == "running" { "printing" } else { "idle" } }
+    if n < PRINT_STAGES.len().to_i64() { PRINT_STAGES[n.to_u64()].clone() } else { "unknown" }
+}
+
+/// Whether it takes orders: since 2025 it wants them signed by Bambu's own programs, unless it is in developer mode. The lamp is free.
+fn Printing.free(p: Printing) -> bool {
+    if p.deaf { return false }
+    let fun = p.words("fun")
+    if !fun.is_empty() { return hex_bit(fun, 29) == 0 }
+    (p.n("flag3") & 16) == 0
+}
+/// One bit of a number written in hexadecimal.
+fn hex_bit(hex: str, at: u64) -> u64 {
+    if at / 4 >= hex.len() { return 0 }
+    let b = hex.byte(hex.len() - 1 - at / 4)
+    let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 0 }
+    (digit >> (at % 4).to_u32()) & 1
+}
+
+fn hex8(n: i64) -> str {
+    let out = ""
+    for i in 0..8u64 { let d = ((n >> ((7 - i) * 4).to_i64()) & 15).to_u64(); out.push("0123456789ABCDEF"[d..d + 1].clone()) }
+    out
+}
+
+/// The codes of what is wrong: 8 digits for an error, 16 for a message of its health system.
+fn Printing.faults(p: Printing) -> Vec<str> {
+    let all: Vec<str> = []
+    let e = p.n("print_error")
+    if e != 0 { all.push(hex8(e)) }
+    for h in as_list(.Some(p.at("hms"))) {
+        let code = "${hex8(nearest(amount(h.member("attr") ?? .None) ?? 0.0))}${hex8(nearest(amount(h.member("code") ?? .None) ?? 0.0))}"
+        // This one only says that a print is done.
+        if code != "0C0003000003000B" && !all.contains(code) { all.push(code) }
+    }
+    all
+}
+
+/// The spools: those of the holders, then the one hung outside.
+fn Printing.spools(p: Printing) -> (str, str) {
+    let ams = p.at("ams")
+    let now = match amount(ams.member("tray_now") ?? .None) { .Some(x) => nearest(x), .None => 255 }
+    let here = ""
+    let all: Vec<str> = []
+    for a in as_list(ams.member("ams")) {
+        let unit = nearest(amount(a.member("id") ?? .None) ?? 0.0)
+        for t in as_list(a.member("tray")) { let slot = nearest(amount(t.member("id") ?? .None) ?? 0.0); spool(t, "${slot + 1}", now == unit * 4 + slot, mut all, mut here) }
+    }
+    let out = p.at("vt_tray")
+    if out.member("tray_type") is .Some(_) { spool(out, "0", now == 254, mut all, mut here) }
+    (here, "[${std.text.join(all, ",")}]")
+}
+fn spool(t: Val, slot: str, used: bool, mut all: Vec<str>, mut here: str) {
+    let kind = word_at(t, "tray_sub_brands")
+    if kind.is_empty() { kind = word_at(t, "tray_type") }
+    let color = word_at(t, "tray_color")
+    // What it says remains of a spool is left out: the holder of an A1 mini reads the chip and measures nothing.
+    if used && !kind.is_empty() { here = kind.clone() }
+    all.push("{\"slot\":$slot,\"kind\":${quote(kind)},\"color\":${if color.len() < 6 || kind.is_empty() { "null" } else { quote("#${color[..6].clone()}") }},\"used\":$used}")
+}
+
+/// Takes in one message. False when it says nothing of the state.
+fn Printing.take(mut p: Printing, v: Val, mut trouble: str) -> bool {
+    let print = v.member("print") ?? v.member("system") ?? .None
+    let command = word_at(print, "command")
+    if command != "push_status" {
+        // Its answer comes at once; its next report, two seconds later.
+        if std.text.ascii_lower_str(word_at(print, "result")) == "success" {
+            if command == "ledctrl" && !word_at(print, "led_mode").is_empty() {
+                let lamp: Val = .Dict([Member { key: "node", value: text(word_at(print, "led_node")) }, Member { key: "mode", value: text(word_at(print, "led_mode")) }])
+                p.got.insert("lights_report", merged(p.at("lights_report"), .List([lamp])))
+                return true
+            }
+            if command == "print_speed" && amount(print.member("param") ?? .None) is .Some(x) { p.got.insert("spd_lvl", .Int(nearest(x))); return true }
+        }
+        // The answer to an order.
+        let why = word_at(print, "reason")
+        if !command.is_empty() && among(std.text.ascii_lower_str(word_at(print, "result")), ["fail", "failed"]) {
+            trouble = "the printer refuses $command: $why"
+            if std.text.ascii_lower_str(why).contains("verif") { p.deaf = true; return true }
+        }
+        return false
+    }
+    for m in as_members(.Some(print)) { if PRINT_KEYS[..].to_vec().contains(m.key) { p.got.insert(m.key.clone(), merged(p.at(m.key), m.value)) } }
+    true
+}
+
+fn Printing.say(mut p: Printing, set: Printer, mut said: Vec<Report>, key: str, state: str, more: Vec<(str, str)> = []) {
+    let .Some(e) = set.entities.lookup(key) else { return }
+    let all = state.clone()
+    for m in more { all.push("\n${m.0}=${m.1}") }
+    if p.told.lookup(key) is .Some(was) { if was == all { return } }
+    p.told.insert(key.clone(), all)
+    said.push(Report { entity: e.clone(), state: state.clone(), more: more.clone() })
+}
+
+/// A temperature wavers by a degree: a step is told when it is wider than that.
+fn Printing.warmth(mut p: Printing, set: Printer, mut said: Vec<Report>, key: str, now: str, aim: str) {
+    let .Some(x) = amount(p.at(now)) else { return }
+    let to = p.n(aim)
+    let was = p.warm.lookup(key) ?? -1000
+    let t = nearest(x)
+    // Where it was sent, it is told as being there.
+    if to > 0 && apart(t, to) <= 1 { t = to }
+    if apart(t, was) < 2 && !(t == to && to > 0) { t = was }
+    p.warm.insert(key.clone(), t)
+    p.say(set, mut said, key, "$t", [("target", if to > 0 { "$to" } else { "null" })])
+}
+
+/// Says what is new. `texts` gives the words of a fault.
+fn Printing.tell(mut p: Printing, set: Printer, now: i64, texts: str) -> Vec<Report> needs { std.sys.Fs } {
+    let said: Vec<Report> = []
+    if p.got.is_empty() { return said }
+    let status = p.status()
+    let busy = p.busy()
+    p.say(set, mut said, "status", status)
+    p.say(set, mut said, "stage", p.stage())
+    let name = p.words("subtask_name")
+    if name.is_empty() { name = p.words("gcode_file") }
+    p.say(set, mut said, "task", if name.is_empty() { "unknown" } else if name.len() > 250 { "${std.text.from_utf8_lossy(std.bytes.of_str(name)[..240])}…" } else { name })
+    p.say(set, mut said, "progress", if status == "idle" { "unknown" } else { "${std.num.clamp(p.n("mc_percent"), 0, 100)}" })
+    let left = p.n("mc_remaining_time")
+    p.say(set, mut said, "remaining", if busy { "$left" } else { "unknown" })
+    // It counts in minutes: the end moves only when it is off by more than that.
+    let end = if busy && status != "pause" && left > 0 { now / 60000000000 + left } else { 0 }
+    if end == 0 || apart(end, p.ends) > 1 { p.ends = end }
+    p.say(set, mut said, "end", if p.ends == 0 { "unknown" } else { iso(p.ends * 60000000000) })
+    let layers = p.n("total_layer_num")
+    p.say(set, mut said, "layer", if layers == 0 || status == "idle" { "unknown" } else { "${p.n("layer_num")}" }, [("total", if layers == 0 { "null" } else { "$layers" })])
+    p.warmth(set, mut said, "nozzle", "nozzle_temper", "nozzle_target_temper")
+    p.warmth(set, mut said, "bed", "bed_temper", "bed_target_temper")
+    let signal = p.n("wifi_signal")
+    if signal != 0 && apart(signal, p.signal) >= 5 { p.signal = signal }
+    if p.signal != 0 { p.say(set, mut said, "wifi", "${p.signal}") }
+    let pace = p.n("spd_lvl")
+    p.say(set, mut said, "speed", if pace >= 1 && pace <= 4 { PRINT_SPEEDS[(pace - 1).to_u64()] } else { "unknown" })
+    let spools = p.spools()
+    p.say(set, mut said, "filament", if spools.0.is_empty() { "unknown" } else { spools.0 }, [("spools", spools.1)])
+    for l in as_list(.Some(p.at("lights_report"))) {
+        if word_at(l, "node") == "chamber_light" { let on = word_at(l, "mode") != "off"; p.say(set, mut said, "light", if on { "on" } else { "off" }, [("color_mode", if on { "\"onoff\"" } else { "null" })]) }
+    }
+    let faults = p.faults()
+    // The words are looked up once, when the fault comes.
+    let codes = std.text.join(faults, ",")
+    if (p.told.lookup("faults") ?? "-") != codes {
+        p.told.insert("faults", codes)
+        let all = faults.map { f => fault_text(texts, f) }
+        p.say(set, mut said, "problem", if faults.is_empty() { "off" } else { "on" }, [("codes", "[${std.text.join(faults.map { f => quote(f) }, ",")}]"), ("messages", "[${std.text.join(all.map { t => quote(t) }, ",")}]")])
+    }
+    for b in ["pause", "resume", "stop"] { p.say(set, mut said, b, if p.free() { "back" } else { "unavailable" }) }
+    p.say(set, mut said, "camera", iso(now / 86400000000000 * 86400000000000), [("entity_picture", quote("/api/image_proxy/${set.entities.lookup("camera") ?? ""}?token=${p.key}"))])
+    said
+}
+
+/// The words of a fault, from a file of lines "CODE words"; the code itself when it has none.
+fn fault_text(file: str, code: str) -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text(file) catch { _ => return code.clone() }
+    let at = "\n$all".find("\n$code ") catch { _ => return code.clone() }
+    let rest = all[at + code.len() + 1..]
+    rest[..rest.find("\n") ?? rest.len()].clone()
+}
+
+/// Where its print stands, for the book of prints.
+fn Printing.turn(p: Printing) -> Turn {
+    let file = p.words("gcode_file")
+    let t = Turn { status: p.status(), stage: p.stage(), name: p.words("subtask_name"), layers: p.n("total_layer_num"), codes: p.faults() }
+    // What it runs to adjust itself is no print.
+    if file.starts_with("/usr/") { t.status = "unknown" }
+    if t.name.is_empty() { t.name = file }
+    for s in as_list(.Some(read_json(p.spools().1))) { if s.member("used") is .Some(.Bool(true)) { t.spools.push(Reel { kind: word_at(s, "kind"), color: word_at(s, "color") }) } }
+    t
+}
+
+// ---- orders ----
+
+/// What to send for an order, or why it can't be.
+fn Printing.order(p: Printing, role: str, o: Order) -> (str, str) {
+    if role == "light" {
+        let to = if o.service == "turn_on" { "on" } else if o.service == "turn_off" { "off" } else { return ("", "a lamp does not ${o.service}") }
+        return ("{\"system\":{\"sequence_id\":\"0\",\"command\":\"ledctrl\",\"led_node\":\"chamber_light\",\"led_mode\":\"$to\",\"led_on_time\":500,\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}", "")
+    }
+    if !p.free() { return ("", "the printer takes this order only in developer mode") }
+    if among(role, ["pause", "resume", "stop"]) { return ("{\"print\":{\"sequence_id\":\"0\",\"command\":\"$role\",\"param\":\"\"}}", "") }
+    if role == "speed" {
+        let to = word_at(read_json(o.data), "option")
+        for i in 0..PRINT_SPEEDS.len() { if PRINT_SPEEDS[i] == to { return ("{\"print\":{\"sequence_id\":\"0\",\"command\":\"print_speed\",\"param\":\"${i + 1}\"}}", "") } }
+        return ("", "no such speed: $to")
+    }
+    ("", "")
+}
+
+fn Printer.role(set: Printer, entity: str) -> str { let out = ""; set.entities.for_each({ k, e => if e == entity { out = k.clone() } }); out }
+
+/// A line to one port of the printer. Nothing secret goes in the arguments, which every user of the machine can read.
+fn Printer.line(set: Printer, port: u16, trust: str) -> Option<std.sys.IoChild> needs { Prints } {
+    // Knocking first spares a program when the printer is off, which is most of the time.
+    let ip = std.sys.Ipv4Addr.parse(set.host) catch { _ => return .None }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { _ => return .None }
+    std.sys.Net.close_quiet(move fd)
+    let argv: Vec<str> = ["openssl", "s_client", "-quiet", "-no_ign_eof", "-verify_quiet", "-verify_return_error", "-CAfile", trust.clone(), "-verify_hostname", set.serial.clone(), "-servername", set.serial.clone(), "-connect", "${set.host}:$port"]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) catch { _ => return .None }
+    .Some(move child)
+}
+
+fn hang_up(move child: std.sys.IoChild) needs { std.sys.Process } { std.sys.IoChild.abort(move child) }
+
+/// Listens to the printer and passes orders on. `release` holds who vouches for the printers, and the words of their faults.
+pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+    if set.host.is_empty() { while true { let _ = orders.recv() catch { _ => return } } }
+    let pause: u64 = 0
+    let away = false
+    let why = ""
+    while true {
+        // While it is away there is nothing to order.
+        let until = std.sys.Clock.now() + pause * SECONDS
+        while true {
+            let now = std.sys.Clock.now()
+            match move orders.recv_timeout(if until > now { until - now } else { 0 }) { .Ok(_) => (), .Err(.Closed) => return, .Err(.Timeout) => break }
+        }
+        pause = if pause == 0 { 5 } else { std.num.min(pause * 2, 60) }
+        let p = Printing { key: random_hex(16) }
+        let refused = ""
+        match move set.line(MQTT_PORT, "$release/bambu.pem") { .None => (), .Some(child) => {
+            let open = true
+            let rx = std.bytes.Bytes.new()
+            let last = std.sys.Clock.now()
+            let pinged = last
+            let up = false
+            let steady: Turn = Turn {}
+            let since = last
+            let sent: Turn = Turn {}
+            child.write_all(mqtt_hello("bblp", set.code)) catch { _ => open = false }
+            while open {
+                let n = child.read_stdout_within(mut rx, ORDER_WAIT) catch { _ => 0 }
+                let now = std.sys.Clock.now()
+                let said: Vec<Report> = []
+                let news = false
+                let trouble = ""
+                if n > 0 { last = now } else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+                while mqtt_read(rx.view_of()) is .Some(k) {
+                    rx.consume(k.used)
+                    match k.kind {
+                        0 => open = false,
+                        2 => if k.body.len() < 2 || k.body[1] != 0 {
+                            refused = "the printer refuses the access code"
+                            open = false
+                        } else {
+                            up = true
+                            child.write_all(mqtt_follow("device/${set.serial}/report")) catch { _ => open = false }
+                            child.write_all(mqtt_say("device/${set.serial}/request", "{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}")) catch { _ => open = false }
+                        },
+                        3 => if p.take(read_json(std.text.from_utf8_lossy(k.body)), mut trouble) { news = true },
+                        _ => (),
+                    }
+                }
+                if news { said = p.tell(set, wall(), "$release/bambu.txt"); pause = 0; away = false; why = "" }
+                // What a state means is settled over several messages: it counts once it has held.
+                if news { let t = p.turn(); if t != steady { steady = t; since = now } }
+                if steady != sent && now > since + 2 * SECONDS { sent = steady.clone(); let _ = turns.try_send(steady.clone()) }
+                while open {
+                    match move orders.try_recv() {
+                        .Ok(o) => {
+                            let role = set.role(o.entity)
+                            if role.is_empty() { continue }
+                            let (line, no) = p.order(role, o)
+                            if !line.is_empty() && up { child.write_all(mqtt_say("device/${set.serial}/request", line)) catch { _ => open = false } }
+                            if !no.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: no }) }
+                        },
+                        .Err(.Closed) => { hang_up(move child); return },
+                        .Err(.Empty) => break,
+                    }
+                }
+                if !trouble.is_empty() { said.push(Report { entity: set.entities.lookup("status") ?? "", state: "", trouble }) }
+                if !said.is_empty() { for r in move said { let _ = reports.try_send(move r) }; bell.wake() }
+                if up && now > pinged + 30 * SECONDS { pinged = now; child.write_all([0xc0u8, 0]) catch { _ => open = false } }
+                // Each ping gets an answer, and so does a greeting: silence means the line is dead.
+                if now > last + (if up { 75 } else { 20 }) * SECONDS { break }
+            }
+            hang_up(move child)
+        } }
+        // Asking again and again with a wrong code helps nobody.
+        if !refused.is_empty() { pause = 300 }
+        if refused != why { why = refused.clone(); if !why.is_empty() { let _ = reports.try_send(Report { entity: set.entities.lookup("status") ?? "", state: "", trouble: why.clone() }) } }
+        // One cut that heals at once is not an absence.
+        if !away && pause > 0 {
+            away = true
+            set.entities.for_each({ k, e => if k != "history" { let _ = reports.try_send(Report { entity: e.clone(), state: "unavailable" }) } })
+        }
+        bell.wake()
+    }
+}
+
+// ---- the camera ----
+
+/// How the camera wants to be greeted: a head of four numbers, then the name and the code, 32 bytes each.
+fn camera_hello(user: str, code: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [0x40u64, 0x3000, 0, 0] { for i in 0..4u64 { out.push(((n >> (8 * i).to_u32()) & 255).to_u8()) } }
+    for s in [user.clone(), code.clone()] { for i in 0..32u64 { out.push(if i < s.len() { s.byte(i) } else { 0 }) } }
+    out
+}
+
+/// The first whole picture of `rx` and what it takes there; a length of 0 when this is no picture.
+fn camera_read(rx: [u8]) -> Option<(u64, u64)> {
+    if rx.len() < 16 { return .None }
+    let size = rx[0].to_u64() + rx[1].to_u64() * 256 + rx[2].to_u64() * 65536 + rx[3].to_u64() * 16777216
+    if size < 4 || size > MOST_PICTURE { return .Some((0, rx.len())) }
+    if rx.len() < 16 + size { return .None }
+    if rx[16] != 0xff || rx[17] != 0xd8 || rx[14 + size] != 0xff || rx[15 + size] != 0xd9 { return .Some((0, rx.len())) }
+    .Some((size, 16 + size))
+}
+
+/// Gives each picture the printer takes, about one every two seconds, and an empty one when there is none. The camera is open only while somebody looks: it costs the printer as much as us.
+pub fn work_camera(set: Printer, release: str, looks: std.sync.Channel<u64>, views: std.sync.Channel<std.bytes.Bytes>, bell: std.sys.Waker) needs { Prints } {
+    while true {
+        let _ = looks.recv() catch { _ => return }
+        let seen = false
+        match move set.line(CAMERA_PORT, "$release/bambu.pem") { .None => (), .Some(child) => {
+            let open = true
+            let rx = std.bytes.Bytes.new()
+            let asked = std.sys.Clock.now()
+            let last = asked
+            child.write_all(camera_hello("bblp", set.code)) catch { _ => open = false }
+            while open {
+                let n = child.read_stdout_within(mut rx, 500000000) catch { _ => 0 }
+                let now = std.sys.Clock.now()
+                if n > 0 { last = now } else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+                while true { match move looks.try_recv() { .Ok(_) => asked = now, .Err(.Closed) => { hang_up(move child); return }, .Err(.Empty) => break } }
+                while camera_read(rx.view_of()) is .Some(k) {
+                    if k.0 == 0 { open = false; break }
+                    seen = true
+                    let _ = views.try_send(std.bytes.Bytes.from_vec(rx.view_range(16, k.1).to_vec()))
+                    bell.wake()
+                    rx.consume(k.1)
+                }
+                if now > asked + LOOK_ON { open = false } else if now > last + 8 * SECONDS { seen = false; open = false }
+            }
+            hang_up(move child)
+        } }
+        // Whoever still waits is told that there is nothing to see.
+        if !seen { while looks.try_recv() is .Ok(_) {}; let _ = views.try_send(std.bytes.Bytes.new()); bell.wake() }
+    }
+}
+
+// ---- tests ----
+
+test "MQTT packets" {
+    assert mqtt_hello("bblp", "12345678") == [0x10u8, 32, 0, 4, 77, 81, 84, 84, 4, 0xc2, 0, 60, 0, 4, 108, 97, 118, 97, 0, 4, 98, 98, 108, 112, 0, 8, 49, 50, 51, 52, 53, 54, 55, 56]
+    assert mqtt_follow("a/b") == [0x82u8, 8, 0, 1, 0, 3, 97, 47, 98, 0]
+    let long = mqtt_say("t", std.text.join(some_numbers(300).map { _ => "x" }, ""))
+    assert long[1] == 0xaf && long[2] == 2 && long.len() == 306
+    assert mqtt_read(long[..305]) is .None
+    let got = mqtt_read(long)
+    assert got is .Some(k) && k.kind == 3 && k.body.len() == 300 && k.used == 306
+    assert mqtt_read([0x20u8, 2, 0, 5]) is .Some(k) && k.kind == 2 && k.body[1] == 5
+    // A message sent with a number, a length that never ends, and a topic longer than its message.
+    assert mqtt_read([0x32u8, 6, 0, 1, 116, 0, 9, 65]) is .Some(k) && k.body == [65u8]
+    assert mqtt_read([0x30u8, 255, 255, 255, 255, 1]) is .Some(k) && k.kind == 0
+    assert mqtt_read([0x30u8, 3, 0, 9, 1]) is .Some(k) && k.kind == 0
+}
+fn some_numbers(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..n { out.push(i) }; out }
+
+fn sample(mut p: Printing, s: str) -> Vec<Report> needs { std.sys.Fs } {
+    let trouble = ""
+    let all: Map<str, str> = Map.new()
+    for k in ["status", "stage", "task", "progress", "remaining", "end", "layer", "nozzle", "bed", "speed", "wifi", "filament", "light", "problem", "pause"] { all.insert(k.clone(), k.clone()) }
+    if !p.take(read_json(s), mut trouble) { return [] }
+    p.tell(Printer { entities: all }, 1700000000000000000, "/nowhere")
+}
+fn said_of(all: Vec<Report>, key: str) -> str { for r in all { if r.entity == key { let out = r.state.clone(); for m in r.more { out.push(" ${m.0}=${m.1}") }; return out } }; "-" }
+
+test "what the printer says" {
+    provide { std.sys.Host } {
+        let p = Printing {}
+        let a = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"RUNNING\",\"stg_cur\":0,\"mc_percent\":42,\"mc_remaining_time\":75,\"subtask_name\":\"Boîte\",\"layer_num\":12,\"total_layer_num\":80,\"nozzle_temper\":219.4,\"nozzle_target_temper\":220,\"bed_temper\":58.2,\"bed_target_temper\":65,\"spd_lvl\":2,\"wifi_signal\":\"-53dBm\",\"fun\":\"3EC1AFFF9CFF\",\"print_error\":0,\"hms\":[],\"lights_report\":[{\"node\":\"chamber_light\",\"mode\":\"on\"}],\"ams\":{\"tray_now\":\"1\",\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"},{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"PLA Matte\",\"tray_color\":\"11AA33FF\",\"tag_uid\":\"FED8\",\"remain\":70}]}]},\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"\",\"tray_color\":\"00000000\",\"remain\":0}}}")
+        assert said_of(a, "status") == "running" && said_of(a, "stage") == "printing" && said_of(a, "task") == "Boîte" && said_of(a, "progress") == "42" && said_of(a, "remaining") == "75"
+        assert said_of(a, "layer") == "12 total=80" && said_of(a, "nozzle") == "220 target=220" && said_of(a, "bed") == "58 target=65" && said_of(a, "speed") == "standard" && said_of(a, "wifi") == "-53"
+        assert said_of(a, "filament") == "PLA Matte spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false},{\"slot\":2,\"kind\":\"PLA Matte\",\"color\":\"#11AA33\",\"used\":true},{\"slot\":0,\"kind\":\"\",\"color\":null,\"used\":false}]"
+        assert said_of(a, "light") == "on color_mode=\"onoff\"" && said_of(a, "problem") == "off codes=[] messages=[]" && said_of(a, "end") == iso(1700004480000000000)
+        // Nothing new, or a waver: nothing to say. Then a part of it only.
+        assert sample(mut p, "{\"print\":{\"command\":\"push_status\",\"nozzle_temper\":220.9,\"bed_temper\":59,\"wifi_signal\":\"-55dBm\",\"mc_remaining_time\":76}}").map { r => r.entity.clone() } == ["remaining"]
+        let b = sample(mut p, "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"PAUSE\",\"stg_cur\":6,\"print_error\":50348044,\"hms\":[{\"attr\":201327360,\"code\":196619}],\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"tray_now\":\"255\"}}}")
+        assert said_of(b, "status") == "pause" && said_of(b, "stage") == "paused_filament_runout" && said_of(b, "end") == "unknown" && said_of(b, "task") == "-"
+        assert said_of(b, "problem") == "on codes=[\"0300400C\"] messages=[\"0300400C\"]" && said_of(b, "filament").starts_with("unknown spools=[{\"slot\":1,\"kind\":\"\",\"color\":null,\"used\":false},{\"slot\":2,\"kind\":\"\"")
+    }
+}
+
+test "orders the printer takes" {
+    let p = Printing {}
+    let o = Order { entity: "x", service: "turn_on", data: "{\"option\":\"sport\"}", context: "", user: "" }
+    assert p.free() && p.order("speed", o).0.contains("\"param\":\"3\"") && p.order("pause", o).0.contains("\"pause\"")
+    p.got.insert("flag3", .Int(1794703))
+    assert p.free() && p.order("pause", o).1.is_empty() && p.order("light", o).1.is_empty()
+    let (line, no) = p.order("pause", o)
+    assert !line.is_empty() && no.is_empty() && no == ""
+    p.got.insert("flag3", .Int(1794719))
+    assert !p.free()
+    p.got.insert("fun", text("20000000"))
+    assert !p.free() && p.order("pause", o).0.is_empty() && p.order("light", o).0.contains("\"led_mode\":\"on\"")
+    p.got.insert("fun", text("1F"))
+    assert p.free()
+    let trouble = ""
+    // Its answer is enough to know that the lamp is lit.
+    assert p.take(read_json("{\"system\":{\"command\":\"ledctrl\",\"led_node\":\"chamber_light\",\"led_mode\":\"on\",\"result\":\"success\"}}"), mut trouble) && p.at("lights_report").show(time.TimeZone.utc()).contains("on")
+    assert p.take(read_json("{\"print\":{\"command\":\"print_speed\",\"param\":\"4\",\"result\":\"success\"}}"), mut trouble) && p.n("spd_lvl") == 4
+    assert p.take(read_json("{\"print\":{\"command\":\"pause\",\"result\":\"failed\",\"reason\":\"mqtt message verify failed\"}}"), mut trouble) && !trouble.is_empty() && !p.free()
+}
+
+test "the camera" {
+    let h = camera_hello("bblp", "12345678")
+    assert h.len() == 80 && h[0] == 0x40 && h[5] == 0x30 && h[16] == 'b' && h[48] == '1' && h[79] == 0
+    let f: Vec<u8> = [6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd8, 1, 2, 0xff, 0xd9]
+    assert camera_read(f[..21]) is .None && camera_read(f) == .Some((6, 22))
+    f[17] = 0
+    assert camera_read(f) == .Some((0, 22))
+}

@@ -1,0 +1,43 @@
+// Takes the Bureau screen through what a printer can do, against ref/bambu_sim.py, and checks what it shows and sends. Usage: node printer.mjs BASE TOKEN SIM_DIR OUT
+import { chromium } from 'playwright-core'; import fs from 'node:fs';
+const [B, T, SIM, OUT] = process.argv.slice(2), tell = (d) => fs.writeFileSync(SIM + '/in', (typeof d === 'string' ? d : JSON.stringify(d)) + '\n'), heard = () => fs.readFileSync(SIM + '/log', 'utf8');
+const b = await chromium.launch({ channel: 'chrome' }), bad = []; let n = 0;
+const ok = (what, good) => { n++; if (!good) bad.push(what); console.log(good ? 'ok  ' : 'BAD ', what); };
+async function open(w, h, dark) {
+  const c = await b.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: w < 500 ? 2 : 1, hasTouch: w < 500, isMobile: w < 500, locale: 'fr-FR', timezoneId: 'Europe/Paris', serviceWorkers: 'block', colorScheme: dark ? 'dark' : 'light' }), p = await c.newPage();
+  p.on('pageerror', (e) => bad.push('page: ' + e.message)); await p.addInitScript(([B, T]) => localStorage.hassTokens = JSON.stringify({ access_token: T, token_type: 'Bearer', expires_in: 3600, expires: Date.now() + 3500e3, hassUrl: B, clientId: B + '/', refresh_token: 'x' }), [B, T]);
+  await p.goto(B + '/lovelace/bureau'); await p.locator('maison-bureau h1').waitFor({ timeout: 20000 }); return p;
+}
+const [p, light, wide] = await Promise.all([open(393, 852, true), open(393, 852, false), open(1280, 860, true)]);
+const title = (t, ms = 5000) => p.locator('maison-bureau h1', { hasText: t }).waitFor({ timeout: ms }).then(() => true, () => false);
+const shot = async (name, all = [p]) => { await p.waitForTimeout(900); for (const q of all) await q.screenshot({ path: `${OUT}/${name}${q === light ? '-light' : q === wide ? '-wide' : ''}.png`, fullPage: false }); };
+const press = (t) => p.locator('maison-bureau button', { hasText: t }).first().click();
+const until = async (f, ms = 4000) => { for (const end = Date.now() + ms; Date.now() < end; await p.waitForTimeout(100)) if (await f()) return true; return false; };
+ok('idle', await title('Prête')); ok('the camera shows nothing unasked', !await p.locator('maison-bureau .cam .live').count()); await press('Voir la caméra').catch(() => p.locator('maison-bureau .cam .eye').click()); const asked = Date.now(); ok('once asked, it is there', await until(() => p.locator('maison-bureau .cam .live').count(), 1500)); console.log('     after', Date.now() - asked, 'ms'); await p.locator('maison-bureau .cam .shut').click(); await shot('idle', [p, light, wide]);
+const quick = await p.evaluate(async () => { const r = document.querySelector('body'), find = (n) => { for (const e of n.querySelectorAll('*')) { if (e.localName === 'maison-bureau') return e; const x = e.shadowRoot && find(e.shadowRoot); if (x) return x; } }, c = find(document), t = performance.now(), key = () => c.shadowRoot.querySelector('.lampkey'); key().click(); const drawn = key().classList.contains('on') ? performance.now() - t : -1; while (c._wait.has('light')) await new Promise((r) => setTimeout(r, 5)); return [drawn, performance.now() - t]; });
+console.log('     lamp drawn after', quick[0].toFixed(1), 'ms, confirmed after', quick[1].toFixed(0), 'ms'); ok('the lamp answers at once', quick[0] >= 0 && quick[0] < 50 && quick[1] < 400);
+ok('the lamp is told', await until(() => /ledctrl.*"led_mode": "on"/.test(heard()))); ok('the lamp is lit', await until(() => p.locator('maison-bureau .lampkey.on').count()));
+tell({ gcode_state: 'PREPARE', stg_cur: 2, subtask_name: 'Boîte', total_layer_num: 180, mc_remaining_time: 96, nozzle_temper: 140, nozzle_target_temper: 140, bed_temper: 41, bed_target_temper: 65 });
+ok('getting ready', await title('Préparation')); ok('the model shows', await until(() => p.locator('maison-bureau .print .thumb').count(), 9000)); ok('the camera opens by itself', await until(() => p.locator('maison-bureau .cam .live').count(), 8000)); await shot('prepare');
+tell({ gcode_state: 'RUNNING', stg_cur: 0, mc_percent: 42, layer_num: 76, mc_remaining_time: 75, nozzle_temper: 220, nozzle_target_temper: 220, bed_temper: 65, ams: { tray_now: '1' } });
+ok('printing', await title('Impression en cours')); await shot('printing', [p, light, wide]); await p.screenshot({ path: OUT + '/printing-full.png', fullPage: true }); await p.evaluate(() => 0);
+const full = p.locator('maison-bureau dialog.full'), box = () => full.locator('img').evaluate((i) => { const b = i.getBoundingClientRect(); return [b.width, b.height, innerWidth, innerHeight].map(Math.round); });
+await p.locator('maison-bureau .cam .eye').tap(); ok('the camera fills the screen', await until(() => full.evaluate((d) => d.open))); await shot('full'); const small = await box();
+ok('whole at first', small[0] === small[2]); for (let i = 0; i < 2; i++) await p.touchscreen.tap(200, 420); await p.waitForTimeout(200); const big = await box(); ok('two taps fill the height', big[1] >= big[3] - 2); await shot('full-zoom');
+await p.setViewportSize({ width: 852, height: 393 }); await p.waitForTimeout(300); for (let i = 0; i < 2; i++) await p.touchscreen.tap(400, 200); await shot('full-landscape'); ok('on its side it fits', (await box())[1] <= 393); await p.setViewportSize({ width: 393, height: 852 });
+await full.locator('.shut').tap(); ok('and it shuts', await until(() => full.evaluate((d) => !d.open)));
+for (const q of [p, light, wide]) ok('nothing sticks out', await q.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+await press('Sport'); ok('the speed is told', await until(() => heard().includes('"print_speed", "param": "3"'))); ok('the speed shows', await until(() => p.locator('maison-bureau [data-speed=sport][aria-pressed=true]').count()));
+await press('Pause'); ok('pause', await title('En pause')); await shot('pause');
+await press('Reprendre'); ok('resume', await title('Impression en cours'));
+await press('Arrêter'); await p.waitForTimeout(500); ok('stop waits for a second touch', !heard().includes('"command": "stop"')); await shot('sure');
+await press("Confirmer l'arrêt"); ok('stop', await title('Impression arrêtée'));
+tell({ gcode_state: 'PAUSE', stg_cur: 6, print_error: 0x03008004, mc_percent: 61 }); ok('a fault has its words', await until(() => p.locator('maison-bureau .tip', { hasText: 'Le filament est épuisé' }).count())); await shot('fault', [p, light]);
+tell('signed'); ok('no orders where they must be signed', await until(async () => await p.locator('maison-bureau .note', { hasText: 'mode développeur' }).count() && !await p.locator('maison-bureau .duo').count())); await shot('signed');
+tell({ gcode_state: 'FINISH', stg_cur: 255, print_error: 0, mc_percent: 100, mc_remaining_time: 0, nozzle_target_temper: 0, bed_target_temper: 0, nozzle_temper: 96, bed_temper: 48, ams: { tray_now: '255' } }); ok('done', await title('Impression terminée')); await shot('finish');
+tell('off'); await p.waitForTimeout(1500); tell({ gcode_state: 'IDLE', subtask_name: '' }); ok('a cut line heals by itself', await title('Prête', 9000));
+ok('the book has the print', await until(() => p.locator('maison-bureau .past .row').count().then((n) => n === 1)) && await p.locator('maison-bureau .past .row', { hasText: 'Boîte' }).count() === 1);
+await p.locator('maison-bureau .past').scrollIntoViewIfNeeded(); await shot('bottom');
+await p.context().close(); await light.context().close(); await wide.context().close(); const since = heard().split('camera open').length;
+ok('the camera shuts once nobody looks', since > 1 && await (async () => { for (let i = 0; i < 160; i++) { if (heard().split('camera closed').length === since) return true; await new Promise((r) => setTimeout(r, 100)); } return false; })());
+console.log(`${n - bad.length} of ${n}`, bad); await b.close(); process.exit(bad.length ? 1 : 0);

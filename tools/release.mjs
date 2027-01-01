@@ -44,6 +44,8 @@ dress(W);
 fs.copyFileSync(new URL('../page/freebox.pem', import.meta.url), R + '/freebox.pem');
 // Who may vouch for the makers of Matter devices, and their names.
 fs.copyFileSync(new URL('../page/makers.txt', import.meta.url), R + '/makers.txt');
+// Who vouches for the Bambu Lab printers, and the words of their faults.
+for (const f of ['bambu.pem', 'bambu.txt']) fs.copyFileSync(new URL('../page/' + f, import.meta.url), R + '/' + f);
 // The nightly backup.
 fs.copyFileSync(new URL('../page/backup.sh', import.meta.url), R + '/backup.sh');
 // What Matter's entities are called, even when that Home Assistant has none.

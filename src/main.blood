@@ -12,6 +12,7 @@ const LISTENER: u64 = 9223372036854775808
 const STOP: u64 = 9223372036854775809
 const BELL: u64 = 9223372036854775810
 const APPLE: u64 = 9223372036854775811
+const CAMERA: str = "printer"
 const LOOPBACK: u32 = 2130706433
 const MAX_CONNS: u64 = 256
 const MAX_EACH: u64 = 64         // of one address
@@ -33,7 +34,7 @@ struct Conn {
     awaits: Option<Piece> = .None,  // a picture being fetched; nothing else is answered before it
 }
 
-struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [] }
+struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [], look: bool = false, view: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, turn: i64 = 0, printed: str = "" }
 
 bundle Sys = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc }
 
@@ -70,6 +71,12 @@ fn send_picture(file: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
 
 /// Answers with a picture of the cache; when it isn't there, or is old, it is fetched first. `tried`: it just was.
 fn hand(mut server: Server, piece: Piece, mut c: Conn, tried: bool) needs { Sys } {
+    if piece.name == CAMERA {
+        // `life` is the number of the picture that is already there: a later one is given, as soon as it is taken.
+        let fresh = server.view.len() > 0 && server.turn > piece.life && std.sys.Clock.now() < server.seen + 5000000000
+        if !tried && !fresh { c.awaits = .Some(piece.clone()); return }
+        return if server.view.len() == 0 { answer(mut c.outbox, "502 Bad Gateway", "text/plain", "", []) } else { answer(mut c.outbox, "200 OK", piece.kind, "Cache-Control: no-store\r\nX-Picture: ${server.turn}\r\n", server.view) }
+    }
     let file = "${server.home.dir}/cache/${piece.name}"
     let age: i64 = try { (wall() - std.sys.Fs.stat(file)?.modified.ns) / 1000000000 } catch { _ => -1 }
     if !tried && (age < 0 || age > piece.life) { server.asked.push(piece.clone()); c.awaits = .Some(piece.clone()); return }
@@ -135,6 +142,27 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         // The address given in the state is the key.
         if server.home.entity(path[24..]) is .Some(e) { if read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?${request.query}" { return send_picture("${server.home.dir}/covers/${e.id}", mut c.outbox) } }
         return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
+    }
+    // What the printer's camera sees. As above, the address is the key.
+    if path.starts_with("/api/image_proxy/") && get {
+        if server.home.entity(path[17..]) is .Some(e) { if e.state != "unavailable" && read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?token=${pair(request.query, "token") ?? ""}" {
+            server.look = true
+            // The camera takes two seconds to open: whoever may soon look says so.
+            if pair(request.query, "warm") is .Some(_) { return answer(mut c.outbox, "204 No Content", "text/plain", "", []) }
+            return hand(mut server, Piece { name: CAMERA, url: "", kind: "image/jpeg", life: std.num.parse_i64(pair(request.query, "after") ?? "") ?? 0, hold: 0 }, mut c, false)
+        } }
+        return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
+    }
+    // The book of prints, and with `of` the picture of one of them.
+    if path == "/api/lava/prints" && get {
+        let key = pair(request.query, "token") ?? ""
+        if server.home.entity(server.printed) is .Some(e) { if !key.is_empty() && read_json(e.attrs.lookup("book") ?? "\"\"").show(server.home.zone) == "$path?token=$key" {
+            let of = pair(request.query, "of") ?? ""
+            if !of.is_empty() { return if all_digits(of) { send_picture("${server.home.dir}/prints/$of.png", mut c.outbox) } else { missing(mut c.outbox) } }
+            let book = std.sys.Fs.read_regular_bounded("${server.home.dir}/prints.json", MAX_PENDING) catch { _ => std.bytes.Bytes.from_vec(std.bytes.of_str("{\"prints\":[]}")) }
+            return answer(mut c.outbox, "200 OK", "application/json", "Cache-Control: no-store\r\n", book)
+        } }
+        return missing(mut c.outbox)
     }
     // The pictures of the persons, which anyone who knows their address may see: /api/image/serve/<id>/<size>.
     if path.starts_with("/api/image/serve/") && get {
@@ -422,7 +450,7 @@ fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     server.minute = now / 60
 }
 
-fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
+fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>, looks: std.sync.Channel<u64>, views: std.sync.Channel<std.bytes.Bytes>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let tidied = seconds()
     while true {
@@ -437,7 +465,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         for i in 0..ready.len() {
             let e = ready[i]
             if e.token.raw == STOP { if std.sys.Signals.try_recv(stop)? is .Some(_) { return } }
-            else if e.token.raw == BELL { while reports.try_recv() is .Ok(r) { server.home.learn(r) }; while words.try_recv() is .Ok(w) { server.home.welcome(w) }; while answers.try_recv() is .Ok(a) { server.home.answered(a) }; while drawn.try_recv() is .Ok(name) { hand_out(mut server, mut poll, name) } }
+            else if e.token.raw == BELL { while reports.try_recv() is .Ok(r) { server.home.learn(r) }; while words.try_recv() is .Ok(w) { server.home.welcome(w) }; while answers.try_recv() is .Ok(a) { server.home.answered(a) }; while drawn.try_recv() is .Ok(name) { hand_out(mut server, mut poll, name) }; while views.try_recv() is .Ok(v) { server.view = v.clone(); server.turn += 1; server.seen = std.sys.Clock.now(); hand_out(mut server, mut poll, CAMERA) } }
             else if e.token.raw == LISTENER { accept_all(mut server, mut poll, listener, false) }
             else if e.token.raw == APPLE { accept_all(mut server, mut poll, apple, true) }
             else if e.hangup || e.error { drop(mut server, mut poll, (e.token.raw - 1).to_i32()) }
@@ -449,6 +477,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             let name = p.name.clone()
             if !(pieces.try_send(move p) is .Ok(_)) { hand_out(mut server, mut poll, name) }
         }
+        if server.look { server.look = false; let _ = looks.try_send(0) }
         for e in move std.mem.take(mut server.home.errands) { let _ = errands.try_send(move e) }
         server.home.run_due()
         server.home.think()
@@ -623,7 +652,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let posts: std.sync.Channel<Post> = std.sync.Channel.new(64)
             defer std.sync.Channel.release(move posts)
             let orders: Vec<std.sync.Channel<Order>> = []
-            for _ in 0..11u64 { orders.push(std.sync.Channel.new(64)) }
+            for _ in 0..12u64 { orders.push(std.sync.Channel.new(64)) }
             defer { for q in move orders { std.sync.Channel.release(move q) } }
             let reports: std.sync.Channel<Report> = std.sync.Channel.new(512)
             defer std.sync.Channel.release(move reports)
@@ -639,6 +668,12 @@ pub fn main() -> u8 needs { std.os.Libc } {
             defer std.sync.Channel.release(move pieces)
             let drawn: std.sync.Channel<str> = std.sync.Channel.new(256)
             defer std.sync.Channel.release(move drawn)
+            let turns: std.sync.Channel<Turn> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move turns)
+            let looks: std.sync.Channel<u64> = std.sync.Channel.new(4)
+            defer std.sync.Channel.release(move looks)
+            let views: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.new(4)
+            defer std.sync.Channel.release(move views)
             let bell = poll.waker(std.sys.Token { raw: BELL })?
             defer std.sys.Waker.release(move bell)
             let passes: std.sync.Channel<str> = std.sync.Channel.new(4)
@@ -649,7 +684,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let listen = home.listen.clone()
             let mute = home.mute
             let secret = random_hex(24)
-            let server = Server { home, secret: secret.clone(), web: args[2].clone(), conns: Map.new(), port: port.to_u64(), apple }
+            let server = Server { home, secret: secret.clone(), web: args[2].clone(), conns: Map.new(), port: port.to_u64(), apple, printed: gear.printer.entities.lookup("history") ?? "" }
             if server.home.announce {
                 let all: Vec<Sign> = [server.home.sign(port.to_u64())]
                 if apple_raw >= 0 { all.push(server.apple.bridge.sign()) }
@@ -671,8 +706,11 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
                 let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
                 let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }
+                let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], orders[11], turns, reports, bell) }
+                let printer_book = fork { work_prints(gear.printer, dir, args[3], turns, reports, bell) }
+                let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
                 let cover_ears = fork { hear_covers(passes, orders[6]) }
-                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
+                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
                 // Asked to stop: what is not kept yet is kept first.
                 server.home.fire("homeassistant_stop", "{}", "")
                 server.home.close_book()
@@ -682,6 +720,8 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.sync.Channel.close(errands)
                 std.sync.Channel.close(signs)
                 std.sync.Channel.close(pieces)
+                std.sync.Channel.close(looks)
+                std.sync.Channel.close(turns)
                 std.tasks.Task.join_ok(move painter)
                 std.tasks.Task.join_ok(move herald)
                 std.tasks.Task.join_ok(move runner)
@@ -698,6 +738,9 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.tasks.Task.join_ok(move hands)
                 std.tasks.Task.join_ok(move air_hands)
                 std.tasks.Task.join_ok(move matter_hands)
+                std.tasks.Task.join_ok(move printer_hands)
+                std.tasks.Task.join_ok(move printer_eye)
+                std.tasks.Task.join_ok(move printer_book)
             }
             1
         } catch { _ => { std.sys.Stdio.eprintln("lava: can't start: home.json, state.json or the port"); 1 } }

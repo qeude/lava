@@ -3,7 +3,7 @@
 namespace lava
 
 @derive(std.Json)
-pub struct Gear { names: Map<str, str>, plugs: Vec<Plug> = [], mirrors: Vec<Mirror> = [], groups: Vec<Group> = [], scripted: Vec<Scripted> = [], weather: str = "", readings: Vec<Reading> = [], fans: Vec<Fan> = [], placed: Vec<Placed> = [], freebox: Freebox = Freebox {}, sonos: Vec<Speaker> = [], vacuum: Vacuum = Vacuum {}, bluetooth: Bluetooth = Bluetooth {}, covers: Blinds = Blinds {}, vault: Vault = Vault {}, midea: Midea = Midea {}, zigbee: Zigbee = Zigbee {}, matter: Matter = Matter {} }
+pub struct Gear { names: Map<str, str>, plugs: Vec<Plug> = [], mirrors: Vec<Mirror> = [], groups: Vec<Group> = [], scripted: Vec<Scripted> = [], weather: str = "", readings: Vec<Reading> = [], fans: Vec<Fan> = [], placed: Vec<Placed> = [], freebox: Freebox = Freebox {}, sonos: Vec<Speaker> = [], vacuum: Vacuum = Vacuum {}, bluetooth: Bluetooth = Bluetooth {}, covers: Blinds = Blinds {}, vault: Vault = Vault {}, midea: Midea = Midea {}, zigbee: Zigbee = Zigbee {}, matter: Matter = Matter {}, printer: Printer = Printer {} }
 
 /// An entity as the settings describe it: what never changes in it. Its driver says the rest.
 @derive(std.Json)

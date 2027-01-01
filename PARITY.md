@@ -25,6 +25,7 @@
 | Govee thermometer | yes | none to give |
 | Zigbee bulb and remote | the dongle opens; both were already silent under Home Assistant | simulator: 192 steps against ZHA (`ref/zigbee_test.py`) |
 | Midea air conditioner | no, it is unplugged | simulator, against the original integration (`ref/midea_test.py`) |
+| Bambu Lab A1 mini | yes: state, spools, camera, book of prints; event `lava_print` when one ends, fails or waits for somebody | real lamp, camera and card; the rest on a simulator (`ref/printer.mjs` with `ref/bambu_sim.py`) |
 | Matter | none in the house yet | 12 virtual devices made with matter.js, against Home Assistant (`ref/matter_test.mjs`); the official sample application |
 
 ## With a real phone
@@ -38,6 +39,8 @@ The app connects, shows the dashboard, gives orders and sends its sensors. A not
 - Updates of integrations and firmware
 - The voice assistant and speech
 - The vacuum's maps, HomeKit cameras
+- The printer: its files, drying and spool settings, and orders while it wants them signed by Bambu's own programs (it is then
+  read only, but for its lamp)
 - Matter: pairing over Bluetooth, updates of the devices, the signature of a device's certification and the list of withdrawn makers (its maker's
   certificate is checked), vacuums, valves, water heaters, chargers, pumps, appliances, closures, sirens, chimes, cameras, lock users and codes, the network map, and entities that
   are off by default. A power strip is one device with numbered entities
