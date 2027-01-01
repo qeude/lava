@@ -1,6 +1,6 @@
 """What the network may do to a fresh server: a big message to the Apple bridge, covers that point inside the house, guessed passwords, taken places.
 Needs build/lava only, and port 1400 of 127.0.0.9, where the speaker that does not exist is.   python3 ref/net_test.py [LAVA] [PORT]   It uses PORT and the two after it."""
-import html, http.client, http.server, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse
+import html, http.client, http.server, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse
 root = pathlib.Path(__file__).resolve().parent.parent
 lava = sys.argv[1] if len(sys.argv) > 1 else str(root / "build/lava")
 WEB = int(sys.argv[2]) if len(sys.argv) > 2 else 18190
@@ -50,8 +50,8 @@ class Speaker(Quiet):
         about = html.escape(f"<item><dc:title>{playing['title']}</dc:title><upnp:albumArtURI>{html.escape(playing['art'])}</upnp:albumArtURI></item>")
         self.answer(f"<r><CurrentTransportState>PLAYING</CurrentTransportState><PlayMode>NORMAL</PlayMode><TrackURI>x</TrackURI><TrackMetaData>{about}</TrackMetaData><TrackDuration>0:03:00</TrackDuration><RelTime>0:01:00</RelTime></r>".encode())
     def do_SUBSCRIBE(self):
-        m = re.search(r"<http://[^/]*(/[^>]*)>", self.headers.get("CALLBACK", ""))
-        if m: back[m[1].rsplit("/", 1)[1]] = m[1]
+        path = "/" + self.headers.get("CALLBACK", "").strip("<>").split("/", 3)[-1]   # of <http://HOST/path>
+        back[path.rsplit("/", 1)[1]] = path
         self.answer(SID="uuid:x")
     def do_GET(self):
         if self.path == "/away": self.answer(b"", 302, Location=f"http://127.0.0.1:{INNER}/secret")
