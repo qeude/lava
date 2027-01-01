@@ -16,7 +16,7 @@ It was written by following how these projects behave, and it carries some of th
 | [dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) | the vacuum | MIT |
 | [meross_lan](https://github.com/krahabb/meross_lan) | the plugs | MIT |
 | [midea_ac_lan](https://github.com/wuwentao/midea_ac_lan), [midea-local](https://github.com/midea-lan/midea-local) | the air conditioner | MIT |
-| [ha-bambulab](https://github.com/greghesp/ha-bambulab) | the 3D printer: what its messages mean, the words of its faults in `page/bambu.txt`, and Bambu Lab's public certificates in `page/bambu.pem` | MIT |
+| [ha-bambulab](https://github.com/greghesp/ha-bambulab) | the 3D printer: what its messages mean, the words of its faults in `page/bambu.txt` and `page/bambu-en.txt`, and Bambu Lab's public certificates in `page/bambu.pem` | MIT |
 | [OpenBambuAPI](https://github.com/Doridian/OpenBambuAPI) | the 3D printer: its messages and its camera, read as documentation | GFDL-1.3 |
 | [ha-velux-active](https://github.com/Niek/ha-velux-active) | the shutters | MIT |
 | [hass-ember-mug-component](https://github.com/sopelj/hass-ember-mug-component), [python-ember-mug](https://github.com/sopelj/python-ember-mug) | the mug | MIT |

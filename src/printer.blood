@@ -286,6 +286,9 @@ fn Printing.tell(mut p: Printing, set: Printer, now: i64, texts: str) -> Vec<Rep
     said
 }
 
+/// The file with the words of the faults in this language.
+fn faults_in(release: str, language: str) -> str { if language == "fr" { "$release/bambu.txt" } else { "$release/bambu-en.txt" } }
+
 /// The words of a fault, from a file of lines "CODE words"; the code itself when it has none.
 fn fault_text(file: str, code: str) -> str needs { std.sys.Fs } {
     let all = std.sys.Fs.read_text(file) catch { _ => return code.clone() }
@@ -377,7 +380,7 @@ fn Printer.line(set: Printer, port: u16, trust: str) -> Option<std.sys.IoChild> 
 fn hang_up(move child: std.sys.IoChild) needs { std.sys.Process } { std.sys.IoChild.abort(move child) }
 
 /// Listens to the printer and passes orders on. `release` holds who vouches for the printers, and the words of their faults.
-pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
     if set.host.is_empty() { while true { let _ = orders.recv() catch { _ => return } } }
     let pause: u64 = 0
     let away = false
@@ -425,7 +428,7 @@ pub fn work_printer(set: Printer, release: str, orders: std.sync.Channel<Order>,
                         _ => (),
                     }
                 }
-                if news { said = p.tell(set, wall(), "$release/bambu.txt"); pause = 0; away = false; why = "" }
+                if news { said = p.tell(set, wall(), faults_in(release, language)); pause = 0; away = false; why = "" }
                 // What a state means is settled over several messages: it counts once it has held.
                 if news { let t = p.turn(); if t != steady { steady = t; since = now } }
                 if steady != sent && now > since + 2 * SECONDS { sent = steady.clone(); let _ = turns.try_send(steady.clone()) }

@@ -35,7 +35,8 @@ fn Book.open(b: Book) -> Option<u64> {
 }
 
 /// Writes down where the print stands. True when the book changed. `words`: what its faults mean.
-fn Book.turn(mut b: Book, t: Turn, words: str, now: i64, mut news: Vec<Feat>) -> bool {
+fn Book.turn(mut b: Book, t: Turn, words: str, language: str, now: i64, mut news: Vec<Feat>) -> bool {
+    let colon = says(language, ": ", " : ")
     let changed = false
     if among(t.status, ["slicing", "prepare", "running", "pause"]) {
         if b.open() is .Some(i) { if !t.name.is_empty() && b.prints[i].name != t.name {
@@ -55,8 +56,8 @@ fn Book.turn(mut b: Book, t: Turn, words: str, now: i64, mut news: Vec<Feat>) ->
             if b.told != key {
                 b.told = key
                 changed = true
-                let why = if !words.is_empty() { words.clone() } else if t.stage == "paused_filament_runout" { "Il n'y a plus de filament." } else if among(t.stage, ["m400_pause", "paused_user_gcode"]) { "Une pause était prévue dans le fichier." } else { "L'impression est en pause." }
-                news.push(Feat { what: "waiting", name: t.name.clone(), title: "L'imprimante attend", message: "${b.prints[i].called()} : $why" })
+                let why = if !words.is_empty() { words.clone() } else if t.stage == "paused_filament_runout" { says(language, "There is no filament left.", "Il n'y a plus de filament.") } else if among(t.stage, ["m400_pause", "paused_user_gcode"]) { says(language, "The file asked for a pause.", "Une pause était prévue dans le fichier.") } else { says(language, "The print is paused.", "L'impression est en pause.") }
+                news.push(Feat { what: "waiting", name: t.name.clone(), title: says(language, "The printer is waiting", "L'imprimante attend"), message: "${b.prints[i].called()}$colon$why" })
             }
         }
         return changed
@@ -68,8 +69,8 @@ fn Book.turn(mut b: Book, t: Turn, words: str, now: i64, mut news: Vec<Feat>) ->
     b.told = ""
     let errors = t.codes.filter { c => c.len() == 8 }
     b.prints[i].result = if t.status == "finish" { "finish" } else if t.status == "idle" { "unknown" } else if errors.is_empty() || errors.any({ c => CANCELLED[..].to_vec().contains(c) }) { "cancelled" } else { "failed" }
-    if t.status == "finish" { news.push(Feat { what: "finish", name, title: "Impression terminée", message: "${b.prints[i].called()}, en ${lasting(std.num.max((now - b.prints[i].began) / 60, 1))}." }) }
-    else if b.prints[i].result == "failed" { news.push(Feat { what: "failed", name, title: "Impression arrêtée", message: "${b.prints[i].called()} : ${if words.is_empty() { "l'imprimante ne dit pas pourquoi." } else { words.clone() }}" }) }
+    if t.status == "finish" { news.push(Feat { what: "finish", name, title: says(language, "Print finished", "Impression terminée"), message: "${b.prints[i].called()}, ${says(language, "in", "en")} ${lasting(std.num.max((now - b.prints[i].began) / 60, 1))}." }) }
+    else if b.prints[i].result == "failed" { news.push(Feat { what: "failed", name, title: says(language, "Print stopped", "Impression arrêtée"), message: "${b.prints[i].called()}$colon${if words.is_empty() { says(language, "the printer does not say why.", "l'imprimante ne dit pas pourquoi.") } else { words.clone() }}" }) }
     true
 }
 
@@ -307,7 +308,7 @@ fn Printer.card(set: Printer, trust: str, folder: str, orders: Vec<str>, dir: st
 /// Keeps the book. `dir`: the folder of the house; `release`: the words of the faults, and who vouches for the printers.
 /// `errands`, `done`: what runs on the side, and how it went.
 /// `line`: where the orders of the driver go; `looks`: those of the camera.
-pub fn work_prints(set: Printer, dir: str, release: str, zone: time.TimeZone, errands: std.sync.Channel<Fetching>, done: std.sync.Channel<bool>, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, line: std.sync.Channel<Order>, looks: std.sync.Channel<str>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+pub fn work_prints(set: Printer, dir: str, release: str, language: str, zone: time.TimeZone, errands: std.sync.Channel<Fetching>, done: std.sync.Channel<bool>, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, line: std.sync.Channel<Order>, looks: std.sync.Channel<str>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
     let shown = set.entities.lookup("history") ?? ""
     if shown.is_empty() { while true { let _ = orders.recv() catch { _ => return } } }
     let trust = "$release/bambu.pem"
@@ -417,10 +418,10 @@ pub fn work_prints(set: Printer, dir: str, release: str, zone: time.TimeZone, er
             .Ok(t) => {
                 // The first one with words: an error comes before the remarks of its health system.
                 let words = ""
-                for c in t.codes { let s = fault_text("$release/bambu.txt", c); if words.is_empty() && s != c { words = s } }
+                for c in t.codes { let s = fault_text(faults_in(release, language), c); if words.is_empty() && s != c { words = s } }
                 let news: Vec<Feat> = []
                 let was = match b.open() { .Some(i) => b.prints[i].name.clone(), .None => "" }
-                changed = b.turn(t, words, wall() / 1000000000, mut news)
+                changed = b.turn(t, words, language, wall() / 1000000000, mut news)
                 status = t.status.clone()
                 for n in news {
                     let _ = reports.try_send(Report { entity: "event", state: "lava_print", more: [("what", quote(n.what)), ("name", quote(n.name)), ("title", quote(n.title)), ("message", quote(n.message))] })
@@ -447,38 +448,43 @@ test "the book of prints" {
     let b = Book {}
     let news: Vec<Feat> = []
     let t = Turn { status: "idle" }
-    assert !b.turn(t, "", 1000, mut news) && b.prints.is_empty()
+    assert !b.turn(t, "", "fr", 1000, mut news) && b.prints.is_empty()
     t = Turn { status: "prepare", stage: "heatbed_preheating", name: "Old" }
-    assert b.turn(t, "", 1000, mut news)
+    assert b.turn(t, "", "fr", 1000, mut news)
     t.name = "Boîte"
     t.layers = 80
     t.spools = [Reel { kind: "PLA", color: "#111111" }]
-    assert b.turn(t, "", 1010, mut news) && b.prints.len() == 1 && b.prints[0].name == "Boîte" && b.prints[0].layers == 80 && b.prints[0].spools.len() == 1
+    assert b.turn(t, "", "fr", 1010, mut news) && b.prints.len() == 1 && b.prints[0].name == "Boîte" && b.prints[0].layers == 80 && b.prints[0].spools.len() == 1
     t.status = "running"
-    assert !b.turn(t, "", 1020, mut news)
+    assert !b.turn(t, "", "fr", 1020, mut news)
     // By hand: nothing to tell. For want of filament: once, even when it is said again.
     t.status = "pause"
     t.stage = "paused_user"
-    assert !b.turn(t, "", 2000, mut news) && news.is_empty()
+    assert !b.turn(t, "", "fr", 2000, mut news) && news.is_empty()
     t.stage = "paused_filament_runout"
     t.codes = ["03008004"]
-    assert b.turn(t, "Le filament est épuisé.", 2100, mut news) && !b.turn(t, "Le filament est épuisé.", 2110, mut news)
+    assert b.turn(t, "Le filament est épuisé.", "fr", 2100, mut news) && !b.turn(t, "Le filament est épuisé.", "fr", 2110, mut news)
     assert news.len() == 1 && news[0].what == "waiting" && news[0].message == "Boîte : Le filament est épuisé."
     let kept = std.json.encode(b)
     assert (std.json.decode<Book>(kept) catch { _ => Book {} }).told == b.told
     t = Turn { status: "finish", name: "Boîte" }
-    assert b.turn(t, "", 1000 + 72 * 60, mut news) && !b.turn(t, "", 9000, mut news) && b.prints[0].result == "finish" && news.len() == 2 && news[1].message == "Boîte, en 1 h 12."
+    assert b.turn(t, "", "fr", 1000 + 72 * 60, mut news) && !b.turn(t, "", "fr", 9000, mut news) && b.prints[0].result == "finish" && news.len() == 2 && news[1].message == "Boîte, en 1 h 12."
+    let c = Book {}
+    let told: Vec<Feat> = []
+    let turns: Vec<(str, str, i64)> = [("running", "", 1000), ("pause", "paused_filament_runout", 1060), ("finish", "", 1000 + 72 * 60)]
+    for x in turns { let _ = c.turn(Turn { status: x.0.clone(), stage: x.1.clone(), name: "Box" }, "", "en", x.2, mut told) }
+    assert told.map({ n => "${n.title}, ${n.message}" }) == ["The printer is waiting, Box: There is no filament left.", "Print finished, Box, in 1 h 12."]
     // The same one again, stopped on purpose, then one that fails, then one whose end was missed.
     for x in [("0300400C", "cancelled", 2u64), ("03008008", "failed", 3)] {
         t = Turn { status: "running", name: "Boîte" }
-        assert b.turn(t, "", 10000, mut news)
+        assert b.turn(t, "", "fr", 10000, mut news)
         t = Turn { status: "failed", name: "Boîte", codes: [x.0.clone()] }
-        assert b.turn(t, "", 10060, mut news) && b.prints[b.prints.len() - 1].result == x.1 && news.len() == x.2
+        assert b.turn(t, "", "fr", 10060, mut news) && b.prints[b.prints.len() - 1].result == x.1 && news.len() == x.2
     }
     t = Turn { status: "running", name: "A" }
-    assert b.turn(t, "", 20000, mut news)
+    assert b.turn(t, "", "fr", 20000, mut news)
     t.name = "B"
-    assert b.turn(t, "", 30000, mut news) && b.prints.len() == 5 && b.prints[3].result == "unknown" && b.prints[4].name == "B" && news.len() == 3
+    assert b.turn(t, "", "fr", 30000, mut news) && b.prints.len() == 5 && b.prints[3].result == "unknown" && b.prints[4].name == "B" && news.len() == 3
 }
 
 test "the films of the card" {
