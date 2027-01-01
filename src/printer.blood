@@ -489,6 +489,38 @@ fn camera_read(rx: [u8]) -> Option<(u64, u64)> {
     .Some((size, 16 + size))
 }
 
+/// Where the next mark of a scan is, from `at`: 0xff and what is not 0. The length of `p` when there is none.
+fn next_mark(p: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 1 < p.len() { if p[i] == 0xff && p[i + 1] != 0 { return i }; i += 1 }
+    p.len()
+}
+
+/// The picture `p` as a browser can show it. Some printers put the end of an older picture between the head and the picture itself, over its first rows: a browser stops there, and the rest is grey.
+/// What is older goes, and the rows lost, 24 of 1080, are those that follow them.
+fn camera_mend(p: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let scan: u64 = 2
+    while scan + 4 <= p.len() && p[scan] == 0xff {
+        let last = p[scan + 1] == 0xda
+        scan += 2 + p[scan + 2].to_u64() * 256 + p[scan + 3].to_u64()
+        if last {
+            let old = next_mark(p, scan)
+            while old + 1 < p.len() && p[old + 1] != 0xd9 { old = next_mark(p, old + 2) }
+            let first = next_mark(p, old + 2)
+            let second = next_mark(p, first + 2)
+            // Each run of rows between two marks is read by itself, and the marks count from 0xd0.
+            if second + 1 < p.len() && p[first + 1] == 0xd0 && p[second + 1] == 0xd1 {
+                out.push_bytes(p[..scan]); out.push_bytes(p[first + 2..second]); out.push_bytes(p[first..])
+                return out
+            }
+            break
+        }
+    }
+    out.push_bytes(p)
+    out
+}
+
 /// What the camera thread films: one picture every `every` seconds goes in `folder`, when there is one.
 struct Filming { folder: str = "", every: u64 = 10, last: u64 = 0 }
 
@@ -523,8 +555,12 @@ pub fn work_camera(set: Printer, release: str, looks: std.sync.Channel<str>, vie
                 while camera_read(rx.view_of()) is .Some(k) {
                     if k.0 == 0 { open = false; break }
                     seen = true
-                    if !film.folder.is_empty() && now >= film.last + film.every * SECONDS { film.last = now; std.sys.Fs.write("${film.folder}/${wall()}.jpg", rx.view_range(16, k.1).to_vec()) catch { _ => film.folder = "" } }
-                    if now <= until { let _ = views.try_send(std.bytes.Bytes.from_vec(rx.view_range(16, k.1).to_vec())); bell.wake() }
+                    let films = !film.folder.is_empty() && now >= film.last + film.every * SECONDS
+                    if films || now <= until {
+                        let whole = camera_mend(rx.view_range(16, k.1))
+                        if films { film.last = now; std.sys.Fs.write("${film.folder}/${wall()}.jpg", whole.view_of().to_vec()) catch { _ => film.folder = "" } }
+                        if now <= until { let _ = views.try_send(move whole); bell.wake() }
+                    }
                     rx.consume(k.1)
                 }
                 if now > until && film.folder.is_empty() { open = false } else if now > last + 8 * SECONDS { seen = false; open = false }
@@ -625,4 +661,16 @@ test "the camera" {
     assert camera_read(f[..21]) is .None && camera_read(f) == .Some((6, 22))
     f[17] = 0
     assert camera_read(f) == .Some((0, 22))
+}
+
+fn strung(all: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for a in all { for b in a { out.push(b) } }; out }
+
+test "a picture that begins with the end of another" {
+    let head: Vec<u8> = [0xff, 0xd8, 0xff, 0xdd, 0, 4, 0, 1, 0xff, 0xda, 0, 3, 7]
+    let old: Vec<u8> = [1, 0xff, 0, 0xff, 0xd6, 2, 0xff, 0xd9]
+    let rows: Vec<u8> = [0xff, 0xd0, 4, 0xff, 0, 0xff, 0xd1, 5, 0xff, 0xd9]
+    assert camera_mend(strung([head.clone(), old, [3], rows.clone()])).view_of() == strung([head.clone(), [4, 0xff, 0], rows.clone()])[..]
+    // A sound one, and ones cut anywhere, stay as they are.
+    let sound = strung([head, [3], rows])
+    for n in 0..sound.len() + 1 { assert camera_mend(sound[..n]).view_of() == sound[..n] }
 }

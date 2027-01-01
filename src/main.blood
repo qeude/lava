@@ -161,9 +161,9 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
     // What the printer's camera sees. As above, the address is the key.
     if path.starts_with("/api/image_proxy/") && get {
         if server.home.entity(path[17..]) is .Some(e) { if e.platform == "bambu_lab" && e.state != "unavailable" && read_json(e.attrs.lookup("entity_picture") ?? "\"\"").show(server.home.zone) == "$path?token=${pair(request.query, "token") ?? ""}" {
-            server.look = true
-            // The camera takes two seconds to open: whoever may soon look says so.
+            // Whoever may look soon says so. That opens nothing: an open camera takes 9 MB, and is for who looks.
             if pair(request.query, "warm") is .Some(_) { return answer(mut c.outbox, "204 No Content", "text/plain", "", []) }
+            server.look = true
             return hand(mut server, Piece { name: CAMERA, url: "", kind: "image/jpeg", life: std.num.parse_i64(pair(request.query, "after") ?? "") ?? 0, hold: 0 }, mut c, false)
         } }
         return answer(mut c.outbox, "404 Not Found", "text/plain", "", [])
@@ -571,7 +571,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         for i in 0..ready.len() {
             let e = ready[i]
             if e.token.raw == STOP { if std.sys.Signals.try_recv(stop)? is .Some(_) { return } }
-            else if e.token.raw == BELL { while reports.try_recv() is .Ok(r) { server.home.learn(r) }; while words.try_recv() is .Ok(w) { server.home.welcome(w) }; while answers.try_recv() is .Ok(a) { server.home.answered(a) }; while drawn.try_recv() is .Ok(name) { hand_out(mut server, mut poll, name) }; while views.try_recv() is .Ok(v) { server.view = v.clone(); server.turn += 1; server.seen = std.sys.Clock.now(); hand_out(mut server, mut poll, CAMERA) } }
+            else if e.token.raw == BELL { while reports.try_recv() is .Ok(r) { server.home.learn(r) }; while words.try_recv() is .Ok(w) { server.home.welcome(w) }; while answers.try_recv() is .Ok(a) { server.home.answered(a) }; while drawn.try_recv() is .Ok(name) { hand_out(mut server, mut poll, name) }; while move views.try_recv() is .Ok(v) { server.view = move v; server.turn += 1; server.seen = std.sys.Clock.now(); hand_out(mut server, mut poll, CAMERA) } }
             else if e.token.raw == LISTENER { accept_all(mut server, mut poll, listener, false) }
             else if e.token.raw == APPLE { accept_all(mut server, mut poll, apple, true) }
             else if e.hangup || e.error { drop(mut server, mut poll, (e.token.raw - 1).to_i32()) }
@@ -584,6 +584,8 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             let name = p.name.clone()
             if !(pieces.try_send(move p) is .Ok(_)) { hand_out(mut server, mut poll, name) }
         }
+        // Too old to be given to anybody: it leaves the memory.
+        if server.view.len() > 0 && std.sys.Clock.now() >= server.seen + 5000000000 { server.view = std.bytes.Bytes.new() }
         if server.look { server.look = false; let _ = looks.try_send("") }
         for e in move std.mem.take(mut server.home.errands) { let _ = errands.try_send(move e) }
         server.home.run_due()
