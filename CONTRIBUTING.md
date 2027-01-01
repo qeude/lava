@@ -41,7 +41,7 @@ A device in `src/` has a structure read from `devices.json` and a thread started
 
 ## Pull requests
 
-- One subject each. The title says what changes for the person who uses Lava: it becomes a line of the release notes.
+- One subject each. The title says what changes for the person who uses Lava: it becomes a line of the release notes. A new feature gets the label `enhancement`.
 - A fix comes with a check that failed before.
 - Messages that people read exist in English and French: `h.says("English", "Français")`.
 - Nothing of a real house: no address, key, serial number, name or title. Make them up.
@@ -51,4 +51,6 @@ Your contribution is under the licence of the project, GPL-3.0-or-later.
 
 ## Publish a version
 
-For the maintainer: Actions, release, Run workflow. Or `gh workflow run release -f bump=minor`. It builds the tip of `main`, if its checks passed.
+Each night, if something that people install has changed on `main` and its checks passed, a version is published. Documentation, tests and workflows alone do not make one. The number goes up by a patch, or by a minor when a pull request has the label `enhancement`.
+
+For the maintainer: `gh workflow run release` does it at once, and `-f bump=major` is for a change that breaks something.
