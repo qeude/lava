@@ -68,9 +68,17 @@ act('#out', () => tell(root(), 'hass-logout'));
 const named = () => { const t = document.title.replace(/Home Assistant$/, 'Lava'); if (t !== document.title) document.title = t; };
 new MutationObserver(named).observe(document.querySelector('title'), { childList: true });
 
+// A page shown in a screen (an iframe card) can ask for the appearance chosen here, to follow it: it posts { type: 'lava-look' } to its parent,
+// and gets { type: 'lava-look', dark } now and at each change.
+let askers = [];
+const look = (to) => to.postMessage({ type: 'lava-look', dark: !!hass()?.themes?.darkMode }, '*');
+const looks = () => setTimeout(() => { askers = askers.filter((w) => !w.closed); askers.forEach(look); }, 50);
+addEventListener('message', (e) => { if (e.data?.type !== 'lava-look' || !e.source || e.source === window || e.source.parent !== window) return; if (!askers.includes(e.source)) askers.push(e.source); if (hass()?.themes) look(e.source); });
+addEventListener('settheme', looks); matchMedia('(prefers-color-scheme: dark)').addEventListener('change', looks);
+
 async function start() {
   while (!hass()?.user || !hass().panels) await new Promise((r) => setTimeout(r, 50));
-  document.body.append(box); draw();
+  document.body.append(box); draw(); looks();
   hass().connection.subscribeMessage((m) => {
     if (m.type === 'current') news = Object.keys(m.notifications).length; else news += { added: 1, removed: -1 }[m.type] * Object.keys(m.notifications).length || 0;
     draw();
