@@ -7,7 +7,7 @@ out=tarfile.open(fileobj=sys.stdout.buffer,mode='w|')
 def put(name,x):
     b=json.dumps(x,ensure_ascii=False).encode(); i=tarfile.TarInfo(name); i.size=len(b); i.mode=0o600; out.addfile(i,io.BytesIO(b))
 core=read('core.config'); entries=read('core.config_entries')['entries']; ents=read('core.entity_registry')['entities']; reg={e['entity_id']:e for e in ents}; devices=read('core.device_registry')['devices']
-put('home.json',{'time_zone':core['time_zone'],'version':open(C+'.HA_VERSION').read().strip(),'place':{'name':core['location_name'],'latitude':core['latitude'],'longitude':core['longitude'],'elevation':core['elevation'],'radius':core['radius']},'listen':'0.0.0.0','announce':True})
+put('home.json',{'time_zone':core['time_zone'],'language':'fr' if core.get('language')=='fr' else 'en','version':open(C+'.HA_VERSION').read().strip(),'place':{'name':core['location_name'],'latitude':core['latitude'],'longitude':core['longitude'],'elevation':core['elevation'],'radius':core['radius']},'listen':'0.0.0.0','announce':True})
 auth=read('auth'); persons=read('person')['items']; hashes={u['username']:base64.b64decode(u['password']).decode() for u in read('auth_provider.homeassistant')['users']}
 users=[]
 for p in persons:

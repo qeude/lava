@@ -20,7 +20,8 @@ pub struct Mirror { entity: str, source: str, kind: str }
 @derive(std.Json)
 pub struct Group { entity: str, members: Vec<str>, all: bool, icon: str = "" }
 
-pub struct Order { entity: str, service: str, data: str, context: str, user: str }
+/// `owner`: the platform of the entity. An order for a module goes to that one alone.
+pub struct Order { entity: str, service: str, data: str, context: str, user: str, owner: str = "" }
 
 /// What a device says of one of its entities. An empty context: it said so by itself.
 /// `module`: the module that says it, `name`: what it calls the entity, `gone`: the entity leaves.

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A question
+    url: https://github.com/qeude/lava/discussions
+    about: How to do something, or what you made with Lava.
+  - name: A security problem
+    url: https://github.com/qeude/lava/security/advisories/new
+    about: Tell it in private, please.

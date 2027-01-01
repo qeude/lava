@@ -1,0 +1,13 @@
+*
+!package.blood
+!package.lock
+!src
+!ref/modules_test.py
+!ref/templates
+!ref/automations
+!examples
+!LICENSE
+!NOTICE.md
+!web
+!release
+!deploy/start.sh

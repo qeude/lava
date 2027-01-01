@@ -1,6 +1,6 @@
 #!/bin/sh
 # Asks for a purge on a copy of the real history and checks what is left. tools/purge-test.sh SECONDS
-cd "$(dirname "$0")/.."; tools/history-test.sh --keep >/dev/null 2>&1; D=$HOME/.cache/lava/data-hist; edge=$(sqlite3 -readonly ref/real/history.db "select cast(last_updated_ts as int) from states order by last_updated_ts limit 1 offset 1600"); days=$(python3 -c "import time;print((time.time()-$edge)/86400)")
+cd "$(dirname "$0")/.." || exit 1; tools/history-test.sh --keep >/dev/null 2>&1; D=$HOME/.cache/lava/data-hist; edge=$(sqlite3 -readonly ref/real/history.db "select cast(last_updated_ts as int) from states order by last_updated_ts limit 1 offset 1600"); days=$(python3 -c "import time;print((time.time()-$edge)/86400)")
 node --input-type=module -e '
 import fs from "node:fs";const t=JSON.parse(fs.readFileSync("ref/token-lava.json")).access_token,ws=new WebSocket("ws://127.0.0.1:18124/api/websocket")
 ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==="auth_required")ws.send(JSON.stringify({type:"auth",access_token:t}));else if(m.type==="auth_ok")ws.send(JSON.stringify({id:1,type:"call_service",domain:"recorder",service:"purge",service_data:{keep_days:+process.argv[1]}}));else if(m.id===1){console.log("purge accepted:",m.success);process.exit()}}' "$days"

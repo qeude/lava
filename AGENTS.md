@@ -1,0 +1,22 @@
+# Lava
+
+A home server in Blood that the official Home Assistant app and interface take for Home Assistant 2026.12.4. What Home Assistant answers is the specification: when a behaviour is in doubt, look it up there instead of guessing.
+
+- Build, checks and layout: [CONTRIBUTING.md](CONTRIBUTING.md). Read it before you change code.
+- Modules, the protocol for outside devices: [docs/modules.md](docs/modules.md). Read it to add a device, and update it with any change to `src/modules.blood`.
+- Blood is younger than your training: `blood guide` and `blood guide std` are its manual, and `blood show NAME` gives a signature.
+
+## Before you finish
+
+Run `blood check && blood test`, and `python3 ref/modules_test.py` after a build. A change to what the network can reach also needs `ref/hostile.sh`.
+
+## What the code does not say
+
+- One thread answers every client. Work that waits goes to another thread, by a channel.
+- Requests come from anybody on the network. One that fails gets an error; it never stops the server.
+- `Home.learn` is the only way in for what devices say, and `Report.context` keeps who caused a change.
+- TLS goes through `openssl` and `curl`, since Blood's own is not audited. Secrets go through standard input: arguments can be read by every user.
+- Names in `src/` share one namespace, `lava`, across files: search before you name a function.
+- `pkill -x lava` in some scripts of `ref/` and `tools/` stops every Lava on the machine, a real house included. Use `ref/modules_test.py` or `ref/hostile.sh`, which stop only their own.
+- `tools/switch.sh go` changes a real house. Only a person starts it.
+- This repository is public. Tests, examples and messages use made-up names, places and keys.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the whole house of DIR (made by tools/takeover.sh DIR --trial: it orders nothing) for SECONDS, then compares every entity with the real Home Assistant's.
-cd "$(dirname "$0")/.."; umask 077; D=$1; PORT=18130
+cd "$(dirname "$0")/.." || exit 1; umask 077; D=$1; PORT=18130
 . tools/house.env   # HOST and CONFIG: see tools/house.env.example
 grep -q '"mute": true' "$D/home.json" || { echo "$D is not a trial"; exit 1; }
 rm -f build/bus; ssh -o ExitOnForwardFailure=yes -N -L "$PWD/build/bus:/run/dbus/system_bus_socket" "$HOST" & T=$!; trap 'kill $T $L' EXIT; sleep 1

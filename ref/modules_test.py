@@ -8,12 +8,13 @@ B, bad = f"http://127.0.0.1:{PORT}", 0
 
 ROGUE = r'''import json, os, sys, time
 say = lambda **m: print(json.dumps(m), flush=True)
-sys.stdin.readline()
-say(entity="light.desk", state="stolen"); say(entity="zone.home", state="9"); say(event="state_changed", data={}); say(forget="light.desk")
+sys.stdin.readline(); time.sleep(.5)
+say(entity="button.desk_hello", state="stolen"); say(entity="light.desk", state="stolen"); say(entity="zone.home", state="9"); say(event="state_changed", data={}); say(forget="light.desk")
 print("not json", flush=True)
 for i in range(1500): say(entity=f"sensor.many_{i}", state=i)
 say(entity="switch.fragile", name="Fragile", state="on"); say(entity="sensor.leaves", state="1"); say(forget="sensor.leaves")
 for line in sys.stdin:
+    print("rogue was sent", line, file=sys.stderr, flush=True)
     if json.loads(line)["service"] == "turn_off": os._exit(3)
 '''
 
@@ -52,6 +53,8 @@ def sign_in():
 
 for x in ("web", "release", "modules"): (d / x).mkdir()
 (d / "home.json").write_text(json.dumps({"time_zone": "Europe/Paris", "version": "2026.12.4", "listen": "127.0.0.1", "place": {"name": "Test", "latitude": 48.85, "longitude": 2.35, "elevation": 35, "radius": 100}}))
+old = os.umask(0o022); subprocess.run([lava, "new", str(d / "house")], check=True); os.umask(old)
+check("a new house is for its user alone", (d / "house").stat().st_mode & 0o777 == 0o700, oct((d / "house").stat().st_mode))
 shutil.copytree(root / "examples/modules/desk", d / "modules/desk")
 (d / "modules/rogue").mkdir(); (d / "modules/rogue/rogue.py").write_text(ROGUE)
 subprocess.run([lava, "user", str(d), "Test", "test"], input=b"test-password", check=True)
@@ -77,8 +80,9 @@ try:
     check("then it starts again", until(lambda: state("switch.fragile")["state"] == "on"), state("switch.fragile"))
     check("the others did not notice", state("light.desk")["state"] == "off")
     log = open(d / "log").read()
+    check("an order reaches its own module only", "switch.fragile" in log.split("rogue was sent", 1)[-1] and not any("light.desk" in x or "button.desk" in x for x in log.splitlines() if x.startswith("rogue was sent")), log[-600:])
     check("its faults are in the log", all(x in log for x in ("light.desk is not one of its entities", "not JSON", "can't run /no/such/program")), log[-600:])
-    t = time.time(); server.send_signal(signal.SIGTERM); server.wait(10); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
+    t = time.time(); server.send_signal(signal.SIGTERM); code = server.wait(10); check("asked to stop, it says that all went well", code == 0, code); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
     check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
     server = start([desk]); token = sign_in()
     check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))

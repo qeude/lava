@@ -1,6 +1,6 @@
 #!/bin/sh
 # Removes hours of statistics from a copy of the real history, lets the server count them again, and compares.
-cd "$(dirname "$0")/.."; pkill -x lava; sleep 0.3; umask 077; D=$HOME/.cache/lava/data-hist
+cd "$(dirname "$0")/.." || exit 1; pkill -x lava; sleep 0.3; umask 077; D=$HOME/.cache/lava/data-hist
 tools/history-test.sh >/dev/null 2>&1; rm -f "$D"/home-assistant_v2.db*; cp --reflink=auto ref/real/history.db "$D/home-assistant_v2.db"
 python3 - "$D" <<'P'
 import sqlite3,sys

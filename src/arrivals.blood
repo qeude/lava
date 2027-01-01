@@ -60,7 +60,7 @@ fn Home.texts(h: Home) -> Texts needs { std.sys.Fs } {
     Texts { own: if language == "en" { [] } else { h.texts_in(language) }, plain: h.texts_in("en") }
 }
 fn Home.texts_in(h: Home, language: str) -> Vec<Val> needs { std.sys.Fs } { [read_json(h.file("translations/$language/entity.json", "{}")), read_json(h.file("translations/$language/entity_component.json", "{}"))] }
-fn Home.tongue(h: Home) -> str needs { std.sys.Fs } { let l = word_at(read_json(h.file("config.json", "{}")), "language"); if l == "fr" { l } else { "en" } }
+fn Home.tongue(h: Home) -> str { h.language.clone() }
 fn Texts.find(t: Texts, key: str) -> str {
     for one in t.own { if one.member(key) is .Some(.Text(s)) { return s } }
     for one in t.plain { if one.member(key) is .Some(.Text(s)) { return s } }
@@ -325,7 +325,7 @@ pub fn Home.matter_id(h: Home, entity: str) -> str {
 pub fn Home.ask_matter(mut h: Home, kind: str, v: Val, ticket: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let node = ""
     let device = word_at(v, "device_id")
-    if !h.matter { return .Some(("not_loaded", "Matter n'est pas réglé dans Lava")) }
+    if !h.matter { return .Some(("not_loaded", h.says("Matter is not set up in Lava", "Matter n'est pas réglé dans Lava"))) }
     if v.member("device_id") is .Some(_) {
         let all = as_list(.Some(read_json(h.file("registry/devices.json", "[]"))))
         let .Some(i) = all.find_index({ d => word_at(d, "id") == device }) else { return .Some(("node_not_found", "Invalid device ID: $device")) }
@@ -340,7 +340,7 @@ pub fn Home.ask_matter(mut h: Home, kind: str, v: Val, ticket: str) -> Option<(s
 
 /// Changes the name, the room or the labels of a device. The answer is its new entry; or why not. The names of its Matter entities follow.
 pub fn Home.amend_device(mut h: Home, v: std.json.Value) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !text_at(v, "disabled_by").is_empty() { return .Err("Lava ne désactive pas un appareil") }
+    if !text_at(v, "disabled_by").is_empty() { return .Err(h.says("Lava does not disable a device", "Lava ne désactive pas un appareil")) }
     let b = h.books()
     let id = text_at(v, "device_id")
     let .Some(i) = b.devices.find_index({ d => word_at(d, "id") == id }) else { return .Err("Device not found") }

@@ -77,6 +77,7 @@ pub struct Listening { fd: i32, id: u64, confirm: bool }
 
 pub struct Home {
     dir: str,
+    language: str = "en",  // of the house: "fr" or "en"
     listen: str = "127.0.0.1", announce: bool = false, trial: bool = false,
     mute: bool = false,  // beside the real server: it hears the devices, and gives them no order
     fixed: Map<str, Vec<str>> = Map.new(),  // what stays of an entity whose device is silent
@@ -225,6 +226,10 @@ pub fn short_state(e: Entity) -> str {
     let context = if e.by.is_empty() && !e.context.contains("/") { quote(e.context) } else { context_json(e.context, e.by) }
     "{\"s\":${quote(e.state)},\"a\":${object(e.attrs)},\"c\":$context,\"lc\":${stamp(e.changed)}$updated}"
 }
+
+/// What Lava itself tells people, in the language of the house.
+pub fn says(language: str, english: str, french: str) -> str { if language == "fr" { french.clone() } else { english.clone() } }
+pub fn Home.says(h: Home, english: str, french: str) -> str { says(h.language, english, french) }
 
 pub fn Home.entity(h: Home, id: str) -> Option<Entity> {
     match h.index.lookup(id) { .Some(i) => .Some(h.saved.entities[i].clone()), .None => .None }
@@ -409,7 +414,7 @@ pub fn Home.run_due(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
         match t.job {
             .TestPush => {
                 let hooks = h.saved.phones.map { p => p.webhook.clone() }
-                for w in hooks { h.push(w, "{\"title\":\"Lava\",\"message\":\"Notification de test envoyée par le serveur Blood.\"}") }
+                for w in hooks { h.push(w, "{\"title\":\"Lava\",\"message\":${quote(h.says("A test notification from Lava.", "Notification de test envoyée par Lava."))}}") }
             },
             // Still there: the phone didn't confirm it.
             .Fallback { webhook, body, .. } => { let _ = h.listening.remove(webhook.clone()); h.relay(webhook, body) },

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Reads the devices of kind PLATFORM for a few seconds with Lava (it gives no order), and compares with the last states of the real Home Assistant.
 # Usage: ref/compare.sh PLATFORM [SECONDS]
-cd "$(dirname "$0")/.."; umask 077; P=$1
+cd "$(dirname "$0")/.." || exit 1; umask 077; P=$1
 . tools/house.env   # HOST and CONFIG: see tools/house.env.example
 ssh "$HOST" "sudo python3 - '$CONFIG'" < tools/takeover.py > data-show/devices.json || exit 1
 python3 - "$P" <<'P'
@@ -14,7 +14,7 @@ if d.get('bluetooth'): d['bluetooth']['bus']='build/bus'   # the Pi's, forwarded
 if d.get('covers'): d['covers']['password']=d['covers']['refresh']=''   # the real server's token is borrowed, never renewed
 json.dump(d,open(p,'w'),ensure_ascii=False)
 P
-case $P in govee_ble|ember_mug) rm -f build/bus; ssh -o ExitOnForwardFailure=yes -N -L "$PWD/build/bus:/run/dbus/system_bus_socket" "$HOST" & trap "kill $!" EXIT; sleep 2;; esac
+case $P in govee_ble|ember_mug) rm -f build/bus; ssh -o ExitOnForwardFailure=yes -N -L "$PWD/build/bus:/run/dbus/system_bus_socket" "$HOST" & trap 'kill $!' EXIT; sleep 2;; esac
 python3 tools/show.py data-show
 python3 - "$P" <<'P'
 import json,sys
