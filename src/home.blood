@@ -116,6 +116,7 @@ pub struct Home {
     sky_due: i64 = 0,                   // when to look at the sun again
     matter: bool = false,               // there is a Matter server
     complaints: Vec<str> = [],          // what the log must say
+    purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
     // The history: what is not written yet, and how far its upkeep got.
     recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0,
     origins: Vec<Line> = [],            // the first line of each recent context
@@ -429,17 +430,22 @@ pub fn Home.run_due(mut h: Home) needs { std.sys.Clock, std.sys.Random } {
 
 // ---- services ----
 
-/// The entities a call names, in `target` or in its data, by themselves or by their device.
+fn once(mut out: Vec<str>, mut seen: Map<str, bool>, s: str) { if !seen.contains(s) { seen.insert(s.clone(), true); out.push(s.clone()) } }
+
+/// The entities a call names, in `target` or in its data, by themselves or by their device; each once.
 fn Home.targets(h: Home, data: std.json.Value, target: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
     for v in [data.get_view("entity_id"), target.get_view("entity_id")] {
         let .Some(x) = v else { continue }
-        if x.as_str() is .Some(s) { for p in s.split(",") { out.push(p.trim()) } }
-        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { out.push(s) } } }
+        if x.as_str() is .Some(s) { for p in s.split(",") { once(mut out, mut seen, p.trim()) } }
+        for i in 0..(if x.is_array() { x.len() } else { 0 }) { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { once(mut out, mut seen, s) } } }
     }
     for v in [data.get_view("device_id"), target.get_view("device_id")] {
         let .Some(x) = v else { continue }
-        for d in as_list(.Some(from_json(x))) { for e in h.saved.entities { if !e.device.is_empty() && equals(d, text(e.device)) { out.push(e.id.clone()) } } }
+        let devices: Map<str, bool> = Map.new()
+        for d in as_list(.Some(from_json(x))) { if d is .Text(s) { devices.insert(s.clone(), true) } }
+        for e in h.saved.entities { if !e.device.is_empty() && devices.contains(e.device) { once(mut out, mut seen, e.id) } }
     }
     out
 }
@@ -574,7 +580,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
     }
     if domain == "logbook" && service == "log" {
         let about: Vec<Member> = []
-        for m in as_members(.Some(from_json(data))) { if !(m.value is .None) { put(mut about, m.key, if m.key == "message" { .Text(m.value.show(h.zone)) } else { m.value.clone() }) } }
+        for m in as_members(.Some(from_json(data))) { if !(m.value is .None) { about.push(Member { key: m.key.clone(), value: if m.key == "message" { .Text(m.value.show(h.zone)) } else { m.value.clone() } }) } }
         h.fire_as("logbook_entry", Val.Dict(about).json(h.zone), context, user)
         return true
     }
@@ -591,7 +597,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
                     let own: Vec<Member> = [Member { key: "context", value: context_val(context, user) }, Member { key: "trigger", value: .Dict([Member { key: "platform", value: .None }]) }]
                     let given = if direct { from_json(data) } else { from_json(data).member("variables") ?? .None }
                     for m in h.recipes[i].variables { put(mut own, m.key, h.fill(m.value, own, wall()) catch { BadTemplate { .. } => .None }) }
-                    for m in as_members(.Some(given)) { put(mut own, m.key, m.value.clone()) }
+                    put_each(mut own, as_members(.Some(given)))
                     h.start(i, own, context, user, "", wall())
                 } else if domain == "automation" {
                     h.set(id, if service == "turn_on" || (service == "toggle" && !on) { "on" } else { "off" }, Map.new(), context, user)

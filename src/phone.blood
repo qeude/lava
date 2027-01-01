@@ -152,7 +152,7 @@ pub fn Home.webhook(mut h: Home, webhook: str, body: str, mut out: std.bytes.Byt
             let answers: Map<str, str> = Map.new()
             for m in as_members(.Some(from_json(data))) {
                 let vars = as_members(m.value.member("variables"))
-                let made = h.value(word_at(m.value, "template"), vars, false) catch { BadTemplate { why } => Val.Dict([Member { key: "error", value: .Text(why) }]) }
+                let made = h.value_for(p.user, word_at(m.value, "template"), vars, false) catch { BadTemplate { why } => Val.Dict([Member { key: "error", value: .Text(why) }]) }
                 answers.insert(m.key.clone(), made.json(h.zone))
             }
             p.reply(mut out, "200 OK", object(answers))

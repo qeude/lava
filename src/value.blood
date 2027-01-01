@@ -28,6 +28,39 @@ pub fn put(mut ms: Vec<Member>, key: str, move value: Val) {
     ms.push(Member { key: key.clone(), value: move value })
 }
 
+/// Sets all of `more`. Anyone may send a list of a million names: each is looked up, not searched.
+pub fn put_each(mut ms: Vec<Member>, more: Vec<Member>) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..ms.len() { at.insert(ms[i].key.clone(), i) }
+    for m in more {
+        if at.lookup(m.key) is .Some(i) { ms[i].value = m.value.clone(); continue }
+        at.insert(m.key.clone(), ms.len())
+        ms.push(Member { key: m.key.clone(), value: m.value.clone() })
+    }
+}
+
+/// How many lists may be inside one another in a template.
+const MAX_NEST: u64 = 100
+
+/// What a value weighs, in pieces of about 32 bytes. None when it is nested too deep.
+pub fn Val.weight(v: Val, deep: u64) -> Option<u64> {
+    if deep > MAX_NEST { return .None }
+    match v {
+        .Text(s) | .Undef(s) | .Entity(s) | .Domain(s) => .Some(1 + s.len() / 16),
+        .List(xs) | .Tuple(xs) => {
+            let n: u64 = 1
+            for x in xs { let .Some(w) = x.weight(deep + 1) else { return .None }; n += w }
+            .Some(n)
+        },
+        .Dict(ms) => {
+            let n: u64 = 1
+            for m in ms { let .Some(w) = m.value.weight(deep + 1) else { return .None }; n += w + 1 + m.key.len() / 16 }
+            .Some(n)
+        },
+        _ => .Some(1),
+    }
+}
+
 pub fn Val.truth(v: Val) -> bool {
     match v {
         .Undef(_) | .None => false,
@@ -262,7 +295,17 @@ pub fn equals(a: Val, b: Val) -> bool {
         (.Tuple(x), .Tuple(y)) => all_equal(x, y),
         (.Dict(x), .Dict(y)) => {
             if x.len() != y.len() { return false }
-            for m in x { match b.member(m.key) { .Some(o) => if !equals(m.value, o) { return false }, .None => return false } }
+            // Most often in the same order; else each name is looked up.
+            let at: Map<str, u64> = Map.new()
+            for i in 0..x.len() {
+                let k = i
+                if x[i].key != y[i].key {
+                    if at.len() == 0 { for j in 0..y.len() { at.insert(y[j].key.clone(), j) } }
+                    let .Some(j) = at.lookup(x[i].key) else { return false }
+                    k = j
+                }
+                if !equals(x[i].value, y[k].value) { return false }
+            }
             true
         },
         _ => match (a.number(), b.number()) { (.Some(x), .Some(y)) => x == y, _ => false },
@@ -286,7 +329,8 @@ pub fn order(a: Val, b: Val) -> Option<Ordering> {
         (.List(x), .List(y)) | (.Tuple(x), .Tuple(y)) => {
             for i in 0..x.len() {
                 if i >= y.len() { return .Some(.Greater) }
-                if !equals(x[i], y[i]) { return order(x[i], y[i]) }
+                // Walked once: asking first whether they are equal would walk each level twice, and the next one four times.
+                match order(x[i], y[i]) { .Some(.Equal) => (), .Some(o) => return .Some(o), .None => if !equals(x[i], y[i]) { return .None } }
             }
             .Some(if x.len() == y.len() { .Equal } else { .Less })
         },

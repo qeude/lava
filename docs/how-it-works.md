@@ -50,6 +50,7 @@ The app and the interface speak to Home Assistant by a protocol, with the same n
 | Covers of a Sonos speaker | fetched from the speaker or from the internet, never from another address of the house, and kept only if they are JPEG, PNG, GIF or WebP |
 | Keys of the devices | in the folder of the house, never in the log, and given to other programs on their standard input |
 | Secure connections to the outside | made by `openssl` and `curl`, since Blood's own code for this has not been audited |
+| The time of the one thread | a template stops after about a tenth of a second of work, and the templates of one account share an allowance that fills again with time. A question names at most a thousand entities more than the house has |
 | What the network sends | read with limits. A request that fails gets an error, and does not stop the server. `ref/hostile.sh` and `ref/net_test.py` try it on each change |
 
 Lava speaks plain HTTP. Somebody who listens to your network can read what you send: use a network you trust, or a private one such as Tailscale. A module runs as the same user as Lava and can read the whole house: install only those you trust.

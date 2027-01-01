@@ -9,6 +9,9 @@ Environment=MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072
 UMask=0077
 NoNewPrivileges=yes
 MemoryHigh=200M
+# Lava needs a quarter of it. Beyond, what it started is stopped first (a film, a backup), and the machine keeps going: this fits a Raspberry Pi of 512 MB.
+MemoryMax=320M
+OOMPolicy=continue
 Restart=always
 RestartSec=5
 

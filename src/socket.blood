@@ -11,14 +11,21 @@ pub enum Listens {
     /// The history or the logbook, as it is written. `until`: when to stop, 0 for never.
     History { w: Wanted },
     Logbook { ids: Vec<str>, until: i64 },
-    /// A template and what it gave last, as JSON.
+    /// A template, and the mark of what it gave last.
     Template { source: str, vars: Vec<Member>, strict: bool, last: str },
 }
 
-pub struct Sub { id: u64, to: Listens }
+/// `weight`: the bytes of its question, for those that are asked again and again.
+pub struct Sub { id: u64, to: Listens, weight: u64 = 0 }
+
+/// What one connection may follow at a time, and what the templates it follows may weigh together.
+const MOST_SUBS: u64 = 1000
+const MOST_WEIGHT: u64 = 2097152
+/// The commands one message may hold. The interface sends a few dozens.
+const MOST_COMMANDS: u64 = 1000
 
 /// The signed-in side of a connection.
-pub struct Session { user: Option<User> = .None, refresh: str = "", fd: i32, subs: Vec<Sub> = [], tickets: Vec<(str, u64)> = [], out: Vec<str> = [], close: bool = false }
+pub struct Session { user: Option<User> = .None, refresh: str = "", fd: i32, subs: Vec<Sub> = [], tickets: Vec<(str, u64)> = [], out: Vec<str> = [], close: bool = false, behind: bool = false }
 
 fn Session.result(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":true,\"result\":$body}") }
 fn Session.error(mut s: Session, id: u64, code: str, message: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":false,\"error\":{\"code\":${quote(code)},\"message\":${quote(message)}}}") }
@@ -37,7 +44,11 @@ pub fn Session.tell(mut s: Session, h: Home, n: News) needs { std.sys.Clock } {
         return
     }
     let said: Vec<(u64, str)> = []
+    let held: u64 = 0
     for sub in s.subs {
+        if !said.is_empty() { held += said[said.len() - 1].1.len() }
+        // One who asks a thousand times for the same long thing would be dropped for it just after.
+        if held > MAX_PENDING * 2 { s.close = true; return }
         match (sub.to, n) {
             (.Entities { only }, .State { delta, entity, .. }) => if wants(only, entity) { said.push((sub.id, delta.clone())) },
             (.Events { kind }, .State { event, .. }) => if kind.is_empty() || kind == "state_changed" { said.push((sub.id, event.clone())) },
@@ -55,31 +66,46 @@ pub fn Session.tell(mut s: Session, h: Home, n: News) needs { std.sys.Clock } {
     for x in said { s.event(x.0, x.1) }
 }
 
-/// Renders again the templates a client watches. `clock`: only those that read the time.
-pub fn Session.refresh(mut s: Session, h: Home, clock: bool) needs { std.sys.Clock } {
+/// Renders again the templates a client watches. `clock`: only those that read the time. Those its account may not ask for now wait: `behind`.
+pub fn Session.refresh(mut s: Session, mut h: Home, clock: bool) needs { std.sys.Clock } {
+    let all = !clock || s.behind
+    let user = match s.user { .Some(u) => u.id.clone(), .None => return }
+    s.behind = false
     for i in 0..s.subs.len() {
         let id = s.subs[i].id
         let .Template { source, vars, strict, last } = s.subs[i].to.clone() else { continue }
-        if clock && !source.contains("now(") && !source.contains("today_at(") { continue }
-        let fresh = h.shown(source, vars, strict)
-        if fresh == last { continue }
+        if !all && !source.contains("now(") && !source.contains("today_at(") { continue }
+        let .Some(fresh) = h.shown(user, source, vars, strict) else { s.behind = true; return }
+        let now = digest_of(fresh)
+        if now == last { continue }
         s.event(id, fresh)
-        s.subs[i].to = .Template { source, vars, strict, last: fresh }
+        s.subs[i].to = .Template { source, vars, strict, last: now }
     }
 }
 
-/// What render_template tells its client. `listeners` names the entities written in the template.
-fn Home.shown(h: Home, source: str, vars: Vec<Member>, strict: bool) -> str needs { std.sys.Clock } {
-    let v = h.value(source, vars, strict) catch { BadTemplate { why } => return "{\"error\":${quote(why)},\"level\":\"ERROR\"}" }
+fn digest_of(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))) }
+
+/// What render_template tells its client; none when its account asked for too much lately. `listeners` names the entities written in the template.
+fn Home.shown(mut h: Home, user: str, source: str, vars: Vec<Member>, strict: bool) -> Option<str> needs { std.sys.Clock } {
+    let v = h.value_for(user, source, vars, strict) catch { BadTemplate { why } => return if why == TOO_MANY { .None } else { .Some("{\"error\":${quote(why)},\"level\":\"ERROR\"}") } }
     let ids: Vec<str> = []
-    for e in h.saved.entities { if source.contains("'${e.id}'") || source.contains("\"${e.id}\"") || source.contains("states.${e.id}") { ids.push(quote(e.id)) } }
-    "{\"result\":${v.json(h.zone)},\"listeners\":{\"all\":false,\"entities\":[${std.text.join(ids, ",")}],\"domains\":[],\"time\":${source.contains("now(")}}}"
+    h.paid(user, h.saved.entities.len() * (1 + source.len() / 256))
+    for e in h.saved.entities { if source.contains(e.id) && (source.contains("'${e.id}'") || source.contains("\"${e.id}\"") || source.contains("states.${e.id}")) { ids.push(quote(e.id)) } }
+    .Some("{\"result\":${v.json(h.zone)},\"listeners\":{\"all\":false,\"entities\":[${std.text.join(ids, ",")}],\"domains\":[],\"time\":${source.contains("now(")}}}")
 }
 
 pub fn Session.on_text(mut s: Session, mut h: Home, text: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let v = std.json.Value.parse(text) catch { _ => { s.close = true; return } }
     if v.is_array() {
-        for i in 0..v.len() { if v.at_view(i) is .Some(one) { s.on_message(mut h, one) } }
+        if v.len() > MOST_COMMANDS { s.close = true; return }
+        let held: u64 = 0
+        for i in 0..v.len() {
+            let from = s.out.len()
+            if v.at_view(i) is .Some(one) { s.on_message(mut h, one) }
+            for j in from..s.out.len() { held += s.out[j].len() }
+            // More than it will be let to leave unread.
+            if held > MAX_PENDING * 2 { s.close = true; return }
+        }
     } else { s.on_message(mut h, v) }
 }
 
@@ -106,6 +132,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         if h.ask_matter(kind[7..].clone(), from_json(v), ticket) is .Some(why) { s.error(id, why.0, why.1) } else { s.tickets.push((ticket, id)) }
         return
     }
+    if s.subs.len() >= MOST_SUBS && (kind.contains("subscribe") && kind != "unsubscribe_events" || among(kind, ["render_template", "history/stream", "logbook/event_stream", "mobile_app/push_notification_channel"])) { return s.error(id, "invalid_format", "Too many subscriptions") }
     match kind {
         "ping" => s.out.push("{\"id\":$id,\"type\":\"pong\"}"),
         "supported_features" => s.result(id, "null"),
@@ -116,8 +143,8 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
             s.result(id, "[${std.text.join(all, ",")}]")
         },
         "subscribe_entities" => {
-            let only: Vec<str> = []
-            if v.get_view("entity_ids") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { only.push(y.as_str() ?? "") } } }
+            if h.too_many(v) { return s.error(id, "invalid_format", MANY_NAMES) }
+            let only = names_at(v, "entity_ids")
             let all: Vec<str> = []
             for e in h.saved.entities { if wants(only, e.id) { all.push("${quote(e.id)}:${short_state(e)}") } }
             s.result(id, "null")
@@ -162,6 +189,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         },
         "config/entity_registry/settings/get" => s.result(id, "{\"entity_id_parts\":null}"),
         "config/entity_registry/get_automatic_entity_ids" => {
+            if h.too_many(v) { return s.error(id, "invalid_format", MANY_NAMES) }
             let all: Map<str, str> = Map.new()
             if v.get_view("entity_ids") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { let name = y.as_str() ?? ""; all.insert(name.clone(), quote(name)) } } }
             s.result(id, object(all))
@@ -187,6 +215,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
             s.result(id, "{\"units\":${(all.member(text_at(v, "device_class")) ?? .List([])).json(h.zone)}}")
         },
         "config/entity_registry/get_entries" => {
+            if h.too_many(v) { return s.error(id, "invalid_format", MANY_NAMES) }
             let all: Map<str, str> = Map.new()
             if v.get_view("entity_ids") is .Some(x) {
                 for i in 0..x.len() {
@@ -208,7 +237,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
             if !user.admin && for_admins(domain) { return s.error(id, "unauthorized", "Unauthorized") }
             let context = context_id()
             let data = match v.get_view("service_data") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
-            if v.get_view("target") is .Some(x) { for m in as_members(.Some(from_json(x))) { put(mut data, m.key, listed_names(m.value)) } }
+            if v.get_view("target") is .Some(x) { put_each(mut data, as_members(.Some(from_json(x))).map { m => Member { key: m.key.clone(), value: listed_names(m.value) } }) }
             // An error of the page.
             if domain == "system_log" && service == "write" { for m in data { if m.key == "message" { h.complaints.push("the interface: ${m.value.show(h.zone)}") } } ; return s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":null}") }
             if h.request(domain, service, .Dict(data.clone()), context, user.id) { s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":${h.response(domain, service, .Dict(data)) ?? "null"}}") }
@@ -306,13 +335,19 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         },
         "render_template" => {
             let source = text_at(v, "template")
+            if source.len() > MAX_TEXT { return s.error(id, "template_error", "TemplateSyntaxError: the template is longer than $MAX_TEXT characters") }
             let _ = parse_template(source) catch { BadTemplate { why } => return s.error(id, "template_error", why) }
+            let weight = source.len() + raw_at(v, "variables").len()
+            for x in s.subs { weight += x.weight }
+            if weight > MOST_WEIGHT { return s.error(id, "template_error", "Too many templates followed at once") }
+            weight = source.len() + raw_at(v, "variables").len()
             let vars = match v.get_view("variables") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
             let strict = [v.get_view("strict"), v.get_view("report_errors")].any({ x => x is .Some(b) && (b.as_bool() ?? false) })
             s.result(id, "null")
-            let last = h.shown(source, vars, strict)
-            s.event(id, last)
-            s.subs.push(Sub { id, to: .Template { source, vars, strict, last } })
+            h.paid(user.id, source.len() / 4)
+            let last = h.shown(user.id, source, vars, strict) ?? ""
+            if last.is_empty() { s.behind = true } else { s.event(id, last) }
+            s.subs.push(Sub { id, to: .Template { source, vars, strict, last: digest_of(last) }, weight })
         },
         "history/history_during_period" | "recorder/statistics_during_period" | "recorder/statistic_during_period" | "recorder/list_statistic_ids" | "recorder/get_statistics_metadata" | "logbook/get_events" => match h.recall(kind, v) {
             .Good(body) => s.result(id, body),

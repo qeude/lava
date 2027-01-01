@@ -1,21 +1,32 @@
 /// The functions, filters and tests of templates.
 namespace lava
 
-pub fn is_function(name: str) -> bool {
-    among(name, ["namespace", "dict", "range", "now", "utcnow", "today_at", "timedelta", "expand", "is_state", "is_state_attr", "states"]) || is_shared(name)
-}
-
+/// What can only be written `f(x)`.
+const FUNCTIONS: [str; 11] = ["namespace", "dict", "range", "now", "utcnow", "today_at", "timedelta", "expand", "is_state", "is_state_attr", "states"]
 /// What can be written both `f(x)` and `x | f`.
-fn is_shared(name: str) -> bool {
-    among(name, ["state_attr", "has_value", "as_timestamp", "as_datetime", "as_local", "as_timedelta", "timestamp_custom", "relative_time", "time_since", "time_until", "float", "int", "bool", "iif", "min", "max", "slugify", "to_json", "from_json", "is_number", "contains", "median", "average", "flatten", "sqrt", "log", "zip"])
+const SHARED: [str; 27] = ["state_attr", "has_value", "as_timestamp", "as_datetime", "as_local", "as_timedelta", "timestamp_custom", "relative_time", "time_since", "time_until", "float", "int", "bool", "iif", "min", "max", "slugify", "to_json", "from_json", "is_number", "contains", "median", "average", "flatten", "sqrt", "log", "zip"]
+/// What can only be written `x | f`.
+const FILTERS: [str; 47] = ["default", "d", "abs", "round", "string", "list", "join", "select", "reject", "selectattr", "rejectattr", "map", "unique", "count", "length", "first", "last", "sort", "reverse", "sum", "lower", "upper", "title", "capitalize", "trim", "replace", "tojson", "timestamp_local", "timestamp_utc", "states", "items", "dictsort", "multiply", "add", "random", "regex_match", "regex_search", "regex_replace", "regex_findall", "expand", "batch", "slice", "is_defined", "ordinal", "e", "escape", "safe"]
+/// What can be written `x is f`.
+const TESTS: [str; 37] = ["defined", "undefined", "none", "string", "number", "integer", "float", "boolean", "true", "false", "mapping", "iterable", "sequence", "list", "odd", "even", "divisibleby", "in", "eq", "equalto", "ne", "gt", "greaterthan", "ge", "lt", "lessthan", "le", "match", "search", "contains", "is_state", "is_state_attr", "has_value", "is_number", "datetime", "lower", "upper"]
+
+fn known(all: [str], name: str) -> bool { for x in all { if x == name { return true } }; false }
+pub fn is_function(name: str) -> bool { known(FUNCTIONS, name) || known(SHARED, name) }
+pub fn is_filter(name: str) -> bool { known(FILTERS, name) || known(SHARED, name) }
+pub fn is_test(name: str) -> bool { known(TESTS, name) }
+
+/// What `name` works on. It may be given by its name; without it there is nothing to do.
+fn subject(name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
+    let called = if among(name, ["states", "state_attr", "has_value", "is_state", "is_state_attr"]) { "entity_id" } else { "value" }
+    arg(args, named, 0, called) ?? fail wrong("TypeError: missing a required argument: '$called'")
 }
 
-pub fn is_filter(name: str) -> bool {
-    is_shared(name) || among(name, ["default", "d", "abs", "round", "string", "list", "join", "select", "reject", "selectattr", "rejectattr", "map", "unique", "count", "length", "first", "last", "sort", "reverse", "sum", "lower", "upper", "title", "capitalize", "trim", "replace", "tojson", "timestamp_local", "timestamp_utc", "states", "items", "dictsort", "multiply", "add", "random", "regex_match", "regex_search", "regex_replace", "regex_findall", "expand", "batch", "slice", "is_defined", "ordinal", "e", "escape", "safe"])
-}
-
-pub fn is_test(name: str) -> bool {
-    among(name, ["defined", "undefined", "none", "string", "number", "integer", "float", "boolean", "true", "false", "mapping", "iterable", "sequence", "list", "odd", "even", "divisibleby", "in", "eq", "equalto", "ne", "gt", "greaterthan", "ge", "lt", "lessthan", "le", "match", "search", "contains", "is_state", "is_state_attr", "has_value", "is_number", "datetime", "lower", "upper"])
+/// What each turn of a filter copies again: its arguments after the first `from`.
+fn again(args: Vec<Val>, named: Vec<Member>, from: u64) -> u64 {
+    let n: u64 = 1
+    for i in from..std.num.max(from, args.len()) { n += args[i].weight(0) ?? MAX_WORK }
+    for m in named { n += m.value.weight(0) ?? MAX_WORK }
+    n
 }
 
 fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
@@ -23,8 +34,8 @@ fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Membe
         "now" => .Time { ns: r.now, offset: LOCAL },
         "utcnow" => .Time { ns: r.now, offset: 0 },
         "today_at" => {
-            let clock: Option<i64> = match arg(args, named, 0, "time_str") { .Some(v) => parse_clock(v.show(h.zone)), .None => .Some(0) }
-            let .Some(c) = clock else { fail wrong("ValueError: could not convert ${args[0].repr(h.zone)} to datetime") }
+            let given = arg(args, named, 0, "time_str") ?? .Text("0:00")
+            let .Some(c) = parse_clock(given.show(h.zone)) else { fail wrong("ValueError: could not convert ${given.repr(h.zone)} to datetime") }
             let day = floor_div(floor_div(r.now, 1000000000) + offset_at(h.zone, r.now, LOCAL), 86400)
             .Time { ns: local_to_unix(h.zone, day * 86400 + floor_div(c, 1000000000)) * 1000000000 + c % 1000000000, offset: LOCAL }
         },
@@ -38,7 +49,7 @@ fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Membe
                 let .Some(x) = v.number() else { fail wrong("TypeError: unsupported type for timedelta $unit component: ${type_name(v)}") }
                 total += x * size
             }
-            if std.f64.abs(total) > 7.0e9 { fail wrong("OverflowError: date value out of range") }
+            if !(std.f64.abs(total) <= 7.0e9) { fail wrong("OverflowError: date value out of range") }
             .Span(std.f64.round(total * 1000000.0).to_i64() * 1000)
         },
         "range" => {
@@ -61,7 +72,7 @@ fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Membe
         },
         "expand" => r.expand(h, args)?,
         "is_state" | "is_state_attr" => .Bool(r.test(h, name, args, named)?),
-        "states" => if args.is_empty() { .States } else { r.filter(h, name, args, named)? },
+        "states" => if args.is_empty() && named.is_empty() { .States } else { r.filter(h, name, args, named)? },
         "min" | "max" => if args.len() > 1 { r.filter(h, name, [.List(args.clone())], named)? } else { r.filter(h, name, args, named)? },
         "zip" => {
             let all: Vec<Vec<Val>> = []
@@ -76,7 +87,7 @@ fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Membe
 }
 
 /// Entities and the members of groups, each once, by name.
-fn Run.expand(r: Run, h: Home, args: Vec<Val>) -> Val fails { BadTemplate } {
+fn Run.expand(mut r: Run, h: Home, args: Vec<Val>) -> Val fails { BadTemplate } {
     let left: Vec<str> = []
     for a in args {
         match a {
@@ -89,11 +100,13 @@ fn Run.expand(r: Run, h: Home, args: Vec<Val>) -> Val fails { BadTemplate } {
     let seen: Set<str> = Set.new()
     while !left.is_empty() {
         let id = left.pop() catch { NotFound { .. } => break }
+        r.spend(1)?
         if !seen.insert(id.clone()) { continue }
-        let .Some(e) = h.entity(id) else { continue }
+        let .Some(at) = h.index.lookup(id) else { continue }
+        let e = h.saved.entities[at]
         let group = e.attrs.lookup("entity_id")
         if group is .Some(raw) && (id.starts_with("group.") || e.platform == "group") {
-            if read_json(raw) is .List(xs) { for x in xs { if x is .Text(s) { left.push(s.clone()) } } }
+            r.spend(raw.len() / 8)?; if read_json(raw) is .List(xs) { for x in xs { if x is .Text(s) { left.push(s.clone()) } } }
         } else { ids.push(move id) }
     }
     ids.sort_by { a, b => std.text.cmp(a, b) }
@@ -101,13 +114,13 @@ fn Run.expand(r: Run, h: Home, args: Vec<Val>) -> Val fails { BadTemplate } {
 }
 
 /// The state shown for `id`, "unknown" when there is no such entity.
-fn state_text(h: Home, id: str) -> str { match h.entity(id) { .Some(e) => e.state, .None => "unknown" } }
-fn attr_value(h: Home, id: str, name: str) -> Val { match h.entity(id) { .Some(e) => read_json(e.attrs.lookup(name) ?? "null"), .None => .None } }
+fn state_text(h: Home, id: str) -> str { match h.index.lookup(id) { .Some(i) => h.saved.entities[i].state.clone(), .None => "unknown" } }
+fn attr_value(h: Home, id: str, name: str) -> Val { match h.index.lookup(id) { .Some(i) => read_json(h.saved.entities[i].attrs.lookup(name) ?? "null"), .None => .None } }
 
 fn is_number_like(v: Val) -> bool { match v { .Int(_) | .Float(_) | .Bool(_) => true, .Text(s) => parse_float(s) is .Some(_), _ => false } }
 
 fn Run.test(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> bool fails { BadTemplate } {
-    let v = args[0].clone()
+    let v = subject(name, args, named)?
     match name {
         "defined" => return !(v is .Undef(_)),
         "undefined" => return v is .Undef(_),
@@ -139,36 +152,55 @@ fn Run.test(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) 
         "ge" => r.compare(">=", v, need(args, named, 1, "other")?)?,
         "lt" | "lessthan" => r.compare("<", v, need(args, named, 1, "other")?)?,
         "le" => r.compare("<=", v, need(args, named, 1, "other")?)?,
-        "match" | "search" => finds(v.show(h.zone), need_text(args, named, 1, "find")?, name == "match", args, named)?,
+        "match" | "search" => r.finds(v.show(h.zone), need_text(args, named, 1, "find")?, name == "match", args, named)?,
         "is_number" => is_number_like(v),
         "has_value" => { let s = state_text(h, need_text(args, named, 0, "entity_id")?); s != "unknown" && s != "unavailable" },
         "is_state" => {
-            let .Some(e) = h.entity(need_text(args, named, 0, "entity_id")?) else { return false }
-            match need(args, named, 1, "state")? { .Text(s) => e.state == s, .List(xs) => { for x in xs { if equals(x, .Text(e.state.clone())) { return true } }; false }, _ => false }
+            let id = need_text(args, named, 0, "entity_id")?
+            if !h.index.contains(id) { return false }
+            let state = text(state_text(h, id))
+            match need(args, named, 1, "state")? { .Text(s) => equals(state, .Text(s)), .List(xs) => { for x in xs { if equals(x, state) { return true } }; false }, _ => false }
         },
         "is_state_attr" => {
             let got = attr_value(h, need_text(args, named, 0, "entity_id")?, need_text(args, named, 1, "name")?)
+            r.weigh(got)?
             !(got is .None) && equals(got, need(args, named, 2, "value")?)
         },
         _ => fail wrong("TemplateAssertionError: No test named '$name'."),
     }
 }
 
-fn matcher(pattern: str, fold: bool) -> regex.Matcher fails { BadTemplate } {
-    regex.Matcher.compile(if fold { "(?i)$pattern" } else { pattern.clone() }, regex.CompileOptions {}) catch { _ => fail wrong("re.error: can't use the pattern '$pattern' on this server") }
+/// Reads `pattern` once; answers the name it is kept under.
+fn Run.pattern(mut r: Run, pattern: str, fold: bool) -> str fails { BadTemplate } {
+    let whole = if fold { "(?i)$pattern" } else { pattern.clone() }
+    if r.patterns.contains(whole) { return whole }
+    r.spend(MATCHER + pattern.len() * 64)?
+    r.patterns.insert(whole.clone(), regex.Matcher.compile(whole, regex.CompileOptions {}) catch { _ => fail wrong("re.error: can't use the pattern '$pattern' on this server") })
+    whole
 }
 
-fn finds(s: str, pattern: str, start: bool, args: Vec<Val>, named: Vec<Member>) -> bool fails { BadTemplate } {
-    let fold = match arg(args, named, 2, "ignorecase") { .Some(v) => v.truth(), .None => false }
-    regex.is_match(matcher(if start { "^(?:$pattern)" } else { pattern.clone() }, fold)?, s)
+/// What it costs to look for a pattern in so many bytes. A few patterns need a slower way.
+fn Run.reading(r: Run, key: str, size: u64) -> u64 { match r.patterns.get_view(key) { .Some(m) => if m.uses_pike() { size * 2 } else { size / 32 }, .None => 0 } }
+
+/// What it costs to read a pattern, at least.
+const MATCHER: u64 = 2000
+
+fn Run.finds(mut r: Run, s: str, pattern: str, start: bool, args: Vec<Val>, named: Vec<Member>) -> bool fails { BadTemplate } {
+    let fold = flag(args, named, 2, "ignorecase")
+    let key = r.pattern(if start { "^(?:$pattern)" } else { pattern.clone() }, fold)?
+    r.spend(r.reading(key, s.len()))?
+    let .Some(m) = r.patterns.get_view(key) else { return false }
+    regex.is_match(m, s)
 }
 
 /// `v.a.b` for "a.b", as filters name attributes.
-fn Run.path(r: Run, h: Home, v: Val, path: Val) -> Val fails { BadTemplate } {
+fn Run.path(mut r: Run, h: Home, v: Val, path: Val) -> Val fails { BadTemplate } {
     let at = v.clone()
+    r.spend(path.weight(0) ?? MAX_WORK)?
     if path is .Int(_) { return r.item(h, v, path)? }
     for part in path.show(h.zone).split(".") {
         at = if at is .Undef(_) || at is .None { .Undef("") } else if parse_int(part) is .Some(i) { r.item(h, at, .Int(i))? } else { r.attr(h, at, part)? }
+        r.weigh(at)?
     }
     at
 }
@@ -212,7 +244,7 @@ fn fallback(h: Home, what: str, v: Val, args: Vec<Val>, named: Vec<Member>) -> V
 }
 
 fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>) -> Val fails { BadTemplate } {
-    let v = args[0].clone()
+    let v = subject(name, args, named)?
     if name == "default" || name == "d" {
         let other = arg(args, named, 1, "default_value") ?? .Text("")
         return if v is .Undef(_) || (flag(args, named, 2, "boolean") && !v.truth()) { other } else { v }
@@ -256,7 +288,9 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
         "capitalize" | "title" => {
             let out: str = ""
             let start = true
-            for c in v.show(h.zone).chars() {
+            let whole = v.show(h.zone)
+            r.spend(whole.len())?
+            for c in whole.chars() {
                 let one = std.text.from_scalar(c)
                 out.push(if start { std.text.upper(one) } else { std.text.lower(one) })
                 start = name == "title" && (c == 0x20 || c == 0x2d || c == 0x28 || c == 0x5b || c == 0x7b || c == 0x3c || c == 0x09 || c == 0x0a)
@@ -265,7 +299,7 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
         },
         "trim" => { let s = v.show(h.zone); .Text(match arg(args, named, 1, "chars") { .Some(.Text(cut)) => std.text.trim_matches(s, cut), _ => s.trim() }) },
         "replace" => { let from = need_text(args, named, 1, "old")?; if from.is_empty() { fail wrong("ValueError: nothing to replace") }; swapped(v.show(h.zone), from, need(args, named, 2, "new")?.show(h.zone))? },
-        "slugify" => swapped(slug(v.show(h.zone)), "_", (arg(args, named, 1, "separator") ?? .Text("_")).show(h.zone))?,
+        "slugify" => { let s = v.show(h.zone); r.spend(s.len())?; swapped(slug(s), "_", (arg(args, named, 1, "separator") ?? .Text("_")).show(h.zone))? },
         "list" => .List(r.listed_in(h, v)?),
         "count" | "length" => match v { .Text(s) => .Int(std.text.char_count(s).to_i64()), .None | .Int(_) | .Float(_) | .Bool(_) => fail wrong("TypeError: object of type '${type_name(v)}' has no len()"), _ => .Int(r.listed_in(h, v)?.len().to_i64()) },
         "first" => { let xs = r.listed_in(h, v)?; if xs.is_empty() { .Undef("") } else { xs[0].clone() } },
@@ -281,7 +315,8 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             let parts: Vec<str> = []
             let between = (arg(args, named, 1, "d") ?? .Text("")).show(h.zone)
             let size: u64 = 0
-            for x in r.listed_in(h, v)? { let y = match arg(args, named, 2, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x }; parts.push(y.show(h.zone)); size += between.len() + parts[parts.len() - 1].len(); if size > MAX_TEXT + between.len() { fail wrong("Template output exceeded maximum size of 262144 characters") } }
+            let by = arg(args, named, 2, "attribute")
+            for x in r.listed_in(h, v)? { let y = match by { .Some(p) => r.path(h, x, p)?, .None => x }; parts.push(y.show(h.zone)); size += between.len() + parts[parts.len() - 1].len(); if size > MAX_TEXT + between.len() { fail wrong("Template output exceeded maximum size of 262144 characters") } }
             .Text(std.text.join(parts, between))
         },
         "select" | "reject" | "selectattr" | "rejectattr" => {
@@ -289,7 +324,9 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             let at: u64 = if by_attr { 2 } else { 1 }
             let path: Val = if by_attr { need(args, named, 1, "attribute")? } else { .None }
             let out: Vec<Val> = []
+            let each = again(args, named, at)
             for x in r.listed_in(h, v)? {
+                r.spend(each)?
                 let y = if by_attr { r.path(h, x, path)? } else { x.clone() }
                 let yes = if args.len() > at {
                     let kind = args[at].show(h.zone)
@@ -305,8 +342,10 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
         },
         "map" => {
             let out: Vec<Val> = []
+            let each = again(args, named, 1)
             for x in r.listed_in(h, v)? {
                 r.step()?
+                r.spend(each)?
                 if arg([], named, 0, "attribute") is .Some(p) {
                     let y = r.path(h, x, p)?
                     out.push(if y is .Undef(_) { arg([], named, 0, "default") ?? y } else { y })
@@ -316,19 +355,27 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
                 if !is_filter(f) { fail wrong("TemplateAssertionError: No filter named '$f'.") }
                 let rest: Vec<Val> = [x.clone()]
                 for i in 2..args.len() { rest.push(args[i].clone()) }
-                out.push(r.filter(h, f, rest, named)?)
+                let y = r.filter(h, f, rest, named)?
+                r.weigh(y)?
+                out.push(move y)
             }
             .List(out)
         },
         "unique" => {
             let out: Vec<Val> = []
-            let seen: Vec<Val> = []
+            // Those already seen, by what equal values have in common.
+            let seen: Map<str, Vec<Val>> = Map.new()
+            let by = arg(args, named, 2, "attribute")
+            let exact = flag(args, named, 1, "case_sensitive")
             for x in r.listed_in(h, v)? {
                 r.step()?
-                let y = folded(match arg(args, named, 2, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }, flag(args, named, 1, "case_sensitive"))
+                let y = folded(match by { .Some(p) => r.path(h, x, p)?, .None => x.clone() }, exact)
+                let kind = likeness(y)
+                let alike: Vec<Val> = seen.remove(kind) ?? []
                 let known = false
-                for s in seen { if equals(s, y) { known = true } }
-                if !known { seen.push(move y); out.push(x.clone()) }
+                for s in alike { r.weigh(s)?; if equals(s, y) { known = true; break } }
+                if !known { alike.push(move y); out.push(x.clone()) }
+                seen.insert(kind, move alike)
             }
             .List(out)
         },
@@ -336,9 +383,15 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             let xs = r.listed_in(h, v)?
             let keyed: Vec<(Val, Val)> = []
             let sorted = name == "sort"
+            let by = arg(args, named, if sorted { 3 } else { 2 }, "attribute")
+            let exact = flag(args, named, if sorted { 2 } else { 1 }, "case_sensitive")
+            // Each one is compared about log2(n) times.
+            let turns: u64 = 1
+            while xs.len() >> turns > 0 { turns += 1 }
             for x in move xs {
-                let key = match arg(args, named, if sorted { 3 } else { 2 }, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
-                keyed.push((folded(key, flag(args, named, if sorted { 2 } else { 1 }, "case_sensitive")), x.clone()))
+                let key = match by { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
+                r.spend((key.weight(0) ?? MAX_WORK) * turns / 2)?
+                keyed.push((folded(key, exact), x.clone()))
             }
             let odd = false
             for i in 1..keyed.len() { if order(keyed[0].0, keyed[i].0) is .None { odd = true } }
@@ -353,9 +406,11 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             let xs = r.listed_in(h, v)?
             let total = arg(args, named, 2, "start") ?? .Int(0)
             let ns: Vec<f64> = []
+            let by = arg([], named, 0, "attribute")
             for x in xs {
-                let y = match arg([], named, 0, "attribute") { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
+                let y = match by { .Some(p) => r.path(h, x, p)?, .None => x.clone() }
                 total = r.compute(h, "+", total, y)?
+                r.weigh(total)?
                 ns.push(y.number() ?? 0.0)
             }
             if name == "sum" { return total }
@@ -380,34 +435,43 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
         "sqrt" => { let .Some(x) = v.number() else { return fallback(h, "sqrt", v, args, named)? }; if x < 0.0 { return fallback(h, "sqrt", v, args, named)? }; .Float(x.sqrt()) },
         "log" | "ordinal" => fail wrong("The filter '$name' is not available on this server"),
         "to_json" | "tojson" => .Text(v.json(h.zone)),
-        "from_json" => { let .Text(s) = v else { return fallback(h, "from_json", v, args, named)? }; let parsed = std.json.Value.parse(s) catch { _ => return fallback(h, "from_json", v, args, named)? }; from_json(parsed) },
+        "from_json" => { let .Text(s) = v else { return fallback(h, "from_json", v, args, named)? }; r.spend(s.len())?; let parsed = std.json.Value.parse(s) catch { _ => return fallback(h, "from_json", v, args, named)? }; from_json(parsed) },
         "is_number" => .Bool(is_number_like(v)),
         "states" => {
             let id = need_text(args, named, 0, "entity_id")?
             let unit = flag(args, named, 2, "with_unit")
-            match h.entity(id) { .Some(e) => { let s = with_unit(h, e, unit); .Text(s) }, .None => .Text("unknown") }
+            match h.index.lookup(id) { .Some(i) => .Text(with_unit(h, h.saved.entities[i], unit)), .None => .Text("unknown") }
         },
         "state_attr" => attr_value(h, need_text(args, named, 0, "entity_id")?, need_text(args, named, 1, "name")?),
         "has_value" => .Bool(r.test(h, name, args, named)?),
         "expand" => r.expand(h, args)?,
-        "regex_match" => .Bool(finds(v.show(h.zone), need_text(args, named, 1, "find")?, true, args, named)?),
-        "regex_search" => .Bool(finds(v.show(h.zone), need_text(args, named, 1, "find")?, false, args, named)?),
+        "regex_match" => .Bool(r.finds(v.show(h.zone), need_text(args, named, 1, "find")?, true, args, named)?),
+        "regex_search" => .Bool(r.finds(v.show(h.zone), need_text(args, named, 1, "find")?, false, args, named)?),
         "regex_findall" | "regex_replace" => {
             let s = v.show(h.zone)
             let fold = match arg(args, named, if name == "regex_findall" { 2 } else { 3 }, "ignorecase") { .Some(x) => x.truth(), .None => false }
-            let m = matcher(need_text(args, named, 1, "find")?, fold)?
+            let key = r.pattern(need_text(args, named, 1, "find")?, fold)?
+            r.spend(s.len())?
             let with = if name == "regex_replace" { need_text(args, named, 2, "replace")? } else { "" }
             if with.contains("\\") { fail wrong("re.error: group references are not available on this server") }
             let found: Vec<Val> = []
             let out: str = ""
             let from: u64 = 0
-            for c in m.captures_all(s) {
-                let .Some(g) = c.get(0) else { continue }
+            let at: u64 = 0
+            let last: Option<u64> = .None
+            while at <= s.len() {
+                // One match at a time: each look may go to the end of the text, and is counted.
+                r.spend(4 + r.reading(key, s.len() - at))?
+                let .Some(m) = r.patterns.get_view(key) else { break }
+                let .Some(c) = m.captures_at(s, at) else { break }
+                let .Some(g) = c.get(0) else { break }
+                if g.lo == g.hi { at = if g.hi >= s.len() { g.hi + 1 } else { g.hi + std.text.scalar_len(s.byte(g.hi)) }; if last == .Some(g.hi) { continue } } else { at = g.hi }
+                last = .Some(g.hi)
                 if c.len() > 1 && name == "regex_findall" { fail wrong("re.error: groups are not available on this server") }
                 found.push(.Text(s[g.lo..g.hi].clone()))
                 out.push(s[from..g.lo].clone())
                 out.push(with)
-            if out.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
+                if out.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
                 from = g.hi
             }
             out.push(s[from..].clone())
@@ -429,7 +493,9 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             let .Some(ns) = ns else { return arg(args, named, if name == "timestamp_custom" { 3 } else { 1 }, "default") ?? fail wrong("ValueError: Template error: $name got invalid input ${v.repr(h.zone)} when rendering template but no default was specified") }
             if name != "timestamp_custom" { return .Text(show_time(h.zone, ns, if name == "timestamp_local" { LOCAL } else { 0 }, "T")) }
             let here = match arg(args, named, 2, "local") { .Some(x) => x.truth(), .None => true }
-            .Text(strftime(h, ns, if here { LOCAL } else { 0 }, (arg(args, named, 1, "date_format") ?? .Text("%Y-%m-%d %H:%M:%S")).show(h.zone)))
+            let format = (arg(args, named, 1, "date_format") ?? .Text("%Y-%m-%d %H:%M:%S")).show(h.zone)
+            r.spend(format.len())?
+            .Text(strftime(h, ns, if here { LOCAL } else { 0 }, format))
         },
         "relative_time" | "time_since" | "time_until" => {
             let .Time { ns, .. } = v else { return v }
@@ -445,4 +511,18 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
 fn Run.flatten(mut r: Run, v: Val, deep: u64, mut out: Vec<Val>) fails { BadTemplate } {
     if deep > 20 { fail wrong("RecursionError: maximum recursion depth exceeded") }
     for x in r.listed(v)? { r.step()?; if x is .List(_) || x is .Tuple(_) { r.flatten(x, deep + 1, mut out)? } else { out.push(x.clone()) } }
+}
+
+/// A text that equal values share, so that only those alike are compared. 1, 1.0 and true are equal; a dictionary is not known by its order.
+fn likeness(v: Val) -> str {
+    match v {
+        .Text(s) => "'$s",
+        .Dict(ms) => "{${ms.len()}",
+        .List(xs) => "[${xs.len()}${if xs.is_empty() { "" } else { likeness(xs[0]) }}",
+        .Tuple(xs) => "(${xs.len()}${if xs.is_empty() { "" } else { likeness(xs[0]) }}",
+        .Time { ns, .. } => "t$ns",
+        .Undef(_) => "undefined",
+        .Entity(s) => "e$s",
+        _ => match v.number() { .Some(x) => show_float(x), .None => v.repr(time.TimeZone.utc()) },
+    }
 }

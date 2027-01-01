@@ -7,10 +7,15 @@ struct Run {
     now: i64, strict: bool,
     vars: Vec<Member>, base: u64 = 0,
     spaces: Vec<Vec<Member>> = [],
-    macros: Map<str, Node> = Map.new(),
+    macros: Map<str, Macro> = Map.new(),
     steps: u64 = 0, deep: u64 = 0,
     level: u64 = 0,   // expressions inside one another; each takes several KB of stack
+    work: u64 = 0, most: u64 = MAX_WORK,
+    patterns: Map<str, regex.Matcher> = Map.new(),   // those already read
 }
+
+/// A macro, and what a copy of it weighs.
+struct Macro { node: Node, weight: u64 }
 
 @derive(Copy, Eq)
 enum Then { Next, Break, Continue }
@@ -18,6 +23,9 @@ enum Then { Next, Break, Continue }
 const MAX_STEPS: u64 = 500000
 const MAX_TEXT: u64 = 262144
 const MAX_LEVEL: u64 = 250
+/// What a rendering may read and build, in pieces of about 32 bytes (see Val.weight). One thread answers everybody: this keeps
+/// a template under about a tenth of a second and 64 MB, whatever it does. Counted and not timed, so that what works on one machine works on all.
+pub const MAX_WORK: u64 = 2000000
 /// Times stay between 1748 and 2191, so that nanoseconds never overflow.
 pub const MAX_SECONDS: i64 = 7000000000
 
@@ -27,23 +35,98 @@ fn wrong(why: str) -> BadTemplate { BadTemplate { why: why.clone() } }
 pub fn Home.render(h: Home, src: str, vars: Vec<Member>, strict: bool) -> str needs { std.sys.Clock } fails { BadTemplate } { h.render_at(src, vars, strict, wall())? }
 
 /// The value a template gives, as clients ask for it: text without any tag is given back as it is.
-pub fn Home.value(h: Home, src: str, vars: Vec<Member>, strict: bool) -> Val needs { std.sys.Clock } fails { BadTemplate } {
+pub fn Home.value(h: Home, src: str, vars: Vec<Member>, strict: bool) -> Val needs { std.sys.Clock } fails { BadTemplate } { let left = MAX_WORK; h.value_within(src, vars, strict, mut left)? }
+
+pub fn Home.value_within(h: Home, src: str, vars: Vec<Member>, strict: bool, mut left: u64) -> Val needs { std.sys.Clock } fails { BadTemplate } {
     if !is_template(src) { return .Text(src.trim()) }
-    typed(h.render(src, vars, strict)?)
+    typed(h.render_within(src, vars, strict, wall(), mut left)?)
 }
 
 pub fn is_template(s: str) -> bool { s.contains("{{") || s.contains("{%") || s.contains("{#") }
 
-pub fn Home.render_at(h: Home, src: str, vars: Vec<Member>, strict: bool, now: i64) -> str fails { BadTemplate } {
+pub fn Home.render_at(h: Home, src: str, vars: Vec<Member>, strict: bool, now: i64) -> str fails { BadTemplate } { let left = MAX_WORK; h.render_within(src, vars, strict, now, mut left)? }
+
+/// `left`: what it may still cost; what it did cost is taken from it, even when it fails.
+pub fn Home.render_within(h: Home, src: str, vars: Vec<Member>, strict: bool, now: i64, mut left: u64) -> str fails { BadTemplate } {
+    if src.len() > MAX_TEXT { fail wrong("TemplateSyntaxError: the template is longer than 262144 characters") }
+    let reading = 100 + src.len() / 4
+    if left < reading { left = 0; fail too_long() }
+    left -= reading
     let tree = parse_template(src.trim())?
-    h.render_tree(tree, vars, strict, now)?
+    let r = Run { now, strict, vars: [], most: left }
+    let got = try r.render(h, tree, vars)
+    left -= std.num.min(left, r.work)
+    match move got { .Ok(s) => s, .Err(e) => fail e }
 }
 
-pub fn Home.render_tree(h: Home, tree: Node, vars: Vec<Member>, strict: bool, now: i64) -> str fails { BadTemplate } {
-    let r = Run { now, strict, vars: vars.clone() }
+fn Run.render(mut r: Run, h: Home, tree: Node, vars: Vec<Member>) -> str fails { BadTemplate } {
+    for m in vars { r.weigh(m.value)?; r.spend(1)? }
+    r.vars = vars.clone()
     let out: str = ""
     let _ = r.exec(h, tree, mut out)?
     out.trim()
+}
+
+// ---- what an account may ask ----
+
+/// What the templates of one account may still cost. It fills again with time, so that asking without end takes a part of the machine and never all of it.
+pub struct Purse { left: u64, at: u64 }
+
+const PURSE: u64 = 8000000
+/// Given back each second.
+const INCOME: u64 = 1000000
+
+/// What `user` may spend now, for one template.
+fn Home.allowance(mut h: Home, user: str) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1000000
+    let p = h.purses.lookup(user) ?? Purse { left: PURSE, at: now }
+    let left = std.num.min(PURSE, p.left + std.num.min(now - std.num.min(now, p.at), 60000) * (INCOME / 1000))
+    h.purses.insert(user.clone(), Purse { left, at: now })
+    std.num.min(left, MAX_WORK)
+}
+
+fn Home.paid(mut h: Home, user: str, cost: u64) { if h.purses.lookup(user) is .Some(p) { h.purses.insert(user.clone(), Purse { left: p.left - std.num.min(p.left, cost), at: p.at }) } }
+
+/// As `value`, for the account `user`.
+pub fn Home.value_for(mut h: Home, user: str, src: str, vars: Vec<Member>, strict: bool) -> Val needs { std.sys.Clock } fails { BadTemplate } {
+    let had = h.allowance(user)
+    let left = had
+    let got = try h.value_within(src, vars, strict, mut left)
+    h.paid(user, had - left)
+    if left == 0 && had < MAX_WORK { fail wrong(TOO_MANY) }
+    match move got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// As `render`, for the account `user`.
+pub fn Home.render_for(mut h: Home, user: str, src: str, vars: Vec<Member>) -> str needs { std.sys.Clock } fails { BadTemplate } {
+    let had = h.allowance(user)
+    let left = had
+    let got = try h.render_within(src, vars, false, wall(), mut left)
+    h.paid(user, had - left)
+    if left == 0 && had < MAX_WORK { fail wrong(TOO_MANY) }
+    match move got { .Ok(s) => s, .Err(e) => fail e }
+}
+
+/// Said when what stopped a template is what others cost before it.
+const TOO_MANY: str = "Too many templates at once: try again in a moment"
+
+fn too_long() -> BadTemplate { wrong("Template rendered too long") }
+
+fn Run.spend(mut r: Run, n: u64) fails { BadTemplate } {
+    r.work += std.num.min(n, MAX_WORK + 1)
+    if r.work > r.most { fail too_long() }
+}
+
+/// Counts a value that was just made or copied.
+fn Run.weigh(mut r: Run, v: Val) fails { BadTemplate } {
+    let .Some(n) = v.weight(0) else { fail wrong("RecursionError: lists nested too deeply") }
+    r.spend(n)?
+}
+
+fn node_weight(n: Node) -> u64 {
+    let w = 4 + n.text.len() / 16 + n.names.len() + (n.value.weight(0) ?? 0)
+    for k in n.kids { w += node_weight(k) }
+    w
 }
 
 /// What a rendered text stands for: "12" is a number, "[1, 2]" a list, "08" stays text.
@@ -96,7 +179,7 @@ fn key_of(k: Val) -> str fails { BadTemplate } {
 
 // ---- statements ----
 
-fn Run.step(mut r: Run) fails { BadTemplate } { r.steps += 1; if r.steps > MAX_STEPS { fail wrong("Template rendered too long") } }
+fn Run.step(mut r: Run) fails { BadTemplate } { r.steps += 1; if r.steps > MAX_STEPS { fail too_long() }; r.spend(1)? }
 
 /// Gives a name its value, in this scope.
 fn Run.assign(mut r: Run, name: str, move v: Val) {
@@ -148,6 +231,9 @@ fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTempl
             }
             let total = xs.len()
             for i in 0..total {
+                // What `loop` holds is made each time, with the neighbours of this one.
+                r.spend(16)?
+                for k in [i, i + 1] { if k < total { r.weigh(xs[k])? } }
                 let about: Vec<Member> = []
                 for (k, v) in [("index", i + 1), ("index0", i), ("revindex", total - i), ("revindex0", total - i - 1), ("length", total)] { about.push(Member { key: k.clone(), value: .Int(v.to_i64()) }) }
                 about.push(Member { key: "first", value: .Bool(i == 0) })
@@ -173,9 +259,10 @@ fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTempl
         .SetAttr => {
             let v = r.eval(h, n.kids[0])?
             let .Space(at) = r.lookup(n.names[0]) else { fail wrong("TemplateRuntimeError: cannot assign attribute on non-namespace object") }
+            r.spend(r.spaces[at].len() / 4)?
             put(mut r.spaces[at], n.text, move v)
         },
-        .Macro => { r.macros.insert(n.text.clone(), n.clone()) },
+        .Macro => { let weight = node_weight(n); r.spend(weight)?; r.macros.insert(n.text.clone(), Macro { node: n.clone(), weight }) },
         .Break => return .Break,
         .Continue => return .Continue,
         _ => fail wrong("TemplateSyntaxError: not a statement"),
@@ -197,19 +284,39 @@ fn Run.lookup(r: Run, name: str) -> Val {
     .Undef(name.clone())
 }
 
+/// Where the list or the dictionary that a name holds is: `loop.index` and `all[i]` need no copy of the whole.
+fn Run.held(r: Run, n: Node) -> Option<u64> {
+    if n.op != .Name { return .None }
+    let i = r.vars.len()
+    while i > 0 { i -= 1; if r.vars[i].key == n.text { let v = r.vars[i].value; return if v is .List(_) || v is .Tuple(_) || v is .Dict(_) { .Some(i) } else { .None } } }
+    .None
+}
+
+/// The member `k` of what is there.
+fn Run.part(r: Run, at: u64, k: Val) -> Val {
+    match (r.vars[at].value, k) {
+        (.List(xs), .Int(i)) | (.Tuple(xs), .Int(i)) => { let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
+        (.Dict(ms), .Text(s)) => { for m in ms { if m.key == s { return m.value.clone() } }; .Undef("") },
+        (.Dict(ms), .Int(i)) => { let s = "$i"; for m in ms { if m.key == s { return m.value.clone() } }; .Undef("") },
+        (v, .Text(s)) => .Undef("'${type_name(v)} object' has no attribute '$s'"),
+        _ => .Undef(""),
+    }
+}
+
 fn Run.eval(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
     r.step()?
     r.level += 1
     if r.level > MAX_LEVEL { fail wrong("RecursionError: expression too long") }
     let v = r.work_out(h, n)?
     r.level -= 1
+    r.weigh(v)?
     v
 }
 
 fn Run.work_out(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
     match n.op {
         .Lit => n.value.clone(),
-        .Name => r.lookup(n.text),
+        .Name => { r.spend(r.vars.len() / 8)?; r.lookup(n.text) },
         .List | .Tuple => {
             let out: Vec<Val> = []
             for k in n.kids { out.push(r.eval(h, k)?) }
@@ -217,11 +324,16 @@ fn Run.work_out(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
         },
         .Dict => {
             let out: Vec<Member> = []
-            for i in 0..n.kids.len() / 2 { let k = r.eval(h, n.kids[i * 2])?; let v = r.eval(h, n.kids[i * 2 + 1])?; put(mut out, key_of(k)?, move v) }
+            for i in 0..n.kids.len() / 2 { let k = r.eval(h, n.kids[i * 2])?; let v = r.eval(h, n.kids[i * 2 + 1])?; r.spend(out.len() / 4)?; put(mut out, key_of(k)?, move v) }
             .Dict(out)
         },
-        .Attr => { let v = r.eval(h, n.kids[0])?; r.attr(h, v, n.text)? },
+        .Attr => {
+            if r.held(n.kids[0]) is .Some(at) { return r.part(at, text(n.text)) }
+            let v = r.eval(h, n.kids[0])?
+            r.attr(h, v, n.text)?
+        },
         .Item => {
+            if r.held(n.kids[0]) is .Some(at) { let k = r.eval(h, n.kids[1])?; if k is .Int(_) || k is .Text(_) { return r.part(at, k) } }
             let v = r.eval(h, n.kids[0])?
             let k = r.eval(h, n.kids[1])?
             r.item(h, v, k)?
@@ -299,7 +411,7 @@ fn swapped(s: str, old: str, new: str) -> Val fails { BadTemplate } {
     bounded(s.replace(old, new))?
 }
 
-fn Run.compute(r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTemplate } {
+fn Run.compute(mut r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTemplate } {
     if op == "~" { return bounded("${r.str_of(h, a)}${r.str_of(h, b)}")? }
     if a is .Undef(name) { fail undefined(name) }
     if b is .Undef(name) { fail undefined(name) }
@@ -314,6 +426,8 @@ fn Run.compute(r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTempl
         },
         ("*", .List(x), .Int(k)) => {
             if k > 0 && x.len() * std.num.min(k.to_u64(), 100001) > 100000 { fail wrong("Range too big") }
+            // Counted before it is made: a list of lists grows fast.
+            if k > 0 { r.spend((a.weight(0) ?? MAX_WORK) * std.num.min(k.to_u64(), 100000) + (b.weight(0) ?? MAX_WORK) * std.num.min(k.to_u64(), 100000))? }
             let out: Vec<Val> = []
             for _i in 0..(if k > 0 && !x.is_empty() { k.to_u64() } else { 0 }) { for v in x { out.push(v.clone()) } }
             return .List(out)
@@ -322,7 +436,7 @@ fn Run.compute(r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTempl
         ("+", .Time { ns, offset }, .Span(s)) | ("+", .Span(s), .Time { ns, offset }) => return .Time { ns: moment(ns.to_f64() + s.to_f64(), ns, s)?, offset },
         ("-", .Time { ns, offset }, .Span(s)) => return .Time { ns: moment(ns.to_f64() - s.to_f64(), ns, 0 - s)?, offset },
         ("-", .Time { ns: x, .. }, .Time { ns: y, .. }) => return .Span(moment(x.to_f64() - y.to_f64(), x, 0 - y)?),
-        ("-", .Day(x), .Day(y)) => return .Span((x - y) * 86400000000000),
+        ("-", .Day(x), .Day(y)) => return .Span(moment((x - y).to_f64() * 86400000000000.0, 0, 0)?),
         ("+", .Day(x), .Span(s)) => return .Day(day_near(x + floor_div(s, 86400000000000))?),
         ("-", .Day(x), .Span(s)) => return .Day(day_near(x + floor_div(0 - s, 86400000000000))?),
         ("+", .Span(x), .Span(y)) => return .Span(moment(x.to_f64() + y.to_f64(), x, y)?),
@@ -403,17 +517,18 @@ fn Run.has(r: Run, whole: Val, x: Val) -> bool fails { BadTemplate } {
 fn letters(s: str) -> Vec<Val> { let out: Vec<Val> = []; for c in s.chars() { out.push(.Text(std.text.from_scalar(c))) }; out }
 
 /// What a `for` walks.
-fn Run.listed(r: Run, v: Val) -> Vec<Val> fails { BadTemplate } {
+fn Run.listed(mut r: Run, v: Val) -> Vec<Val> fails { BadTemplate } {
     match v {
         .List(xs) | .Tuple(xs) => xs.clone(),
-        .Text(s) => letters(s),
+        .Text(s) => { r.spend(s.len())?; letters(s) },
         .Dict(ms) => ms.map { m => text(m.key) },
         .Undef(name) => { if r.strict && !name.is_empty() { fail undefined(name) }; [] },
         _ => fail wrong("TypeError: '${type_name(v)}' object is not iterable"),
     }
 }
 
-fn Run.listed_in(r: Run, h: Home, v: Val) -> Vec<Val> fails { BadTemplate } {
+fn Run.listed_in(mut r: Run, h: Home, v: Val) -> Vec<Val> fails { BadTemplate } {
+    if v is .States || v is .Domain(_) { r.spend(h.saved.entities.len())? }
     match v {
         .States => h.saved.entities.map { e => text_entity(e.id) },
         .Domain(d) => { let some = h.saved.entities.filter { e => e.id.starts_with("$d.") }; some.map { e => text_entity(e.id) } },
@@ -428,7 +543,7 @@ fn slice_edge(x: i64, n: i64, step: i64) -> i64 {
     if step > 0 { std.num.clamp(at, 0, n) } else { std.num.clamp(at, -1, n - 1) }
 }
 
-fn Run.slice(r: Run, v: Val, parts: Vec<Option<i64>>) -> Val fails { BadTemplate } {
+fn Run.slice(mut r: Run, v: Val, parts: Vec<Option<i64>>) -> Val fails { BadTemplate } {
     let xs = r.listed(v)?
     let n = xs.len().to_i64()
     let step = parts[2] ?? 1
@@ -444,10 +559,10 @@ fn Run.slice(r: Run, v: Val, parts: Vec<Option<i64>>) -> Val fails { BadTemplate
     }
 }
 
-fn Run.item(r: Run, h: Home, v: Val, k: Val) -> Val fails { BadTemplate } {
+fn Run.item(mut r: Run, h: Home, v: Val, k: Val) -> Val fails { BadTemplate } {
     match (v, k) {
         (.List(xs), .Int(i)) | (.Tuple(xs), .Int(i)) => { let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
-        (.Text(s), .Int(i)) => { let xs = letters(s); let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
+        (.Text(s), .Int(i)) => { r.spend(s.len())?; let xs = letters(s); let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
         (.Dict(_), .Int(i)) => v.member("$i") ?? .Undef(""),
         (.Dict(_), .Text(s)) => v.member(s) ?? .Undef(""),
         (.States, .Text(s)) => if s.contains(".") { r.entity(h, s) } else { .Domain(s.clone()) },
@@ -462,17 +577,18 @@ fn Run.entity(r: Run, h: Home, id: str) -> Val { if h.index.contains(id) { .Enti
 /// "volet_haut" -> "volet haut", for an entity nobody named.
 fn plain_name(id: str) -> str { let p = std.text.split_once(id, ".") catch { NotFound { .. } => return id.clone() }; p.after.replace("_", " ") }
 
-fn Run.attr(r: Run, h: Home, v: Val, name: str) -> Val fails { BadTemplate } {
+fn Run.attr(mut r: Run, h: Home, v: Val, name: str) -> Val fails { BadTemplate } {
     match v {
         .Dict(_) => v.member(name) ?? .Undef(""),
         .Space(i) => { for m in r.spaces[i] { if m.key == name { return m.value.clone() } }; .Undef("") },
         .States => .Domain(name.clone()),
         .Domain(d) => r.entity(h, "$d.$name"),
         .Entity(id) => {
-            let .Some(e) = h.entity(id) else { return .None }
+            let .Some(at) = h.index.lookup(id) else { return .None }
+            let e = h.saved.entities[at]
             match name {
-                "state" => .Text(e.state),
-                "entity_id" => .Text(e.id),
+                "state" => text(e.state),
+                "entity_id" => text(e.id),
                 "domain" => .Text(id[..(id.find(".") catch { NotFound { .. } => id.len() })].clone()),
                 "object_id" => .Text(id[(id.find(".") catch { NotFound { .. } => 0 }) + 1..].clone()),
                 "name" => match read_json(e.attrs.lookup("friendly_name") ?? "null") { .Text(s) => .Text(s), _ => .Text(plain_name(id)) },
@@ -531,7 +647,9 @@ fn Run.call(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
     if callee.op == .Attr { return r.method(h, on, callee.text, args, named)? }
     if callee.op != .Name { fail wrong("TypeError: object is not callable") }
     if r.macros.contains(callee.text) {
-        let m = r.macros.get(callee.text) catch { NotFound { .. } => fail undefined(callee.text) }
+        let kept = r.macros.get(callee.text) catch { NotFound { .. } => fail undefined(callee.text) }
+        r.spend(kept.weight)?
+        let m = kept.node
         r.deep += 1
         if r.deep > 20 { fail wrong("RecursionError: maximum recursion depth exceeded") }
         let was = r.base
@@ -554,7 +672,7 @@ fn Run.call(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
     if !is_function(callee.text) { fail undefined(callee.text) }
     if callee.text == "namespace" || callee.text == "dict" {
         let ms = match arg(args, [], 0, "") { .Some(.Dict(x)) => x, _ => [] }
-        for m in named { put(mut ms, m.key, m.value.clone()) }
+        put_each(mut ms, named)
         if callee.text == "dict" { return .Dict(ms) }
         r.spaces.push(move ms)
         return .Space(r.spaces.len() - 1)
@@ -616,7 +734,7 @@ fn Run.method(mut r: Run, h: Home, on: Val, name: str, args: Vec<Val>, named: Ve
             _ => fail wrong("'dict object' has no attribute '$name'"),
         },
         .Time { ns, offset } => match name {
-            "strftime" => .Text(strftime(h, ns, offset, need_text(args, named, 0, "format")?)),
+            "strftime" => { let format = need_text(args, named, 0, "format")?; r.spend(format.len())?; .Text(strftime(h, ns, offset, format)) },
             "timestamp" => .Float(ns.to_f64() / 1000000000.0),
             "isoformat" => .Text(show_time(h.zone, ns, offset, "T")),
             "date" => .Day(floor_div(floor_div(ns, 1000000000) + offset_at(h.zone, ns, offset), 86400)),
@@ -641,7 +759,7 @@ fn Run.method(mut r: Run, h: Home, on: Val, name: str, args: Vec<Val>, named: Ve
             "isoformat" => .Text(on.show(h.zone)),
             "weekday" => .Int((d + 3) % 7),
             "isoweekday" => .Int((d + 3) % 7 + 1),
-            "strftime" => .Text(strftime(h, d * 86400000000000, 0, need_text(args, named, 0, "format")?)),
+            "strftime" => { let format = need_text(args, named, 0, "format")?; r.spend(format.len())?; .Text(strftime(h, moment(d.to_f64() * 86400000000000.0, 0, 0)?, 0, format)) },
             _ => fail wrong("'datetime.date object' has no attribute '$name' on this server"),
         },
         .Span(n) => if name == "total_seconds" { .Float(n.to_f64() / 1000000000.0) } else { fail wrong("'datetime.timedelta object' has no attribute '$name'") },

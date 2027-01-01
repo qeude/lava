@@ -3,6 +3,7 @@ namespace lava
 
 fn Session.follow(mut s: Session, mut h: Home, id: u64, states: bool, v: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let now = wall()
+    if h.too_many(v) { return s.error(id, "invalid_format", MANY_NAMES) }
     let from: i64 = match moment_at(h, v, "start_time") { .At(t) => t, _ => return s.error(id, "invalid_start_time", "Invalid start_time") }
     if from > now { return s.error(id, "invalid_start_time", "Invalid start_time") }
     let to: i64 = match moment_at(h, v, "end_time") { .Absent => 0, .Wrong => return s.error(id, "invalid_end_time", "Invalid end_time"), .At(t) => t }

@@ -229,7 +229,7 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         if path == "/api/template" && post {
             let v = std.json.Value.parse_bytes(request.body) catch { _ => return json(mut c.outbox, "400 Bad Request", "{\"message\":\"Invalid JSON specified\"}") }
             let vars = match v.get_view("variables") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
-            let made = server.home.render(text_at(v, "template"), vars, false) catch { BadTemplate { why } => return json(mut c.outbox, "400 Bad Request", "{\"message\":${quote("Error rendering template: $why")}}") }
+            let made = server.home.render_for(user.id, text_at(v, "template"), vars) catch { BadTemplate { why } => return json(mut c.outbox, "400 Bad Request", "{\"message\":${quote("Error rendering template: $why")}}") }
             return answer(mut c.outbox, "200 OK", "text/plain; charset=utf-8", "", std.bytes.of_str(made))
         }
         if server.home.rest(request, user, mut c.outbox) { return }
@@ -450,7 +450,7 @@ fn publish(mut server: Server, mut poll: std.sys.Poller, posts: std.sync.Channel
         let .Some(c) = server.conns.remove(fd) else { continue }
         let .Some(s) = std.mem.replace(mut c.session, .None) else { server.conns.insert(fd, move c); continue }
         for n in news { s.tell(server.home, n) }
-        if moved { s.refresh(server.home, false) }
+        if moved { s.refresh(mut server.home, false) }
         let some = !s.out.is_empty()
         put_back(mut c, move s)
         let going = !some || flush(mut poll, fd, mut c)
@@ -466,10 +466,11 @@ fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
         let .Some(c) = server.conns.remove(fd) else { continue }
         let quiet = now - c.seen
         let going = true
-        if now / 60 != server.minute && c.session is .Some(_) {
-            // Templates that read the clock.
+        let behind = if c.session is .Some(s) { s.behind } else { false }
+        if (now / 60 != server.minute || behind) && c.session is .Some(_) {
+            // Templates that read the clock, and those that could not be done in time.
             let .Some(s) = std.mem.replace(mut c.session, .None) else { continue }
-            s.refresh(server.home, true)
+            s.refresh(mut server.home, true)
             put_back(mut c, move s)
             if c.outbox.len() > 0 { going = flush(mut poll, fd, mut c) }
         }

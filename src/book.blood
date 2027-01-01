@@ -18,12 +18,20 @@ pub fn figure(x: Option<f64>) -> str { match x { .Some(n) => { let s = show_floa
 
 pub fn instant(ns: i64) -> f64 { ns.to_f64() / 1000000000.0 }
 
-/// The names under `key`, none when it is absent.
+/// The names under `key`, each once; none when it is absent.
 pub fn names_at(v: std.json.Value, key: str) -> Vec<str> {
     let out: Vec<str> = []
-    if v.get_view(key) is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { let s = y.as_str() ?? ""; if !s.is_empty() && !out.contains(s) { out.push(s) } } } }
+    let seen: Map<str, bool> = Map.new()
+    if v.get_view(key) is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { let s = y.as_str() ?? ""; if !s.is_empty() && !seen.contains(s) { seen.insert(s.clone(), true); out.push(s) } } } }
     out
 }
+
+/// More names than a question may have: every entity of the house, and some that left it.
+pub fn Home.too_many(h: Home, v: std.json.Value) -> bool {
+    for key in ["entity_ids", "statistic_ids", "device_ids"] { if v.get_view(key) is .Some(x) { if x.len() > h.saved.entities.len() + 1000 { return true } } }
+    false
+}
+pub const MANY_NAMES: str = "Too many names in one question"
 
 pub fn flag_at(v: std.json.Value, key: str, otherwise: bool) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? otherwise, .None => otherwise } }
 
@@ -41,6 +49,7 @@ fn looks_like_entity(id: str) -> bool { let p = std.text.split_once(id, ".") cat
 
 /// Answers `kind`, one of the commands about the past.
 pub fn Home.recall(mut h: Home, kind: str, v: std.json.Value) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    if h.too_many(v) { return .Bad { code: "invalid_format", why: MANY_NAMES } }
     h.write_down()
     let db = bsqlite.Database.open("${h.dir}/$BOOK") catch { _ => return .Bad { code: "unknown_error", why: "The history can't be read" } }
     let out: Answer = try {
