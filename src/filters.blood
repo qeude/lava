@@ -63,6 +63,8 @@ fn Run.function(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Membe
             let out: Vec<Val> = []
             let i = from
             for x in [from, to, step] { if std.f64.abs(x.to_f64()) > 1.0e15 { fail wrong("OverflowError: Range too big") } }
+            // Counted before it is made, as it takes few words to ask for much.
+            r.spend(std.num.clamp(((to - from) / step).to_f64(), 0.0, 100000.0).to_u64())?
             while if step > 0 { i < to } else { i > to } {
                 out.push(.Int(i))
                 i += step
@@ -297,7 +299,7 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
             }
             .Text(out)
         },
-        "trim" => { let s = v.show(h.zone); .Text(match arg(args, named, 1, "chars") { .Some(.Text(cut)) => std.text.trim_matches(s, cut), _ => s.trim() }) },
+        "trim" => { let s = v.show(h.zone); match arg(args, named, 1, "chars") { .Some(.Text(cut)) => r.trimmed(s, cut)?, _ => .Text(s.trim()) } },
         "replace" => { let from = need_text(args, named, 1, "old")?; if from.is_empty() { fail wrong("ValueError: nothing to replace") }; swapped(v.show(h.zone), from, need(args, named, 2, "new")?.show(h.zone))? },
         "slugify" => { let s = v.show(h.zone); r.spend(s.len())?; swapped(slug(s), "_", (arg(args, named, 1, "separator") ?? .Text("_")).show(h.zone))? },
         "list" => .List(r.listed_in(h, v)?),
@@ -394,7 +396,7 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
                 keyed.push((folded(key, exact), x.clone()))
             }
             let odd = false
-            for i in 1..keyed.len() { if order(keyed[0].0, keyed[i].0) is .None { odd = true } }
+            for i in 1..keyed.len() { if order(keyed[0].0, keyed[i].0) is .None { odd = true; break } }
             if odd { fail wrong("TypeError: '<' not supported between these values") }
             let down = sorted && flag(args, named, 1, "reverse")
             keyed.sort_by { a, b => { let o = if down { order(b.0, a.0) } else { order(a.0, b.0) }; o ?? .Equal } }
@@ -510,6 +512,8 @@ fn Run.filter(mut r: Run, h: Home, name: str, args: Vec<Val>, named: Vec<Member>
 
 fn Run.flatten(mut r: Run, v: Val, deep: u64, mut out: Vec<Val>) fails { BadTemplate } {
     if deep > 20 { fail wrong("RecursionError: maximum recursion depth exceeded") }
+    // Each level is copied before it is walked.
+    r.weigh(v)?
     for x in r.listed(v)? { r.step()?; if x is .List(_) || x is .Tuple(_) { r.flatten(x, deep + 1, mut out)? } else { out.push(x.clone()) } }
 }
 

@@ -60,7 +60,7 @@ pub fn Home.render_within(h: Home, src: str, vars: Vec<Member>, strict: bool, no
 }
 
 fn Run.render(mut r: Run, h: Home, tree: Node, vars: Vec<Member>) -> str fails { BadTemplate } {
-    for m in vars { r.weigh(m.value)?; r.spend(1)? }
+    for m in vars { r.weigh(m.value)?; r.spend(1 + m.key.len() / 16)? }
     r.vars = vars.clone()
     let out: str = ""
     let _ = r.exec(h, tree, mut out)?
@@ -123,6 +123,9 @@ fn Run.weigh(mut r: Run, v: Val) fails { BadTemplate } {
     r.spend(n)?
 }
 
+/// What it costs to look for `name` among `n` others, one after the other. Said before each search: what people send may hold many names, and long ones.
+fn search(n: u64, name: str) -> u64 { 1 + n / 4 + n * (name.len() / 16) / 32 }
+
 fn node_weight(n: Node) -> u64 {
     let w = 4 + n.text.len() / 16 + n.names.len() + (n.value.weight(0) ?? 0)
     for k in n.kids { w += node_weight(k) }
@@ -160,12 +163,14 @@ fn literal_value(n: Node) -> Option<Val> {
             .Some(if n.op == .List { .List(out) } else { .Tuple(out) })
         },
         .Dict => {
-            let out: Vec<Member> = []
+            let all: Vec<Member> = []
             for i in 0..n.kids.len() / 2 {
                 let .Some(k) = literal_value(n.kids[i * 2]) else { return .None }
                 let .Some(v) = literal_value(n.kids[i * 2 + 1]) else { return .None }
-                put(mut out, key_of(k) catch { BadTemplate { .. } => return .None }, move v)
+                all.push(Member { key: key_of(k) catch { BadTemplate { .. } => return .None }, value: move v })
             }
+            let out: Vec<Member> = []
+            put_each(mut out, all)
             .Some(.Dict(out))
         },
         // None, True and False only in Python's spelling; the parser also takes Jinja's.
@@ -182,17 +187,18 @@ fn key_of(k: Val) -> str fails { BadTemplate } {
 fn Run.step(mut r: Run) fails { BadTemplate } { r.steps += 1; if r.steps > MAX_STEPS { fail too_long() }; r.spend(1)? }
 
 /// Gives a name its value, in this scope.
-fn Run.assign(mut r: Run, name: str, move v: Val) {
+fn Run.assign(mut r: Run, name: str, move v: Val) fails { BadTemplate } {
     let i = r.vars.len()
+    r.spend(search(i - r.base, name))?
     while i > r.base { i -= 1; if r.vars[i].key == name { r.vars[i].value = move v; return } }
     r.vars.push(Member { key: name.clone(), value: move v })
 }
 
 fn Run.unpack(mut r: Run, names: Vec<str>, move v: Val) fails { BadTemplate } {
-    if names.len() == 1 { r.assign(names[0], move v); return }
+    if names.len() == 1 { r.assign(names[0], move v)?; return }
     let xs = r.listed(v)?
     if xs.len() != names.len() { fail wrong("ValueError: ${if xs.len() > names.len() { "too many" } else { "not enough" }} values to unpack (expected ${names.len()}${if xs.len() < names.len() { ", got ${xs.len()}" } else { "" }})") }
-    for i in 0..names.len() { r.assign(names[i], xs[i].clone()) }
+    for i in 0..names.len() { r.assign(names[i], xs[i].clone())? }
 }
 
 fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTemplate } {
@@ -200,7 +206,7 @@ fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTempl
     if out.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
     match n.op {
         .Body => { for k in n.kids { let f = r.exec(h, k, mut out)?; if f != .Next { return f } } },
-        .Data => out.push(n.text),
+        .Data => { r.spend(n.text.len() / 16)?; out.push(n.text) },
         .Print => {
             let v = r.eval(h, n.kids[0])?
             if v is .Undef(name) { if r.strict && !name.is_empty() { fail undefined(name) } }
@@ -253,13 +259,14 @@ fn Run.exec(mut r: Run, h: Home, n: Node, mut out: str) -> Then fails { BadTempl
         .SetBlock => {
             let s: str = ""
             let f = r.exec(h, n.kids[0], mut s)?
-            r.assign(n.names[0], .Text(s))
+            r.spend(s.len() / 16)?
+            r.assign(n.names[0], .Text(s))?
             return f
         },
         .SetAttr => {
             let v = r.eval(h, n.kids[0])?
-            let .Space(at) = r.lookup(n.names[0]) else { fail wrong("TemplateRuntimeError: cannot assign attribute on non-namespace object") }
-            r.spend(r.spaces[at].len() / 4)?
+            let .Space(at) = r.lookup(n.names[0])? else { fail wrong("TemplateRuntimeError: cannot assign attribute on non-namespace object") }
+            r.spend(search(r.spaces[at].len(), n.text))?
             put(mut r.spaces[at], n.text, move v)
         },
         .Macro => { let weight = node_weight(n); r.spend(weight)?; r.macros.insert(n.text.clone(), Macro { node: n.clone(), weight }) },
@@ -277,23 +284,26 @@ fn Run.str_of(r: Run, h: Home, v: Val) -> str { v.show(h.zone) }
 
 // ---- expressions ----
 
-fn Run.lookup(r: Run, name: str) -> Val {
+fn Run.lookup(mut r: Run, name: str) -> Val fails { BadTemplate } {
     let i = r.vars.len()
+    r.spend(search(i, name))?
     while i > 0 { i -= 1; if r.vars[i].key == name { return r.vars[i].value.clone() } }
     if name == "states" { return .States }
     .Undef(name.clone())
 }
 
 /// Where the list or the dictionary that a name holds is: `loop.index` and `all[i]` need no copy of the whole.
-fn Run.held(r: Run, n: Node) -> Option<u64> {
+fn Run.held(mut r: Run, n: Node) -> Option<u64> fails { BadTemplate } {
     if n.op != .Name { return .None }
     let i = r.vars.len()
+    r.spend(search(i, n.text))?
     while i > 0 { i -= 1; if r.vars[i].key == n.text { let v = r.vars[i].value; return if v is .List(_) || v is .Tuple(_) || v is .Dict(_) { .Some(i) } else { .None } } }
     .None
 }
 
 /// The member `k` of what is there.
-fn Run.part(r: Run, at: u64, k: Val) -> Val {
+fn Run.part(mut r: Run, at: u64, k: Val) -> Val fails { BadTemplate } {
+    if r.vars[at].value is .Dict(ms) { let cost = search(ms.len(), if k is .Text(s) { s } else { "" }); r.spend(cost)? }
     match (r.vars[at].value, k) {
         (.List(xs), .Int(i)) | (.Tuple(xs), .Int(i)) => { let at = if i < 0 { i + xs.len().to_i64() } else { i }; if at >= 0 && at < xs.len().to_i64() { xs[at.to_u64()].clone() } else { .Undef("") } },
         (.Dict(ms), .Text(s)) => { for m in ms { if m.key == s { return m.value.clone() } }; .Undef("") },
@@ -316,7 +326,7 @@ fn Run.eval(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
 fn Run.work_out(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
     match n.op {
         .Lit => n.value.clone(),
-        .Name => { r.spend(r.vars.len() / 8)?; r.lookup(n.text) },
+        .Name => r.lookup(n.text)?,
         .List | .Tuple => {
             let out: Vec<Val> = []
             for k in n.kids { out.push(r.eval(h, k)?) }
@@ -324,16 +334,16 @@ fn Run.work_out(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
         },
         .Dict => {
             let out: Vec<Member> = []
-            for i in 0..n.kids.len() / 2 { let k = r.eval(h, n.kids[i * 2])?; let v = r.eval(h, n.kids[i * 2 + 1])?; r.spend(out.len() / 4)?; put(mut out, key_of(k)?, move v) }
+            for i in 0..n.kids.len() / 2 { let k = r.eval(h, n.kids[i * 2])?; let v = r.eval(h, n.kids[i * 2 + 1])?; let name = key_of(k)?; r.spend(search(out.len(), name))?; put(mut out, name, move v) }
             .Dict(out)
         },
         .Attr => {
-            if r.held(n.kids[0]) is .Some(at) { return r.part(at, text(n.text)) }
+            if r.held(n.kids[0])? is .Some(at) { return r.part(at, text(n.text))? }
             let v = r.eval(h, n.kids[0])?
             r.attr(h, v, n.text)?
         },
         .Item => {
-            if r.held(n.kids[0]) is .Some(at) { let k = r.eval(h, n.kids[1])?; if k is .Int(_) || k is .Text(_) { return r.part(at, k) } }
+            if r.held(n.kids[0])? is .Some(at) { let k = r.eval(h, n.kids[1])?; if k is .Int(_) || k is .Text(_) { return r.part(at, k)? } }
             let v = r.eval(h, n.kids[0])?
             let k = r.eval(h, n.kids[1])?
             r.item(h, v, k)?
@@ -410,6 +420,9 @@ fn swapped(s: str, old: str, new: str) -> Val fails { BadTemplate } {
     if s.len() > MAX_TEXT || new.len() > MAX_TEXT || (std.text.count(s, old) + 1) * new.len() > MAX_TEXT { fail wrong("Template output exceeded maximum size of 262144 characters") }
     bounded(s.replace(old, new))?
 }
+
+/// `s` without what is in `cut` at its ends. Letters with an accent are looked for one by one.
+fn Run.trimmed(mut r: Run, s: str, cut: str) -> Val fails { BadTemplate } { r.spend(s.len() * cut.len() / 64)?; .Text(std.text.trim_matches(s, cut)) }
 
 fn Run.compute(mut r: Run, h: Home, op: str, a: Val, b: Val) -> Val fails { BadTemplate } {
     if op == "~" { return bounded("${r.str_of(h, a)}${r.str_of(h, b)}")? }
@@ -506,7 +519,7 @@ fn Run.has(r: Run, whole: Val, x: Val) -> bool fails { BadTemplate } {
         (.Text(_), _) => fail wrong("TypeError: 'in <string>' requires string as left operand, not ${type_name(x)}"),
         (.List(xs), _) | (.Tuple(xs), _) => { for v in xs { if equals(v, x) { return true } }; false },
         (.Dict(ms), .Text(t)) => { for m in ms { if m.key == t { return true } }; false },
-        (.Dict(ms), .Int(t)) => { for m in ms { if m.key == "$t" { return true } }; false },
+        (.Dict(ms), .Int(t)) => { let name = "$t"; for m in ms { if m.key == name { return true } }; false },
         (.Dict(_), _) => false,
         (.Undef(name), _) => { if r.strict && !name.is_empty() { fail undefined(name) }; false },
         _ => fail wrong("TypeError: argument of type '${type_name(whole)}' is not iterable"),
@@ -531,7 +544,7 @@ fn Run.listed_in(mut r: Run, h: Home, v: Val) -> Vec<Val> fails { BadTemplate } 
     if v is .States || v is .Domain(_) { r.spend(h.saved.entities.len())? }
     match v {
         .States => h.saved.entities.map { e => text_entity(e.id) },
-        .Domain(d) => { let some = h.saved.entities.filter { e => e.id.starts_with("$d.") }; some.map { e => text_entity(e.id) } },
+        .Domain(d) => { let front = "$d."; let some = h.saved.entities.filter { e => e.id.starts_with(front) }; some.map { e => text_entity(e.id) } },
         _ => r.listed(v)?,
     }
 }
@@ -580,7 +593,7 @@ fn plain_name(id: str) -> str { let p = std.text.split_once(id, ".") catch { Not
 fn Run.attr(mut r: Run, h: Home, v: Val, name: str) -> Val fails { BadTemplate } {
     match v {
         .Dict(_) => v.member(name) ?? .Undef(""),
-        .Space(i) => { for m in r.spaces[i] { if m.key == name { return m.value.clone() } }; .Undef("") },
+        .Space(i) => { r.spend(search(r.spaces[i].len(), name))?; for m in r.spaces[i] { if m.key == name { return m.value.clone() } }; .Undef("") },
         .States => .Domain(name.clone()),
         .Domain(d) => r.entity(h, "$d.$name"),
         .Entity(id) => {
@@ -638,7 +651,8 @@ fn with_unit(h: Home, e: Entity, unit: bool) -> str {
 // ---- calls ----
 
 fn Run.call(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
-    let callee = n.kids[0].clone()
+    // Not copied: what it holds may be long, and not even be looked at.
+    let callee = n.kids[0]
     let args: Vec<Val> = []
     let on: Val = .None
     if callee.op == .Attr { on = r.eval(h, callee.kids[0])? }
@@ -656,6 +670,7 @@ fn Run.call(mut r: Run, h: Home, n: Node) -> Val fails { BadTemplate } {
         let mark = r.vars.len()
         let given: Vec<Val> = []
         for i in 0..m.names.len() {
+            r.spend(search(named.len(), m.names[i]))?
             let one: Val = if m.kids[i].op == .Absent { .Undef(m.names[i].clone()) } else { r.eval(h, m.kids[i])? }
             if arg(args, named, i, m.names[i]) is .Some(v) { one = v.clone() }
             given.push(move one)
@@ -703,7 +718,7 @@ fn Run.method(mut r: Run, h: Home, on: Val, name: str, args: Vec<Val>, named: Ve
             "lower" => .Text(std.text.lower(s)),
             "upper" => .Text(std.text.upper(s)),
             "title" | "capitalize" => r.filter(h, name, [on.clone()], [])?,
-            "strip" => .Text(if args.is_empty() { s.trim() } else { std.text.trim_matches(s, need_text(args, named, 0, "chars")?) }),
+            "strip" => if args.is_empty() { .Text(s.trim()) } else { r.trimmed(s, need_text(args, named, 0, "chars")?)? },
             "startswith" => .Bool(s.starts_with(need_text(args, named, 0, "prefix")?)),
             "endswith" => .Bool(s.ends_with(need_text(args, named, 0, "suffix")?)),
             "replace" => swapped(s, need_text(args, named, 0, "old")?, need_text(args, named, 1, "new")?)?,

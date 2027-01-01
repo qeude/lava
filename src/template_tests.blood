@@ -157,6 +157,35 @@ test "no template holds the house" {
     }
 }
 
+test "nor does one that looks for a name among many" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let many: Vec<Member> = []
+        for i in 0..20000u64 { many.push(Member { key: "k$i", value: .Int(1) }) }
+        let names: Vec<str> = []
+        let ones: Vec<Val> = []
+        for i in 0..700u64 { names.push("n$i"); ones.push(.Int(1)) }
+        let vars: Vec<Member> = [Member { key: "d", value: .Dict(many.clone()) }, Member { key: "l", value: .List(ones) }]
+        let each = "{% for i in range(100000) %}"
+        for source in [
+            "$each{{ d.k19999 }}{% endfor %}", "$each{{ d['k19999'] }}{% endfor %}", "{% set ns = namespace(d) %}$each{{ ns.k19999 }}{% endfor %}", "{% set ns = namespace(d) %}$each{% set ns.k19999 = 1 %}{% endfor %}",
+            "$each{% set ${std.text.join(names, ",")} = l %}{% endfor %}", "{% macro m(${std.text.join(names, "=1,")}=1) %}{% endmacro %}$each{{ m(${std.text.join(names, "=1,")}=1) }}{% endfor %}",
+            "$each{% set x = ('é' * 50000).strip('à' * 50000 ~ 'é') %}{% endfor %}", "$each{% set x = ('é' * 50000) | trim('à' * 50000 ~ 'é') %}{% endfor %}",
+            "$each{% set x %}${"z".repeat(200000)}{% endset %}{% endfor %}", "$each{{ ('a' if 1 else [${"1,".repeat(1400)}]).lower() }}{% endfor %}", "$each{{ ('a' if 1 else '${"z".repeat(200000)}').lower() }}{% endfor %}",
+        ] {
+            let began = std.sys.Clock.now()
+            assert (try h.value(source, vars, false)) is .Err(_)
+            assert std.sys.Clock.now() - began < 3000000000
+        }
+        // As many names as there are variables.
+        let began = std.sys.Clock.now()
+        assert (try h.value("$each{{ k0 }}{% endfor %}", many, false)) is .Err(_)
+        assert std.sys.Clock.now() - began < 3000000000
+        // What a card does with a large dictionary of its own still works.
+        assert h.render("{% for i in range(100) %}{{ d['k' ~ i] }}{% endfor %}", vars, false)?.len() == 100
+    }
+}
+
 test "what an ordinary template needs" {
     provide { std.sys.Host } {
         let h = house(std.json.Value.parse("[]")?)?

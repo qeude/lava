@@ -57,6 +57,8 @@ pub fn Val.weight(v: Val, deep: u64) -> Option<u64> {
             for m in ms { let .Some(w) = m.value.weight(deep + 1) else { return .None }; n += w + 1 + m.key.len() / 16 }
             .Some(n)
         },
+        // Longer to write than the others.
+        .Time { .. } | .Float(_) => .Some(3),
         _ => .Some(1),
     }
 }
