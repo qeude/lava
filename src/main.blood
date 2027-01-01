@@ -18,7 +18,7 @@ const APPLE: u64 = 9223372036854775811
 const CAMERA: str = "printer"
 const LOOPBACK: u32 = 2130706433
 const MAX_CONNS: u64 = 256
-const MAX_EACH: u64 = 64         // of one address
+const MAX_EACH: u64 = 64         // of one address; of a proxy, all but these
 const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
 
 @derive(std.Json)
@@ -367,6 +367,23 @@ fn on_ready(mut server: Server, mut poll: std.sys.Poller, fd: i32, readable: boo
     if !going { drop(mut server, mut poll, fd) }
 }
 
+/// When every place is taken, closes the quietest connection of whoever holds the most without having signed in.
+fn make_room(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
+    let held: Map<u32, u64> = Map.new()
+    let idle: Vec<(i32, u32, u64)> = []
+    server.conns.for_each({ fd, c =>
+        let known = match c.session { .Some(s) => s.user is .Some(_), .None => false } || match c.parley { .Some(p) => p.sealed, .None => false }
+        if !known { held.insert(c.from, (held.lookup(c.from) ?? 0) + 1); idle.push((fd, c.from, c.seen)) }
+    })
+    let (worst, most, since): (i32, u64, u64) = (-1, 0, 0)
+    for (fd, from, seen) in idle {
+        // A proxy speaks for many.
+        let n = (held.lookup(from) ?? 0) * (if server.home.proxies.contains(from) { 1 } else { 3 })
+        if n > most || n == most && seen < since { worst = fd; most = n; since = seen }
+    }
+    if worst >= 0 { drop(mut server, mut poll, worst) }
+}
+
 fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: bool) needs { Sys } {
     while true {
         let l = std.os.from_raw(listener)
@@ -376,10 +393,11 @@ fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple
         let near = std.os.from_raw(next)
         let from: u32 = std.os.peer_addr(near) catch { _ => 0 }
         let _ = std.os.into_raw(move near)
-        // One address can't take every place; this machine's proxy speaks for many.
+        // One address can't take every place; a proxy speaks for many.
         let same_place: u64 = 0
         server.conns.for_each({ _, c => if c.from == from { same_place += 1 } })
-        if server.conns.len() >= MAX_CONNS || same_place >= (if from == LOOPBACK { MAX_CONNS - MAX_EACH } else { MAX_EACH }) || !watch(mut poll, next, next.to_u64() + 1, std.sys.Interest.of(.Readable)) { raw_close(next); continue }
+        if server.conns.len() >= MAX_CONNS { make_room(mut server, mut poll) }
+        if server.conns.len() >= MAX_CONNS || same_place >= (if server.home.proxies.contains(from) { MAX_CONNS - MAX_EACH } else { MAX_EACH }) || !watch(mut poll, next, next.to_u64() + 1, std.sys.Interest.of(.Readable)) { raw_close(next); continue }
         server.conns.insert(next, Conn { from, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), seen: seconds(), parley: if apple { .Some(Parley { fd: next, plain: std.bytes.Bytes.new() }) } else { .None } })
     }
 }
