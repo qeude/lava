@@ -1,0 +1,22 @@
+namespace lava
+
+test "the devices of a module, and its leaving" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let say = ["{\"device\":\"strip\",\"name\":\"Shelf\",\"manufacturer\":\"Example\",\"model\":\"L1\",\"version\":\"2\"}", "{\"entity\":\"light.shelf\",\"name\":\"Shelf\",\"device\":\"strip\",\"state\":\"on\"}", "{\"entity\":\"valve.garden\",\"state\":\"open\"}"]
+        for l in say { let r = module_says("made_up", l); assert r.trouble.is_empty(); h.learn(r) }
+        let e = h.entity("light.shelf") ?? h.saved.entities[0].clone()
+        assert e.device == "made_up:strip"
+        let all = h.devices()
+        assert all.contains("\"id\":\"made_up:strip\"") && all.contains("\"name\":\"Shelf\"") && all.contains("\"manufacturer\":\"Example\"")
+        // A valve that is open closes; the order goes to its module.
+        h.commands.clear()
+        assert h.request("valve", "toggle", .Dict([Member { key: "entity_id", value: .Text("valve.garden") }]), "c", "u")
+        assert h.commands.len() == 1 && h.commands[0].service == "close_valve"
+        // Another module can't take it.
+        h.learn(module_says("other", "{\"entity\":\"light.shelf\",\"state\":\"off\",\"device\":\"strip\"}"))
+        assert (h.entity("light.shelf") ?? e).state == "on"
+        h.learn(Report { entity: "", state: "", module: "made_up", gone: true })
+        assert h.entity("light.shelf") is .None && h.entity("valve.garden") is .None && !h.devices().contains("made_up:strip")
+    }
+}

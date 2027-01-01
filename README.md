@@ -36,7 +36,7 @@ Then the server:
 docker run -d --name lava --restart unless-stopped -p 8123:8123 -v lava:/house ghcr.io/qeude/lava
 ```
 
-Open `http://localhost:8123`, or give the address of the machine to the Home Assistant app. The house is empty: [add a device](docs/modules.md).
+Open `http://localhost:8123`, or give the address of the machine to the Home Assistant app. The house is empty: [add a device](docs/port.md), or have an agent do it.
 
 ## Documentation
 

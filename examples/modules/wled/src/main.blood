@@ -1,0 +1,121 @@
+/// LED strips that run WLED, by its JSON API: a light for each segment, one for the whole strip when there are several, the current and the signal.
+/// Ported from Home Assistant's `wled` (Apache-2.0) and the library of the same name (MIT). Asked every 10 s, where Home Assistant listens to a WebSocket.
+/// Left out: colour temperature, presets, playlists, and the settings of the night light and of the effects.
+namespace device
+
+/// The strip as it was last seen. `id`: what its entities begin with.
+struct Strip { host: str, id: str = "wled", effects: Vec<str> = [], parts: Vec<u64> = [] }
+
+/// One segment has no light of its own beside that of the strip.
+fn Strip.alone(s: Strip) -> bool { s.parts.len() < 2 }
+fn Strip.part(s: Strip, n: u64) -> str { if n == 0 { "light.${s.id}" } else { "light.${s.id}_segment_$n" } }
+
+fn whole(x: Option<f64>) -> str { kit.decimal(x ?? 0.0, 0) }
+
+/// What a segment shows. `v`: the whole answer.
+fn Strip.segment(s: Strip, v: std.json.Value, place: u64) -> kit.Entity {
+    let seg = kit.at(v, ["state", "seg", "$place"])
+    let n = (kit.number(seg, ["id"]) ?? place.to_f64()).to_u64()
+    let on = (kit.at(seg, ["on"]).as_bool() ?? true) && (!s.alone() || (kit.at(v, ["state", "on"]).as_bool() ?? false))
+    let bright = kit.number(seg, ["bri"]) ?? 255.0
+    if s.alone() { bright = std.f64.floor(bright * (kit.number(v, ["state", "bri"]) ?? 255.0) / 255.0) }
+    // What its LEDs can do: 1 is colour, 2 a white of their own.
+    let can = (kit.number(v, ["info", "leds", "seglc", "$place"]) ?? 1.0).to_u64()
+    let mode = if can & 3 == 3 { "rgbw" } else if can & 1 == 1 { "rgb" } else { "brightness" }
+    let parts: Vec<str> = []
+    for i in 0..(if mode == "rgbw" { 4u64 } else { 3 }) { parts.push(whole(kit.number(seg, ["col", "0", "$i"]))) }
+    let attributes: Vec<(str, str)> = [
+        ("supported_color_modes", "[\"$mode\"]"), ("supported_features", "36"), ("effect_list", std.json.encode(s.effects)),
+        ("color_mode", if on { "\"$mode\"" } else { "null" }), ("brightness", if on { kit.decimal(bright, 0) } else { "null" }),
+        ("effect", if on { kit.quote(s.effects.get((kit.number(seg, ["fx"]) ?? 0.0).to_u64()) ?? "Solid") } else { "null" }),
+    ]
+    if mode != "brightness" { attributes.push(("${mode}_color", if on { "[${std.text.join(parts, ",")}]" } else { "null" })) }
+    let name = kit.text(kit.at(v, ["info"]), "name")
+    kit.Entity { id: s.part(n), name: if n == 0 { name } else { "$name segment $n" }, state: kit.on_off(on), device: s.id.clone(), attributes }
+}
+
+/// Says all of an answer of /json.
+fn Strip.show(mut s: Strip, mut lava: kit.Lava, v: std.json.Value) needs { kit.Host } {
+    let info = kit.at(v, ["info"])
+    let name = kit.text(info, "name")
+    let effects: Vec<str> = []
+    let all = kit.at(v, ["effects"])
+    for i in 0..all.len() { effects.push(kit.at(all, ["$i"]).as_str() ?? "") }
+    if !effects.is_empty() { s.effects = effects }
+    let segments = kit.at(v, ["state", "seg"])
+    let parts: Vec<u64> = []
+    for i in 0..segments.len() { parts.push((kit.number(segments, ["$i", "id"]) ?? i.to_f64()).to_u64()) }
+    // A segment that was taken away on the strip leaves the house too.
+    for n in s.parts { if !parts.contains(n) { lava.forget(s.part(n)) } }
+    if s.parts.len() > 1 && parts.len() < 2 { lava.forget("light.${s.id}_main") }
+    s.parts = parts
+    lava.device(s.id, name, kit.text(info, "brand"), kit.text(info, "product"), kit.text(info, "ver"))
+    for i in 0..segments.len() { lava.say(s.segment(v, i)) }
+    if !s.alone() {
+        let on = kit.at(v, ["state", "on"]).as_bool() ?? false
+        lava.say(kit.Entity { id: "light.${s.id}_main", name: "$name main", state: kit.on_off(on), device: s.id.clone(), attributes: [
+            ("supported_color_modes", "[\"brightness\"]"), ("supported_features", "32"), ("color_mode", if on { "\"brightness\"" } else { "null" }), ("brightness", if on { whole(kit.number(v, ["state", "bri"])) } else { "null" })] })
+    }
+    if kit.number(info, ["leds", "pwr"]) is .Some(ma) { lava.say(kit.Entity { id: "sensor.${s.id}_estimated_current", name: "$name estimated current", state: kit.decimal(ma, 0), device: s.id.clone(), attributes: [("device_class", "\"current\""), ("state_class", "\"measurement\""), ("unit_of_measurement", "\"mA\"")] }) }
+    if kit.number(info, ["wifi", "signal"]) is .Some(x) { lava.say(kit.Entity { id: "sensor.${s.id}_wi_fi_signal", name: "$name Wi-Fi signal", state: kit.decimal(x, 0), device: s.id.clone(), attributes: [("state_class", "\"measurement\""), ("unit_of_measurement", "\"%\"")] }) }
+}
+
+/// The order in WLED's words; "" when it is not one.
+fn Strip.words(s: Strip, o: kit.Order) -> str {
+    let (on, off) = (o.service == "turn_on", o.service == "turn_off")
+    if !on && !off { return "" }
+    // It counts in tenths of a second.
+    let fade = match o.number("transition") { .Some(t) => ",\"tt\":${kit.decimal(t * 10.0, 0)}", .None => "" }
+    let bright = match o.brightness() { .Some(b) => ",\"bri\":${kit.decimal(b, 0)}", .None => "" }
+    if o.entity == "light.${s.id}_main" { return "{\"on\":$on$bright$fade,\"v\":true}" }
+    for n in s.parts {
+        if s.part(n) != o.entity { continue }
+        if off { return if s.alone() { "{\"on\":false$fade,\"v\":true}" } else { "{\"seg\":[{\"id\":$n,\"on\":false}]$fade,\"v\":true}" } }
+        let more = ""
+        if o.rgb() is .Some(c) { let w = match kit.number(o.data, ["rgbw_color", "3"]) { .Some(x) => ",${kit.decimal(x, 0)}", .None => "" }; more.push(",\"col\":[[${c.0},${c.1},${c.2}$w]]") }
+        let effect = o.text("effect")
+        if s.effects.find_index({ x => x == effect }) is .Some(i) { more.push(",\"fx\":$i") }
+        // Alone, it is as bright as the strip, and its own brightness is put at its full.
+        return if s.alone() { "{\"on\":true$bright,\"seg\":[{\"id\":$n,\"on\":true${if bright.is_empty() { "" } else { ",\"bri\":255" }}$more}]$fade,\"v\":true}" } else { "{\"on\":true,\"seg\":[{\"id\":$n,\"on\":true$bright$more}]$fade,\"v\":true}" }
+    }
+    ""
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let lava = kit.open()?
+        let s = Strip { host: lava.setting("host") }
+        if !lava.setting("id").is_empty() { s.id = kit.slug(lava.setting("id")) }
+        lava.say(kit.Entity { id: "light.${s.id}", name: "WLED", state: "unavailable" })
+        let missed: u64 = 0
+        while true {
+            let a = kit.get("http://${s.host}/json")
+            let v = a.json()
+            // One answer that is lost is not a strip that is gone.
+            if a.ok() && v.is_object() { missed = 0; s.show(mut lava, v) } else { missed += 1; if missed == 2 { kit.log("${s.host} does not answer"); lava.away("") } }
+            match lava.next(if missed == 1 { 2000 } else { 10000 }) {
+                .Order { order } => {
+                    let words = s.words(order)
+                    if words.is_empty() { kit.log("not an order for ${order.entity}: ${order.service}"); continue }
+                    let done = kit.post("http://${s.host}/json/state", words)
+                    if !done.ok() { kit.log("${s.host} did not take ${order.service}: ${done.status}") }
+                },
+                .End => return,
+                .Due | .Ready => (),
+            }
+        }
+    }
+}
+
+const SAMPLE: str = r#"{"state":{"on":true,"bri":128,"seg":[{"id":0,"on":true,"bri":255,"col":[[10,20,30]],"fx":1}]},"info":{"ver":"0.15.0","leds":{"pwr":515,"seglc":[1]},"name":"Shelf"},"effects":["Solid","Blink"]}"#
+
+test "a strip of one segment" {
+    let s = Strip { host: "", effects: ["Solid", "Blink"], parts: [0] }
+    let e = s.segment(kit.json(SAMPLE), 0)
+    assert e.id == "light.wled" && e.state == "on" && e.name == "Shelf"
+    assert e.attributes.contains(("brightness", "128")) && e.attributes.contains(("rgb_color", "[10,20,30]")) && e.attributes.contains(("effect", "\"Blink\""))
+    let o = kit.Order { entity: "light.wled", service: "turn_on", data: kit.json("{\"brightness\":40,\"rgb_color\":[1,2,3],\"effect\":\"Blink\"}") }
+    assert s.words(o) == "{\"on\":true,\"bri\":40,\"seg\":[{\"id\":0,\"on\":true,\"bri\":255,\"col\":[[1,2,3]],\"fx\":1}],\"v\":true}"
+    assert s.words(kit.Order { entity: "light.wled", service: "turn_off", data: .Null }) == "{\"on\":false,\"v\":true}"
+    assert s.words(kit.Order { entity: "light.other", service: "turn_on", data: .Null }).is_empty()
+}

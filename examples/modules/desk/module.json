@@ -1,0 +1,1 @@
+{ "name": "desk", "command": ["python3", "./desk.py"], "settings": { "name": "Desk", "every": 30 } }

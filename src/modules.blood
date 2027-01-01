@@ -1,5 +1,6 @@
 /// Modules: programs of the owner, in any language, that bring devices Lava does not know. docs/modules.md is their manual.
 /// Each runs in a process of its own and speaks JSON, one message per line: what it says on its standard output, orders on its standard input.
+/// DIR/modules.json is looked at again and again: what changes in it, or in the program of a module, is taken up while Lava runs.
 namespace lava
 
 /// DIR/modules.json is a list of these. `settings` is any JSON value, given to the module when it starts.
@@ -9,7 +10,9 @@ pub struct Module { name: str, command: Vec<str>, settings: std.json.Value = std
 const LONGEST: u64 = 1048576   // bytes of one message
 const MODULE_WAIT: u64 = 50000000   // ns an order may wait
 /// The kinds of entity a module may bring: those whose orders Lava knows, and those that only tell.
-const KINDS: str = " binary_sensor button climate cover device_tracker fan humidifier light lock media_player number select sensor switch text time update vacuum "
+const KINDS: str = " alarm_control_panel binary_sensor button climate cover date datetime device_tracker event fan humidifier lawn_mower light lock media_player number remote select sensor siren switch text time update vacuum valve water_heater "
+/// How often modules.json and the programs are looked at, in ns.
+const MODULE_LOOK: u64 = 1000000000
 
 fn proper_name(s: str) -> bool { !s.is_empty() && s.len() <= 64 && s == slug(s) }
 fn platform_of(module: str) -> str { "module:$module" }
@@ -23,6 +26,7 @@ pub fn read_modules(text: str) -> Vec<Module> fails { std.Malformed, std.json.Ba
     out
 }
 
+fn may_bring(entity: str) -> bool { let p = std.text.split_once(entity, ".") catch { _ => return false }; KINDS.contains(" ${p.before} ") && proper_name(p.after) }
 fn misheard(module: str, why: str) -> Report { Report { entity: "module $module", state: "", trouble: why.clone() } }
 
 /// One line of a module, as a report; `trouble` says what is wrong with it.
@@ -40,32 +44,64 @@ fn module_says(module: str, line: str) -> Report {
         if !proper_name(notice) { return misheard(module, "the notice $notice must be made of a-z, 0-9 and _") }
         return Report { entity: "notice", state: "${module}_$notice", more: [("title", text_at(v, "title")), ("message", text_at(v, "message"))] }
     }
+    // A device, which its entities name. What the registry of the interface shows of it.
+    if v.get_view("entity") is .None && !text_at(v, "device").is_empty() {
+        let id = text_at(v, "device")
+        if !proper_name(id) { return misheard(module, "the device $id must be made of a-z, 0-9 and _") }
+        return Report { entity: "device", state: id.clone(), module: module.clone(), device: device_of(module, id), more: [("name", if text_at(v, "name").is_empty() { id.clone() } else { text_at(v, "name") }), ("manufacturer", text_at(v, "manufacturer")), ("model", text_at(v, "model")), ("version", text_at(v, "version"))] }
+    }
     let forget = text_at(v, "forget")
+    if !forget.is_empty() && !may_bring(forget) { return misheard(module, "$forget is not an entity a module may bring") }
     if !forget.is_empty() { return Report { entity: forget, state: "", module: module.clone(), gone: true } }
     let entity = text_at(v, "entity")
-    let p = std.text.split_once(entity, ".") catch { _ => return misheard(module, "a message needs entity, event, notice or forget") }
-    if !KINDS.contains(" ${p.before} ") || !proper_name(p.after) { return misheard(module, "$entity is not an entity a module may bring") }
+    if entity.is_empty() { return misheard(module, "a message needs entity, event, notice or forget") }
+    if !may_bring(entity) { return misheard(module, "$entity is not an entity a module may bring") }
     for m in as_members(.Some(from_json(v.get_view("attributes") ?? std.json.Value.Null))) { if m.key != "friendly_name" { more.push((m.key.clone(), m.value.json(time.TimeZone.utc()))) } }
     let state = match v.get_view("state") { .Some(x) => x.as_str() ?? x.encode(), .None => "" }
     if state == "null" { state = "unknown" }
     if state.len() > 255 { return misheard(module, "the state of $entity is longer than 255 bytes") }
-    Report { entity, state, more, module: module.clone(), name: text_at(v, "name") }
+    let device = text_at(v, "device")
+    if !device.is_empty() && !proper_name(device) { return misheard(module, "the device $device must be made of a-z, 0-9 and _") }
+    Report { entity, state, more, module: module.clone(), name: text_at(v, "name"), device: if device.is_empty() { "" } else { device_of(module, device) } }
 }
+/// A device by a name that no other module can take.
+fn device_of(module: str, id: str) -> str { "$module:$id" }
 
 /// Takes in what a module says of one of its entities, which it brings by naming it. Those of others are out of its reach.
 pub fn Home.admit(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
     let platform = platform_of(r.module)
+    if r.entity == "device" { h.know_device(r); return }
+    // The whole module stops, or leaves.
+    if r.entity.is_empty() && !r.gone {
+        for e in h.saved.entities.clone() { if e.platform == platform { h.set(e.id, "unavailable", Map.new(), context_id(), "") } }
+        return
+    }
+    if r.entity.is_empty() {
+        for e in h.saved.entities.clone() { if e.platform == platform { h.drop(e.id) } }
+        for id in h.made.keys() { if id.starts_with("${r.module}:") { let _ = h.made.remove(id); h.fire("device_registry_updated", "{\"action\":\"remove\",\"device_id\":${quote(id)}}", "") } }
+        return
+    }
     let known = h.entity(r.entity)
     if known is .Some(e) { if e.platform != platform { h.complain("module ${r.module}", "${r.entity} is not one of its entities"); return } }
     if r.gone { h.drop(r.entity); return }
     let more: Map<str, str> = Map.new()
     for p in r.more { more.insert(p.0.clone(), p.1.clone()) }
     let .Some(e) = known else {
-        h.add(r.entity, if r.name.is_empty() { r.entity } else { r.name }, platform, r.module, if r.state.is_empty() { "unknown" } else { r.state }, move more)
+        h.add(r.entity, if r.name.is_empty() { r.entity } else { r.name }, platform, if r.device.is_empty() { r.module } else { r.device }, if r.state.is_empty() { "unknown" } else { r.state }, move more)
         return
     }
+    if !r.device.is_empty() && e.device != r.device { if h.index.lookup(r.entity) is .Some(i) { h.saved.entities[i].device = r.device.clone(); h.touch(); h.fire("entity_registry_updated", "{\"action\":\"update\",\"entity_id\":${quote(r.entity)},\"changes\":{}}", "") } }
     if !r.name.is_empty() && h.saved.names.lookup(r.entity) is .None { more.insert("friendly_name", quote(r.name)); if let_name(mut h, r.entity, r.name) { h.touch() } }
     h.set(r.entity, if r.state.is_empty() { e.state } else { r.state }, more, if r.context.is_empty() { context_id() } else { r.context }, r.user)
+}
+
+/// What the interface shows of a device of a module. It is said again at each start, so it is not kept.
+fn Home.know_device(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
+    let what = device_json(r.device, r.module, r.state, r.more[0].1, r.more[1].1, r.more[2].1, r.more[3].1)
+    let old = h.made.lookup(r.device)
+    if old == .Some(what.clone()) { return }
+    h.made.insert(r.device.clone(), what)
+    h.fire("device_registry_updated", "{\"action\":${if old is .None { "\"create\"" } else { "\"update\",\"changes\":{}" }},\"device_id\":${quote(r.device)}}", "")
 }
 
 fn let_name(mut h: Home, id: str, name: str) -> bool {
@@ -86,15 +122,60 @@ pub fn Home.expect_modules(mut h: Home, all: Vec<Module>) needs { std.sys.Clock,
 /// An argument that begins with ./ is a file of the module's own folder, DIR/modules/NAME.
 fn Module.argv(m: Module, dir: str) -> Vec<str> { m.command.map { a => if a.starts_with("./") { "$dir/modules/${m.name}/${a[2..]}" } else { a.clone() } } }
 
+/// What changes when a module is to be started anew: its line of modules.json, or a file its command names.
+fn Module.print(m: Module, dir: str) -> str needs { std.sys.Fs } {
+    let out = std.json.encode(m)
+    for i in 0..m.command.len() {
+        if !m.command[i].starts_with("./") { continue }
+        let s = std.sys.Fs.stat(m.argv(dir)[i]) catch { _ => continue }
+        out.push("|${s.inode}/${s.len}/${s.modified.ns}")
+    }
+    out
+}
+
 /// Gives a report to the house. When the house is behind, the module waits: nothing is lost.
-fn hand_over(r: Report, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Clock } {
+fn hand_over(r: Report, orders: std.sync.Receiver<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Clock } {
     while !(reports.try_send(r.clone()) is .Ok(_)) { if orders.is_closed() { return }; bell.wake(); std.sys.Clock.sleep(std.time.millis(5)) }
 }
 
+/// How a module is, for who looks after the house: DIR/modules/NAME.status.json. `log`: the last lines of its standard error, and what Lava found wrong.
+@derive(std.Json)
+pub struct Pulse { running: bool = false, pid: u32 = 0, since: str = "", starts: u64 = 0, entities: u64 = 0, log: Vec<str> = [] }
+fn status_file(dir: str, name: str) -> str { "$dir/modules/$name.status.json" }
+const LOG_LINES: u64 = 20
+const LOG_PAUSE: u64 = 30000000000   // ns between two writings when only the log has changed: the disk may be an SD card
+
+fn Pulse.note(mut p: Pulse, line: str) { if p.log.len() >= LOG_LINES { let _ = p.log.remove(0) ?? "" }; p.log.push(line[..line.floor_char_boundary(std.num.min(line.len(), 500))].clone()) }
+fn Pulse.keep(p: Pulse, dir: str, name: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all("$dir/modules")?; std.sys.Fs.write_atomic(status_file(dir, name), std.bytes.of_str("${std.json.encode(p)}\n"))? } catch { _ => () }
+}
+
+/// Cuts the whole lines out of what was read.
+fn whole_lines(mut rx: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    while rx.view_of().find_index({ b => b == 10 }) is .Some(at) { out.push(std.text.from_utf8_lossy(rx.view_of()[..at]).trim()); rx.consume(at + 1) }
+    out.retain({ l => !l.is_empty() })
+    out
+}
+
+/// Starts the program of a module and gives it its settings.
+fn Module.start(m: Module, dir: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(std.sys.argv_command(m.argv(dir)), options) catch { _ => return .None }
+    child.write_all(std.bytes.of_str("{\"settings\":${m.settings.encode()}}\n")) catch { _ => () }
+    .Some(move child)
+}
+
+fn order_line(o: Order) -> str { "{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"data\":${if o.data.is_empty() { "null" } else { o.data }}}\n" }
+
+bundle Modules = { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+
 /// Keeps one module running and carries messages both ways.
-pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn work_module(m: Module, dir: str, orders: std.sync.Receiver<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Modules } {
     let pause: u64 = 0
     let mine: Map<str, bool> = Map.new()
+    let pulse = Pulse {}
+    defer pulse.keep(dir, m.name)
     while true {
         let until = std.sys.Clock.now() + pause * 1000000000
         while true {
@@ -102,23 +183,34 @@ pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports
             match move orders.recv_timeout(if until > now { until - now } else { 0 }) { .Ok(_) => (), .Err(.Closed) => return, .Err(.Timeout) => break }
         }
         pause = if pause == 0 { 2 } else { std.num.min(pause * 2, 300) }
-        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
-        let child = std.sys.spawn_io(std.sys.argv_command(m.argv(dir)), options) catch { _ => { std.sys.Stdio.eprintln("lava: module ${m.name}: can't run ${m.command[0]}"); continue } }
+        pulse.starts += 1
+        pulse.since = iso(wall())
+        let .Some(child) = m.start(dir) else {
+            let why = "lava: module ${m.name}: can't run ${m.command[0]}"
+            std.sys.Stdio.eprintln(why)
+            pulse.note(why)
+            pulse.keep(dir, m.name)
+            continue
+        }
+        pulse.running = true
+        pulse.pid = child.pid()
+        pulse.keep(dir, m.name)
         let began = std.sys.Clock.now()
+        let (kept, stale) = (began, false)
         let open = true
-        let rx = std.bytes.Bytes.new()
+        let (rx, ex) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         let asked: Map<str, (str, str, u64)> = Map.new()
-        child.write_all(std.bytes.of_str("{\"settings\":${m.settings.encode()}}\n")) catch { _ => open = false }
         while open {
             let n = child.read_stdout_within(mut rx, MODULE_WAIT) catch { _ => 0 }
+            let _ = child.read_stderr_within(mut ex, 0) catch { _ => 0 }
+            for line in whole_lines(mut ex) { std.sys.Stdio.eprintln(line); pulse.note(line); stale = true }
+            if ex.len() > LONGEST { ex.clear() }
             if n == 0 { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
             let rang = false
-            while rx.view_of().find_index({ b => b == 10 }) is .Some(at) {
-                let line = std.text.from_utf8_lossy(rx.view_of()[..at]).trim()
-                rx.consume(at + 1)
-                if line.is_empty() { continue }
+            for line in whole_lines(mut rx) {
                 let r = module_says(m.name, line)
-                if !r.module.is_empty() && !r.gone {
+                if !r.trouble.is_empty() { pulse.note("lava: ${r.trouble}"); stale = true }
+                if !r.module.is_empty() && !r.gone && r.entity != "device" {
                     mine.insert(r.entity.clone(), true)
                     // What follows an order within ten seconds is its doing.
                     if asked.lookup(r.entity) is .Some(a) { if std.sys.Clock.now() < a.2 + 10000000000 { r.context = a.0.clone(); r.user = a.1.clone() } }
@@ -128,14 +220,18 @@ pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports
                 rang = true
             }
             if rang { bell.wake() }
-            if rx.len() > LONGEST { std.sys.Stdio.eprintln("lava: module ${m.name}: a message is longer than 1 MB"); break }
+            if mine.len() != pulse.entities { pulse.entities = mine.len(); stale = true }
+            // The first words are kept soon, the others calmly.
+            let now = std.sys.Clock.now()
+            if stale && now > kept + (if now < began + 10000000000 { 1000000000 } else { LOG_PAUSE }) { pulse.keep(dir, m.name); kept = now; stale = false }
+            if rx.len() > LONGEST { let why = "lava: module ${m.name}: a message is longer than 1 MB"; std.sys.Stdio.eprintln(why); pulse.note(why); break }
             while open {
                 match move orders.try_recv() {
                     .Ok(o) => {
                         asked.insert(o.entity.clone(), (o.context.clone(), o.user.clone(), std.sys.Clock.now()))
-                        child.write_all(std.bytes.of_str("{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"data\":${if o.data.is_empty() { "null" } else { o.data }}}\n")) catch { _ => open = false }
+                        child.write_all(std.bytes.of_str(order_line(o))) catch { _ => open = false }
                     },
-                    .Err(.Closed) => { std.sys.IoChild.abort(move child); return },
+                    .Err(.Closed) => { std.sys.IoChild.abort(move child); pulse.running = false; return },
                     .Err(.Empty) => break,
                 }
             }
@@ -143,26 +239,95 @@ pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports
         std.sys.IoChild.abort(move child)
         // One that held a minute starts again at once.
         if std.sys.Clock.now() > began + 60000000000 { pause = 0 }
-        std.sys.Stdio.eprintln("lava: module ${m.name} stopped, and starts again${if pause == 0 { "" } else { " in $pause s" }}")
+        let why = "lava: module ${m.name} stopped, and starts again${if pause == 0 { "" } else { " in $pause s" }}"
+        std.sys.Stdio.eprintln(why)
+        pulse.note(why)
+        pulse.running = false
+        pulse.keep(dir, m.name)
         mine.for_each({ e, _ => hand_over(Report { entity: e.clone(), state: "unavailable", module: m.name.clone() }, orders, reports, bell) })
         bell.wake()
     }
 }
 
-/// Runs every module, each in a thread of its own, and hands each order to the one that owns the entity.
-pub fn work_modules(all: Vec<Module>, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let lines: Vec<std.sync.Channel<Order>> = []
-    for _ in all { lines.push(std.sync.Channel.new(64)) }
-    defer { for q in move lines { std.sync.Channel.release(move q) } }
+/// A module that runs. `print`: what it was started from. Closing `line` ends it.
+linear struct Running { name: str, print: str, line: std.sync.Channel<Order>, task: std.tasks.Task<(), std.tasks.NoError> }
+
+fn Running.end(move r: Running) needs { std.tasks.Tasks } {
+    let Running { line, task, .. } = move r
+    std.sync.Channel.close(line)
+    std.tasks.Task.join_ok(move task)
+    std.sync.Channel.release(move line)
+}
+
+linear struct Hired { module: Module, orders: std.sync.Receiver<Order> }
+
+fn be_hired(hires: std.sync.Channel<Hired>, taken: std.sync.Channel<bool>, dir: str, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Modules } {
+    let Hired { module, orders } = hires.recv() catch { _ => return }
+    defer std.sync.Receiver.release(move orders)
+    let _ = taken.try_send(true)
+    work_module(module, dir, orders, reports, bell)
+}
+
+/// Runs every module of DIR/modules.json, each in a thread of its own, and hands each order to the one that owns the entity.
+/// One that is added, changed or taken out is started, started anew or stopped; the others don't notice.
+pub fn work_modules(dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Modules, std.tasks.Tasks } {
+    let file = "$dir/modules.json"
+    let (seen, prints) = ("", "")
+    let all: Vec<Module> = []
+    let due: u64 = 0
+    // A new thread fetches what it works on here, then says so: the next one must not take it.
+    let hires: std.sync.Channel<Hired> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move hires) { move h => { let Hired { orders, .. } = move h; std.sync.Receiver.release(move orders) } }
+    let taken: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move taken)
     scope {
-        let tasks = Vec.new()
-        for i in 0..all.len() { tasks.push(fork { work_module(all[i], dir, lines[i], reports, bell) }) }
+        let running: Vec<Running> = []
         while true {
-            let o = orders.recv() catch { _ => break }
-            for i in 0..all.len() { if platform_of(all[i].name) == o.owner { let _ = lines[i].try_send(o.clone()) } }
+            let now = std.sys.Clock.now()
+            match move orders.recv_timeout(if due > now { due - now } else { 0 }) {
+                .Ok(o) => { for r in running { if platform_of(r.name) == o.owner { let _ = r.line.try_send(o.clone()) } }; continue },
+                .Err(.Closed) => break,
+                .Err(.Timeout) => (),
+            }
+            due = std.sys.Clock.now() + MODULE_LOOK
+            let mark = try { let s = std.sys.Fs.stat(file)?; "${s.inode}/${s.len}/${s.modified.ns}" } catch { _ => "none" }
+            if mark != seen {
+                seen = mark.clone()
+                // One that can't be read stops nothing: whoever writes it may not be done.
+                all = if mark == "none" { [] } else { read_modules(std.sys.Fs.read_text(file) ?? "?") catch { _ => { std.sys.Stdio.eprintln("lava: modules.json can't be read, the modules stay as they are"); continue } } }
+            }
+            let wanted = all.map { m => m.print(dir) }
+            let together = std.text.join(wanted, "\n")
+            if together == prints { continue }
+            prints = together
+            let left: Vec<Running> = []
+            for r in move running {
+                if wanted.contains(r.print) { left.push(move r); continue }
+                let name = r.name.clone()
+                Running.end(move r)
+                // Another version of it may never speak.
+                if all.any({ m => m.name == name }) { let _ = reports.send(Report { entity: "", state: "unavailable", module: name }); bell.wake() } else {
+                    let _ = std.sys.Fs.remove(status_file(dir, name)) ?? ()
+                    std.sys.Stdio.eprintln("lava: module $name is taken out")
+                    let _ = reports.send(Report { entity: "", state: "", module: name, gone: true })
+                    bell.wake()
+                }
+            }
+            running = move left
+            for i in 0..all.len() {
+                if running.any({ r => r.print == wanted[i] }) { continue }
+                let line: std.sync.Channel<Order> = std.sync.Channel.new(64)
+                let mouth = line.with_receiver { r => r.share() }
+                match move hires.send(Hired { module: all[i].clone(), orders: move mouth }) {
+                    .Ok(_) => (),
+                    .Err(.Full { item } | .Closed { item }) => { let Hired { orders, .. } = move item; std.sync.Receiver.release(move orders); std.sync.Channel.release(move line); continue },
+                }
+                let task = fork { be_hired(hires, taken, dir, reports, bell) }
+                let _ = taken.recv() ?? false
+                running.push(Running { name: all[i].name.clone(), print: wanted[i].clone(), line: move line, task: move task })
+            }
         }
-        for q in lines { std.sync.Channel.close(q) }
-        for t in move tasks { std.tasks.Task.join_ok(move t) }
+        for r in move running { Running.end(move r) }
     }
 }
 
@@ -173,7 +338,7 @@ test "what a module may say" {
     assert module_says("garden", "{\"entity\":\"sensor.rain\",\"state\":null}").state == "unknown"
     assert module_says("garden", "{\"event\":\"garden_rain\",\"data\":{\"mm\":3}}").state == "garden_rain"
     assert module_says("garden", "{\"notice\":\"dry\",\"message\":\"Water it\"}").state == "garden_dry"
-    for bad in ["no", "[]", "{}", "{\"entity\":\"light\"}", "{\"entity\":\"person.me\",\"state\":\"home\"}", "{\"entity\":\"automation.x\",\"state\":\"on\"}", "{\"entity\":\"light.Shed\",\"state\":\"on\"}", "{\"event\":\"state_changed\"}", "{\"notice\":\"A b\"}"] { assert !module_says("garden", bad).trouble.is_empty() }
+    for bad in ["no", "[]", "{}", "{\"entity\":\"light\"}", "{\"entity\":\"person.me\",\"state\":\"home\"}", "{\"entity\":\"automation.x\",\"state\":\"on\"}", "{\"entity\":\"light.Shed\",\"state\":\"on\"}", "{\"forget\":\"device\"}", "{\"forget\":\"event\"}", "{\"event\":\"state_changed\"}", "{\"notice\":\"A b\"}"] { assert !module_says("garden", bad).trouble.is_empty() }
 }
 
 test "modules.json" {

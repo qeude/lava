@@ -29,9 +29,16 @@ FROM build AS modules
 COPY ref/modules_test.py ref/
 COPY examples examples
 RUN python3 ref/modules_test.py && touch /passed
+FROM build AS kit
+COPY ref/kit_test.py ref/
+COPY tools/module.py tools/
+COPY examples examples
+COPY kit kit
+RUN (cd kit && blood test) && python3 ref/kit_test.py && touch /passed
 FROM scratch AS test
 COPY --from=unit /passed /unit
 COPY --from=modules /passed /modules
+COPY --from=kit /passed /kit
 
 FROM scratch AS files
 COPY --from=build /lava/build/lava /

@@ -24,6 +24,8 @@ It was written by following how these projects behave, and it carries some of th
 | [SoCo](https://github.com/SoCo/SoCo) | Sonos | MIT |
 | [freebox-api](https://github.com/hacf-fr/freebox-api) | the Freebox, and its public certificate | GPL-3.0 |
 | [matter.js](https://github.com/matter-js/matter.js) | Matter: the virtual devices of the tests, what they answer, and the list of makers in `page/makers.txt` | Apache-2.0 |
+| [python-wled](https://github.com/frenck/python-wled) | the example module for WLED | MIT |
+| [musl](https://musl.libc.org), [GCC's runtime library](https://gcc.gnu.org) | what the modules in Blood are linked with; they are fetched from Debian when a module is built | MIT; GPL-3.0 with the GCC Runtime Library Exception |
 | [Jinja](https://github.com/pallets/jinja) | templates | BSD-3-Clause |
 
 The licences above are those their repositories state. Names of products and companies belong to their owners.

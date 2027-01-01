@@ -24,8 +24,8 @@ pub struct Group { entity: str, members: Vec<str>, all: bool, icon: str = "" }
 pub struct Order { entity: str, service: str, data: str, context: str, user: str, owner: str = "" }
 
 /// What a device says of one of its entities. An empty context: it said so by itself.
-/// `module`: the module that says it, `name`: what it calls the entity, `gone`: the entity leaves.
-pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "", module: str = "", name: str = "", gone: bool = false }
+/// `module`: the module that says it, `name`: what it calls the entity, `device`: what it is a part of, `gone`: the entity leaves, or the whole module when none is named.
+pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "", module: str = "", name: str = "", device: str = "", gone: bool = false }
 
 /// The entities of the devices; each stays "unavailable" until its device answers.
 pub fn Home.equip(mut h: Home, gear: Gear) needs { std.sys.Clock, std.sys.Random } {

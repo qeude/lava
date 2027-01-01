@@ -1,0 +1,274 @@
+/// `lava module`: what an agent or a person needs to look after the modules of a house. Each answer is one JSON object on the standard output.
+/// A module is tried here as Lava would run it, and the house hears nothing of it.
+namespace lava
+
+/// module.json, beside the program of a module: how it is added to a house. `files`: what goes with it besides the files its command names.
+@derive(std.Json)
+pub struct Parcel { name: str, command: Vec<str>, settings: std.json.Value = std.json.Value.Null, files: Vec<str> = [] }
+
+/// What each kind of entity may be. Sensors, texts and the like say what they want.
+const STATES: [(str, str); 16] = [
+    ("alarm_control_panel", " disarmed armed_home armed_away armed_night armed_vacation armed_custom_bypass pending arming disarming triggered "),
+    ("binary_sensor", " on off "), ("switch", " on off "), ("light", " on off "), ("fan", " on off "), ("humidifier", " on off "), ("siren", " on off "), ("remote", " on off "), ("update", " on off "),
+    ("cover", " open opening closed closing "), ("valve", " open opening closed closing "),
+    ("climate", " off heat cool heat_cool auto dry fan_only "),
+    ("lock", " locked locking unlocked unlocking open opening jammed "),
+    ("media_player", " off on idle playing paused standby buffering "),
+    ("vacuum", " cleaning docked idle paused returning error "), ("lawn_mower", " mowing docked paused returning error "),
+]
+/// The attributes without which the interface can't show or command it.
+const NEEDS: [(str, str); 6] = [("light", "supported_color_modes"), ("climate", "hvac_modes"), ("select", "options"), ("number", "min max step"), ("water_heater", "operation_list"), ("event", "event_types")]
+/// The kinds of which `supported_features` says what the interface offers.
+const FEATURED: str = " cover fan media_player vacuum climate lock valve siren lawn_mower alarm_control_panel water_heater update "
+
+fn offers_it(attrs: Val, key: str, what: str) -> bool { as_list(attrs.member(key)).any({ x => x.show(time.TimeZone.utc()) == what }) }
+
+/// What Home Assistant would refuse in an entity, and what is only a pity.
+pub fn faults_of(entity: str, name: str, state: str, attrs: Val) -> (Vec<str>, Vec<str>) {
+    let (wrong, advice): (Vec<str>, Vec<str>) = ([], [])
+    let kind = domain_of(entity)
+    if name.is_empty() { advice.push("$entity has no name") }
+    if state == "unavailable" { return (wrong, advice) }
+    for s in STATES { if s.0 == kind && state != "unknown" && !s.1.contains(" $state ") { wrong.push("$entity is \"$state\", and a $kind is one of:${s.1}") } }
+    for n in NEEDS { if n.0 == kind { for a in n.1.split(" ") { if attrs.member(a) is .None { wrong.push("$entity needs the attribute $a") } } } }
+    if FEATURED.contains(" $kind ") && attrs.member("supported_features") is .None { advice.push("$entity has no supported_features: the interface offers few commands or none") }
+    if kind == "light" && attrs.member("color_mode") is .Some(.Text(m)) { if !offers_it(attrs, "supported_color_modes", m) { wrong.push("$entity has the color_mode $m, which is not in its supported_color_modes") } }
+    if kind == "light" && state == "on" && !(attrs.member("color_mode") is .Some(.Text(_))) { wrong.push("$entity is on and has no color_mode") }
+    if kind == "light" && attrs.member("brightness") is .Some(b) { if b.number() is .Some(n) { if n < 0.0 || n > 255.0 { wrong.push("$entity has a brightness out of 0 to 255") } } }
+    if kind == "select" && state != "unknown" && !offers_it(attrs, "options", state) { wrong.push("$entity is \"$state\", which is not in its options") }
+    if kind == "climate" && state != "unknown" && !offers_it(attrs, "hvac_modes", state) { wrong.push("$entity is \"$state\", which is not in its hvac_modes") }
+    if kind == "sensor" || kind == "number" {
+        let unit = word_at(attrs, "unit_of_measurement")
+        if (!unit.is_empty() || kind == "number") && state != "unknown" && parse_float(state) is .None { wrong.push("$entity is \"$state\", and what has a unit is a number") }
+        if !unit.is_empty() && kind == "sensor" && word_at(attrs, "state_class").is_empty() { advice.push("$entity has a unit and no state_class: it gets no statistics") }
+    }
+    (wrong, advice)
+}
+
+/// One entity as the trial sees it. `spoke`: when it last said something.
+struct Tried { entity: str, name: str = "", state: str = "unknown", device: str = "", attrs: Vec<Member> = [], spoke: u64 = 0 }
+
+fn json_list(all: Vec<str>) -> str { std.json.encode(all) }
+
+/// A figure of a program in kB: VmRSS, the memory it uses, or VmHWM, the most it has used.
+fn memory_of(pid: u32, what: str) -> u64 needs { std.sys.Fs } {
+    let all = std.text.split_once(std.sys.Fs.read_text("/proc/$pid/status") ?? "", "$what:") catch { _ => return 0 }
+    let line = std.text.split_once(all.after, "kB") catch { _ => return 0 }
+    std.num.parse_u64(line.before.trim()) ?? 0
+}
+
+/// Runs a module for `span` seconds as Lava would, gives it `orders` once it has spoken, and says all that came of it. True: nothing is wrong.
+fn try_module(m: Module, dir: str, span: u64, orders: Vec<Order>) -> (bool, str) needs { Modules } {
+    let (wrong, advice, log, more): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    let all: Vec<Tried> = []
+    let (devices, told): (Vec<str>, Vec<str>) = ([], [])
+    let done: Vec<str> = []
+    let began = std.sys.Clock.now()
+    let .Some(child) = m.start(dir) else { return (false, "{\"ok\":false,\"name\":${quote(m.name)},\"problems\":[${quote("can't run ${m.argv(dir)[0]}")}]}") }
+    let pid = child.pid()
+    let (rx, ex) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let peak: u64 = 0
+    let (first, next, given) = (0u64, 0u64, 0u64)
+    let ended = false
+    // Each order has the time it needs, after a second for the module to find its devices.
+    let limit = began + span * 1000000000
+    while std.sys.Clock.now() < limit {
+        let n = child.read_stdout_within(mut rx, 20000000) catch { _ => 0 }
+        let _ = child.read_stderr_within(mut ex, 0) catch { _ => 0 }
+        for l in whole_lines(mut ex) { if log.len() < 50 { log.push(l.clone()) } }
+        peak = std.num.max(peak, memory_of(pid, "VmHWM"))
+        let now = std.sys.Clock.now()
+        for line in whole_lines(mut rx) {
+            let r = module_says(m.name, line)
+            if first == 0 { first = now }
+            if !r.trouble.is_empty() { wrong.push("${r.trouble}: ${line[..line.floor_char_boundary(std.num.min(line.len(), 200))].clone()}"); continue }
+            if r.entity == "event" || r.entity == "notice" { more.push(line.clone()); continue }
+            if r.entity == "device" {
+                match devices.find_index({ x => x == r.state }) { .Some(i) => { told[i] = line.clone() }, .None => { devices.push(r.state.clone()); told.push(line.clone()) } }
+                continue
+            }
+            if r.gone { all.retain({ x => x.entity != r.entity }); continue }
+            let at = match all.find_index({ x => x.entity == r.entity }) { .Some(i) => i, .None => { all.push(Tried { entity: r.entity.clone() }); all.len() - 1 } }
+            if !r.name.is_empty() { all[at].name = r.name.clone() }
+            if !r.state.is_empty() { all[at].state = r.state.clone() }
+            if !r.device.is_empty() { all[at].device = r.device[m.name.len() + 1..].clone() }
+            for p in r.more { put(mut all[at].attrs, p.0, read_json(p.1)) }
+            all[at].spoke = now
+        }
+        if rx.len() > LONGEST { wrong.push("a message is longer than 1 MB"); break }
+        if ex.len() > LONGEST { ex.clear() }
+        // The order before this one has been answered, or had its five seconds.
+        if given > 0 {
+            let o = orders[next - 1].clone()
+            let answer = match all.find_index({ x => x.entity == o.entity }) { .Some(i) => if all[i].spoke > given { all[i].spoke - given } else { 0 }, .None => 0 }
+            if answer == 0 && domain_of(o.entity) != "button" && now < given + 5000000000 { continue }
+            if answer == 0 && domain_of(o.entity) == "button" && now < given + 500000000 { continue }
+            if answer == 0 && domain_of(o.entity) != "button" { wrong.push("${o.entity} said nothing in the 5 s after ${o.service}") }
+            let state = match all.find_index({ x => x.entity == o.entity }) { .Some(i) => all[i].state.clone(), .None => "" }
+            done.push("{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"state\":${quote(state)},\"after_ms\":${if answer == 0 { "null" } else { "${answer / 1000000}" }}}")
+            given = 0
+        }
+        if next < orders.len() && first > 0 && now > first + 500000000 {
+            let o = orders[next].clone()
+            next += 1
+            let .Some(i) = all.find_index({ x => x.entity == o.entity }) else { wrong.push("no order was given to ${o.entity}: the module has no such entity"); continue }
+            if all[i].state == "unavailable" { wrong.push("no order was given to ${o.entity}: it is unavailable"); continue }
+            given = std.sys.Clock.now()
+            child.write_all(std.bytes.of_str(order_line(o))) catch { _ => wrong.push("the module takes no orders") }
+            continue
+        }
+        if n == 0 { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { ended = true; break } }
+        // All is said when a device has answered and nothing came for two seconds.
+        let last: u64 = first
+        for x in all { last = std.num.max(last, x.spoke) }
+        if next == orders.len() && given == 0 && now > last + 2000000000 && all.any({ x => x.state != "unavailable" }) { break }
+    }
+    if given > 0 || next < orders.len() && first > 0 && !ended { wrong.push("there was no time for all the orders: give more with --seconds") }
+    let now_kb = memory_of(pid, "VmRSS")
+    if ended { wrong.push("the module ended by itself") } else {
+        child.close_stdin()
+        let gone: Option<std.sys.Exit> = child.wait_within(2000000000) catch { _ => .None }
+        if gone is .None { wrong.push("the module goes on when its standard input closes") }
+    }
+    let _ = child.read_stderr_within(mut ex, 0) catch { _ => 0 }
+    for l in whole_lines(mut ex) { if log.len() < 50 { log.push(l.clone()) } }
+    std.sys.IoChild.abort(move child)
+    if all.is_empty() { wrong.push("no entity came in $span s") } else if all.all({ x => x.state == "unavailable" }) { wrong.push("every entity is unavailable: no device answered") }
+    let shown: Vec<str> = []
+    for x in all {
+        let (w, a) = faults_of(x.entity, x.name, x.state, .Dict(x.attrs.clone()))
+        for s in w { wrong.push(s.clone()) }
+        for s in a { advice.push(s.clone()) }
+        if !x.device.is_empty() && !devices.contains(x.device) { wrong.push("${x.entity} is of the device ${x.device}, which the module did not describe") }
+        shown.push("{\"entity\":${quote(x.entity)},\"name\":${quote(x.name)},\"state\":${quote(x.state)},\"device\":${quote(x.device)},\"attributes\":${Val.Dict(x.attrs.clone()).json(time.TimeZone.utc())}}")
+    }
+    let ok = wrong.is_empty()
+    let out = "{\"ok\":$ok,\"name\":${quote(m.name)},\"problems\":${json_list(wrong)},\"advice\":${json_list(advice)},\"first_word_ms\":${if first == 0 { "null" } else { "${(first - began) / 1000000}" }},\"memory_kb\":$now_kb,\"memory_peak_kb\":$peak,\"devices\":[${std.text.join(told, ",")}],\"entities\":[${std.text.join(shown, ",")}],\"orders\":[${std.text.join(done, ",")}],\"events\":[${std.text.join(more, ",")}],\"log\":${json_list(log)}}"
+    (ok, out)
+}
+
+fn print_json(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("${std.json.format_pretty(s) ?? s}\n")) ?? () }
+fn not_done(why: str) -> u8 needs { std.sys.Stdio } { print_json("{\"ok\":false,\"problems\":[${quote(why)}]}"); 1 }
+
+/// A file of a module is beside its program, or below.
+fn in_folder(file: str) -> bool { !file.is_empty() && !file.starts_with("/") && !file.split("/").any({ x => x == ".." || x.is_empty() }) }
+
+fn keep_modules(dir: str, all: Vec<Module>) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.sys.Fs.write_durable("$dir/modules.json", std.bytes.of_str("${std.json.format_pretty(std.json.encode(all))?}\n"), .Stable)? }
+
+fn list_modules(dir: str, all: Vec<Module>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for m in all {
+        let p = std.json.decode<Pulse>(std.sys.Fs.read_text(status_file(dir, m.name)) ?? "{}") catch { _ => Pulse {} }
+        // After a power cut the file says what was: the program says what is.
+        let alive = p.running && (std.sys.Fs.exists("/proc/${p.pid}") ?? false)
+        // The names of the settings only: their values may be keys.
+        let names: Vec<str> = []
+        for k in as_members(.Some(from_json(m.settings))) { names.push(k.key.clone()) }
+        out.push("{\"name\":${quote(m.name)},\"running\":$alive,\"pid\":${if alive { "${p.pid}" } else { "null" }},\"since\":${if p.since.is_empty() { "null" } else { quote(p.since) }},\"starts\":${p.starts},\"entities\":${p.entities},\"memory_kb\":${if alive { memory_of(p.pid, "VmRSS") } else { 0 }},\"command\":${json_list(m.command)},\"settings\":${json_list(names)},\"log\":${json_list(p.log)}}")
+    }
+    "{\"ok\":true,\"modules\":[${std.text.join(out, ",")}]}"
+}
+
+const MODULE_USAGE: str = "usage: lava module DIR list\n       lava module DIR check NAME|FOLDER [--settings FILE|-] [--seconds N] [--order JSON]...\n       lava module DIR add FOLDER [--settings FILE|-] [--seconds N] [--force]\n       lava module DIR remove NAME"
+
+/// `lava module DIR ...`. 0: well; 1: something is wrong, and the answer says what; 2: it was not asked rightly.
+pub fn mind_modules(args: Vec<str>) -> u8 needs { Modules } {
+    if args.len() < 2 { std.sys.Stdio.eprintln(MODULE_USAGE); return 2 }
+    let dir = args[0].clone()
+    let verb = args[1].clone()
+    if !(std.sys.Fs.exists("$dir/home.json") ?? false) { return not_done("$dir is not the folder of a house: it has no home.json") }
+    let all: Vec<Module> = []
+    if std.sys.Fs.exists("$dir/modules.json") ?? false {
+        all = read_modules(std.sys.Fs.read_text("$dir/modules.json") ?? "?") catch { _ => return not_done("$dir/modules.json is not a list of modules in JSON") }
+    }
+    if verb == "list" && args.len() == 2 { print_json(list_modules(dir, all)); return 0 }
+    if args.len() < 3 { std.sys.Stdio.eprintln(MODULE_USAGE); return 2 }
+    let what = args[2].clone()
+    if verb == "remove" && args.len() == 3 {
+        if !all.any({ m => m.name == what }) { return not_done("there is no module $what") }
+        all.retain({ m => m.name != what })
+        try { keep_modules(dir, all)? } catch { _ => return not_done("can't write $dir/modules.json") }
+        print_json("{\"ok\":true,\"removed\":${quote(what)},\"left\":${quote("its files, if any, are still in $dir/modules/$what")}}")
+        return 0
+    }
+    if verb != "check" && verb != "add" { std.sys.Stdio.eprintln(MODULE_USAGE); return 2 }
+    let settings: Option<std.json.Value> = .None
+    let (span, force) = (10u64, false)
+    let orders: Vec<Order> = []
+    let i: u64 = 3
+    while i < args.len() {
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--force" => { force = true; i += 1; continue },
+            "--seconds" => span = std.num.clamp(std.num.parse_u64(value) ?? 0, 1, 600),
+            "--settings" => {
+                let text = if value == "-" { try { std.sys.Stdio.read_all_bytes(LONGEST)?.to_str()? } catch { _ => "" } } else { std.sys.Fs.read_text(value) ?? "" }
+                settings = .Some(std.json.Value.parse(text) catch { _ => return not_done("the settings are not JSON") })
+            },
+            "--order" => {
+                let v = std.json.Value.parse(value) catch { _ => return not_done("an order is not JSON: $value") }
+                if text_at(v, "entity").is_empty() || text_at(v, "service").is_empty() { return not_done("an order needs entity and service: $value") }
+                let data = match v.get_view("data") { .Some(d) => if d.is_object() { d.encode() } else { "{}" }, .None => "{}" }
+                orders.push(Order { entity: text_at(v, "entity"), service: text_at(v, "service"), data: with_member(data, "entity_id", quote(text_at(v, "entity"))), context: "", user: "" })
+            },
+            _ => { std.sys.Stdio.eprintln(MODULE_USAGE); return 2 },
+        }
+        i += 2
+    }
+    let known = all.find_index({ m => m.name == what })
+    let packed = std.sys.Fs.exists("$what/module.json") ?? false
+    if !packed && (verb == "add" || known is .None) { return not_done("$what is not the name of a module, nor a folder with a module.json") }
+    let files: Vec<str> = []
+    let m = Module { name: "", command: [] }
+    if packed {
+        let p = std.json.decode<Parcel>(std.sys.Fs.read_text("$what/module.json") ?? "") catch { _ => return not_done("$what/module.json can't be read: it needs name and command") }
+        if !proper_name(p.name) || p.command.is_empty() { return not_done("the name of a module is made of a-z, 0-9 and _, and its command is not empty") }
+        m = Module { name: p.name.clone(), command: p.command.clone(), settings: p.settings.clone() }
+        // A module that is already there keeps its settings.
+        if all.find_index({ x => x.name == p.name }) is .Some(k) { m.settings = all[k].settings.clone() }
+        for c in p.command { if c.starts_with("./") { files.push(c[2..].clone()) } }
+        for f in p.files { if !files.contains(f) { files.push(f.clone()) } }
+        for f in files {
+            if !in_folder(f) { return not_done("$f is not a file of the module's folder") }
+            if !(std.sys.Fs.exists("$what/$f") ?? false) { return not_done("$what/$f is not there: build the module first") }
+        }
+    } else if known is .Some(k) { m = all[k].clone() }
+    if settings is .Some(v) { m.settings = v.clone() }
+    // Until it is added, its files are in its own folder.
+    let tried = m.clone()
+    if packed {
+        let from = std.sys.Fs.resolve(what) catch { _ => return not_done("$what is not there") }
+        tried.command = m.command.map { c => if c.starts_with("./") { "$from/${c[2..]}" } else { c.clone() } }
+    }
+    let (ok, said) = try_module(tried, dir, span, orders)
+    if verb == "check" { print_json(said); return if ok { 0 } else { 1 } }
+    if !ok && !force { print_json("{\"ok\":false,\"problems\":[\"not added: the check below found something wrong; --force adds it all the same\"],\"check\":$said}"); return 1 }
+    try {
+        let place = "$dir/modules/${m.name}"
+        // All beside, then in their place: the old ones may be running. The programs come last, since a new one starts the module anew.
+        for f in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$place/$f")?)?
+            let _ = std.sys.Fs.copy_file("$what/$f", "$place/$f.new")?
+        }
+        for i in 0..files.len() { let to = "$place/${files[files.len() - 1 - i]}"; std.sys.Fs.rename("$to.new", to)? }
+        all.retain({ x => x.name != m.name })
+        all.push(m.clone())
+        keep_modules(dir, all)?
+    } catch { _ => return not_done("can't write in $dir") }
+    print_json("{\"ok\":true,\"added\":${quote(m.name)},\"next\":\"a Lava that runs takes it up within 2 s: see it with list\",\"check\":$said}")
+    0
+}
+
+test "what is wrong with an entity" {
+    let lamp = read_json("{\"supported_color_modes\":[\"brightness\"],\"color_mode\":\"brightness\",\"brightness\":40}")
+    assert faults_of("light.a", "A", "on", lamp).0.is_empty()
+    assert faults_of("light.a", "A", "on", read_json("{\"supported_color_modes\":[\"onoff\"],\"color_mode\":\"brightness\"}")).0.len() == 1
+    assert faults_of("light.a", "A", "lit", lamp).0.len() == 1
+    assert faults_of("light.a", "A", "on", read_json("{}")).0.len() == 2
+    assert faults_of("sensor.a", "A", "warm", read_json("{\"unit_of_measurement\":\"°C\"}")).0.len() == 1
+    assert faults_of("sensor.a", "A", "20.5", read_json("{\"unit_of_measurement\":\"°C\",\"state_class\":\"measurement\"}")) == ([], [])
+    assert faults_of("select.a", "A", "c", read_json("{\"options\":[\"a\",\"b\"]}")).0.len() == 1
+    assert faults_of("select.a", "A", "unavailable", read_json("{}")).0.is_empty()
+}
+
+test "the files of a module stay in its folder" { assert in_folder("desk.py") && in_folder("a/b") && !in_folder("../b") && !in_folder("/etc/passwd") && !in_folder("a//b") && !in_folder("") }
