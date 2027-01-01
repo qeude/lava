@@ -243,11 +243,11 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         },
         "frontend/get_icons" => s.result(id, "{\"resources\":${h.file("icons/${slug(text_at(v, "category"))}.json", "{}")}}"),
         "lovelace/config" => match text_at(v, "url_path") {
-            "" | "lovelace" => s.result(id, h.file("results/lovelace.config.lovelace.json", h.dashboard())),
+            "" | "lovelace" => s.result(id, board_for(h.file("results/lovelace.config.lovelace.json", h.dashboard()), user)),
             path => {
                 if path.contains("/") { return s.error(id, "config_not_found", "Unknown config specified: $path") }
                 let board = h.file("results/lovelace.config.$path.json", "")
-                if board.is_empty() { s.error(id, "config_not_found", "Unknown config specified: $path") } else { s.result(id, board) }
+                if board.is_empty() { s.error(id, "config_not_found", "Unknown config specified: $path") } else { s.result(id, board_for(board, user)) }
             },
         },
         "lovelace/config/save" => {
@@ -334,6 +334,35 @@ fn Home.kept(h: Home, prefix: str, v: std.json.Value) -> str { h.saved.data.look
 pub fn Home.file(h: Home, name: str, otherwise: str) -> str needs { std.sys.Fs } {
     if name.contains("..") { return otherwise.clone() }
     std.sys.Fs.read_text("${h.dir}/$name") catch { _ => std.sys.Fs.read_text("${h.release}/$name") catch { _ => otherwise.clone() } }
+}
+
+/// A dashboard as `user` may read it. Home Assistant only hides the tab of a screen kept for some people ("visible": [{"user": ID}]), and still sends
+/// the screen to everyone; here it is not sent to the others. Who administers gets it whole: saving it again must lose nothing.
+pub fn board_for(board: str, user: User) -> str {
+    if user.admin || !board.contains("\"visible\"") { return board.clone() }
+    let none = "{\"views\":[]}"
+    let all = std.json.Value.parse(board) catch { _ => return none }
+    let .Object { keys, values, .. } = all else { return none }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let value = values[i].encode()
+        if keys[i] == "views" {
+            let .List { items } = values[i] else { return none }
+            let kept: Vec<str> = []
+            for j in 0..items.len() { if may_see(items[j], user) { kept.push(items[j].encode()) } }
+            value = "[${std.text.join(kept, ",")}]"
+        }
+        out.push("${quote(keys[i])}:$value")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// `visible: false` is no lock: it is a screen that only links lead to.
+fn may_see(view: std.json.Value, user: User) -> bool {
+    match view.get_view("visible") {
+        .Some(.List { items }) => { for i in 0..items.len() { if text_at(items[i], "user") == user.id { return true } }; false },
+        _ => true,
+    }
 }
 
 /// Two lists in JSON made one; the first is already written.

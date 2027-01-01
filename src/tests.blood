@@ -133,3 +133,13 @@ test "numbers and times no device should send" {
 test "the last of two equal keys wins" {
     assert equals(read_json("{\"a\":1,\"b\":2,\"a\":3}"), .Dict([Member { key: "a", value: .Int(3) }, Member { key: "b", value: .Int(2) }]))
 }
+
+fn someone(id: str, admin: bool) -> User { User { id: id.clone(), name: "", username: "", salt: "", hash: "", rounds: 1, admin } }
+
+test "a screen kept for some people is not sent to the others" {
+    let board = "{\"title\":\"T\",\"views\":[{\"path\":\"all\"},{\"path\":\"link\",\"visible\":false},{\"path\":\"mine\",\"visible\":[{\"user\":\"a\"},{\"user\":\"b\"}],\"cards\":[{\"url\":\"https://x/\"}]},{\"path\":\"none\",\"visible\":[]}]}"
+    assert board_for(board, someone("c", true)) == board
+    assert board_for(board, someone("c", false)) == "{\"title\":\"T\",\"views\":[{\"path\":\"all\"},{\"path\":\"link\",\"visible\":false}]}"
+    assert board_for(board, someone("b", false)) == "{\"title\":\"T\",\"views\":[{\"path\":\"all\"},{\"path\":\"link\",\"visible\":false},{\"path\":\"mine\",\"visible\":[{\"user\":\"a\"},{\"user\":\"b\"}],\"cards\":[{\"url\":\"https://x/\"}]}]}"
+    assert board_for("{\"visible\"", someone("c", false)) == "{\"views\":[]}"
+}
