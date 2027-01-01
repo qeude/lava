@@ -45,7 +45,7 @@ pub struct Place { name: str, latitude: f64, longitude: f64, elevation: i64, rad
 @derive(std.Json)
 pub struct Saved { instance: str, users: Vec<User>, refresh: Vec<Refresh>, phones: Vec<Phone>, entities: Vec<Entity>, data: Map<str, str>, off: Vec<str> = [], names: Map<str, str> = Map.new(), matter: Settlers = Settlers {} }
 
-pub struct Access { user: str, refresh: str, until: u64 }
+pub struct Access { user: str, refresh: str, until: u64, made: u64 = 0 }
 /// `from`: an address, or "@" and a user name.
 pub struct Wrong { from: str, count: u64, until: u64 }
 pub struct Flow { client: str, redirect: str, challenge: str, until: u64 }

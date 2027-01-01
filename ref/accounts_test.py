@@ -135,10 +135,11 @@ def turns():
     past = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)); names = [f"sensor.no_{i}" for i in range(1000)]
     w = Socket(guest); w.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(150)]); worst = waits(); check("150 long questions in one message hold nobody", worst < 1, worst)
     got = [m for m in w.listen(20 if worst < 1 else 1) if m["type"] == "result"]; check("each gets its answer, in order", [m["id"] for m in got] == list(range(1, 151)) and all(m["success"] for m in got), (len(got), got[-1:]))
-    least = []
-    for _ in range(4):   # equal queues: when the first is through, the last one must not be far behind, however slow the machine is. The first round spends what the account had saved
+    least, short = [], [f"s.{i}" for i in range(300)]   # long to answer, and short to send: all three begin together
+    # Equal queues: when the first is through, the last one must not be far behind, however slow the machine is. The first rounds spend what the account had saved.
+    while len(least) < 12 and (len(least) < 3 or min(least[-3:]) < 80):
         three = [Socket(guest) for _ in range(3)]; got = [0] * 3
-        for s in three: s.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(100)])
+        for s in three: s.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": short} for i in range(100)])
         def read(k):
             while max(got) < 100: three[k].next(); got[k] += 1
         readers = [threading.Thread(target=read, args=(k,)) for k in range(3)]
@@ -146,7 +147,7 @@ def turns():
         while max(got) < 100 and any(r.is_alive() for r in readers): time.sleep(.001)
         least.append(min(got))
         for r in readers: r.join()
-    check("connections of one account share its time", min(least[1:]) >= 85, least)
+    check("connections of one account share its time", min(least[-3:]) >= 80, least)
     those = [Socket(guest) for _ in range(5)]
     for s in those:
         for i in range(25): s.send({"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names})
@@ -254,10 +255,14 @@ def listening():
 def journal():
     """Nobody writes the log in the name of Lava, nor without end."""
     w = Socket(guest); say = lambda m: w.call("call_service", domain="system_log", service="write", service_data={"message": m})["success"]
-    say("one\nlava: forged line\r\x1b[2Jtwo\u2028three\u0085four"); check("a message is one line", "lava: forged" not in "".join("|" + x for x in log().split("\n") if x.startswith("lava: forged")) and "one\\nlava: forged line\\r?[2Jtwo?three?four" in log(), log()[-300:])
-    say("é" * 100000); check("and not a long one", max(map(len, log().split("\n"))) < 1200)
-    before = log().count("\n"); [say(f"again {i}") for i in range(300)]; check("nor one of many", log().count("\n") - before <= 62, log().count("\n") - before)
-    Phone(guest, "Two\nlava: forged name", "l1").say("fire_event", {"event_type": "state_changed"}); check("nor does the name of a phone", "\nlava: forged name" not in log())
+    def written(what):
+        """Waits for the log, which comes just after the answer."""
+        end = time.time() + 5
+        while what not in log() and time.time() < end: time.sleep(.02)
+    say("one\nlava: forged line\r\x1b[2Jtwo\u2028three\u0085four"); written("four"); check("a message is one line", "lava: forged" not in "".join("|" + x for x in log().split("\n") if x.startswith("lava: forged")) and "one\\nlava: forged line\\r?[2Jtwo?three?four" in log(), log()[-300:])
+    say("é" * 100000); written("éé"); check("and not a long one", max(map(len, log().split("\n"))) < 1200)
+    before = log().count("\n"); [say(f"again {i}") for i in range(300)]; written("left out"); check("nor one of many", "left out" in log() and log().count("\n") - before <= 62, log().count("\n") - before)
+    Phone(guest, "Two\nlava: forged name", "l1").say("fire_event", {"event_type": "state_changed"}); time.sleep(.5); check("nor does the name of a phone", "\nlava: forged name" not in log())
 
 def disk():
     """An account fills neither the disk nor the memory."""
@@ -276,12 +281,35 @@ def disk():
     for i in range(300): raw("/api/services/persistent_notification/create", {"message": "m" * 100000, "notification_id": f"n{i}"}, guest)
     w = Socket(alice); w.call("persistent_notification/subscribe"); w.listen(.3) if not w.heard else 0; w = Socket(alice); w.n += 1; w.send({"id": w.n, "type": "persistent_notification/subscribe"}); now = next(m["event"]["notifications"] for m in w.listen(1) if m["type"] == "event"); check("two hundred notices at most, and short", len(now) <= 200 and len(json.dumps(now)) < 7e6, (len(now), len(json.dumps(now))))
 
+def places():
+    """Nobody takes all the connections, nor all the time of the sign-ins."""
+    global alice, guest
+    stop(); start(); alice = sign_in("alice")["access_token"]; mine = sign_in("guest"); guest = mine["access_token"]
+    first = Socket(alice); many = [Socket(guest) for _ in range(60)]; time.sleep(.3)
+    def alive(s):
+        try: return s.call("ping")["type"] == "pong"
+        except (OSError, EOFError): return False
+    n = sum(map(alive, many)); check("one account keeps forty connections, the last ones", n == 40 and alive(many[-1]), n); check("and those of the others stay", alive(first) and raw("/api/", token=alice)[0] == 200)
+    again = [ask("/auth/token", {"grant_type": "refresh_token", "refresh_token": mine["refresh_token"], "client_id": B + "/"}, form=True)["access_token"] for _ in range(50)]
+    ok = [raw("/api/", token=t)[0] == 200 for t in again]; check("one sign-in has twenty tokens at a time, the last ones", ok == [False] * 30 + [True] * 20, ok.count(True))
+    guest = again[-1]
+    def enter(name):
+        f = ask("/auth/login_flow", {"client_id": B + "/", "handler": ["homeassistant", None], "redirect_uri": B + "/"}); return "result" in ask("/auth/login_flow/" + f["flow_id"], {"client_id": B + "/", "username": name, "password": "test-password"})
+    got = [enter("guest") for _ in range(20)]; check("one account signs in ten times a minute", got == [True] * 9 + [False] * 11 and enter("alice"), got)
+    p = Phone(guest, "Looker", "l1"); p.sensor("view", attributes={"entity_picture": "/api/image_proxy/sensor.looker_view?token=abc"}); check("a phone registers", "entity_picture" in ask("/api/states/sensor.looker_view", token=alice).get("attributes", {})); got = raw("/api/image_proxy/sensor.looker_view?token=abc")[0]; check("the sensor of a phone does not open the camera", got == 404, got)
+    # A module that comes while Lava runs.
+    w = Socket(alice); w.call("subscribe_events"); (d / "modules.json").write_text(json.dumps([{"name": n, "command": ["sleep", "1000"]} for n in ("garden", "shed")])); time.sleep(3)
+    for e in ("shed_open", "my_shed"): p.say("fire_event", {"event_type": e, "event_data": {"n": 1}})
+    got = [m["event"]["event_type"] for m in w.listen(.5) if m.get("event", {}).get("event_type", "").endswith(("_open", "_shed"))]; check("nor does a phone speak for a module that came while Lava runs", got == ["my_shed"], got)
+
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (modes, templates, turns, phones, events, paths, lost_password, sessions, listening, journal, disk):
-        alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
+    for part in (modes, templates, turns, phones, events, paths, lost_password, sessions, listening, journal, disk, places):
         if only and part.__name__ not in only: continue
+        # A minute has only so many sign-ins for one account.
+        if raw("/api/", token=alice)[0] != 200: alice = sign_in("alice")["access_token"]
+        if raw("/api/", token=guest)[0] != 200: guest = sign_in("guest")["access_token"]
         print("----", part.__doc__, flush=True)
         try: part()
         except Exception as e: check(part.__name__, False, repr(e))

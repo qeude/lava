@@ -45,8 +45,8 @@ The app and the interface speak to Home Assistant by a protocol, with the same n
 | What | How |
 |---|---|
 | Passwords | kept as a slow hash only |
-| Sign-in | a minute of rest after 5 wrong passwords from one address, or 10 for one name. Addresses that never signed in share 30 checks each minute. An address that signed in to an account is held up only by its own mistakes |
-| Places | 256 connections, 64 for one address and 192 for a proxy. When all are taken, the address that holds the most without having signed in loses its quietest one |
+| Sign-in | a minute of rest after 5 wrong passwords from one address, or 10 for one name. Addresses that never signed in share 30 checks each minute. An address that signed in to an account is held up only by its own mistakes. One account signs in 10 times a minute at most |
+| Places | 256 connections, 64 for one address and 192 for a proxy. When all are taken, the address that holds the most without having signed in loses its quietest one. One account keeps 40 open connections of the interface or the app, and 20 tokens for each sign-in: the oldest go |
 | Covers of a Sonos speaker | fetched from the speaker or from the internet, never from another address of the house, and kept only if they are JPEG, PNG, GIF or WebP |
 | Keys of the devices | in the folder of the house, never in the log, and given to other programs on their standard input |
 | Secure connections to the outside | made by `openssl` and `curl`, since Blood's own code for this has not been audited |
