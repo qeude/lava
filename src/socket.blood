@@ -322,7 +322,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         "recorder/info" => s.result(id, "{\"backlog\":${h.lines.len()},\"db_in_default_location\":true,\"max_backlog\":65000,\"migration_in_progress\":false,\"migration_is_live\":false,\"recording\":${h.recording},\"thread_running\":${h.recording}}"),
         _ => {
             // Answers that never change here: release/results/<command>.json.
-            let fixed = h.file("results/${kind.replace("/", ".")}.json", "")
+            let fixed = if is_board(kind) { "" } else { h.file("results/${kind.replace("/", ".")}.json", "") }
             if fixed.is_empty() || kind.contains("..") { s.error(id, "unknown_command", "Unknown command.") } else { s.result(id, fixed) }
         },
     }
@@ -336,10 +336,13 @@ pub fn Home.file(h: Home, name: str, otherwise: str) -> str needs { std.sys.Fs }
     std.sys.Fs.read_text("${h.dir}/$name") catch { _ => std.sys.Fs.read_text("${h.release}/$name") catch { _ => otherwise.clone() } }
 }
 
+/// A command that would name the file of a dashboard: only lovelace/config gives one, as its user may read it.
+pub fn is_board(kind: str) -> bool { kind.replace("/", ".").starts_with("lovelace.config.") }
+
 /// A dashboard as `user` may read it. Home Assistant only hides the tab of a screen kept for some people ("visible": [{"user": ID}]), and still sends
 /// the screen to everyone; here it is not sent to the others. Who administers gets it whole: saving it again must lose nothing.
 pub fn board_for(board: str, user: User) -> str {
-    if user.admin || !board.contains("\"visible\"") { return board.clone() }
+    if user.admin { return board.clone() }
     let none = "{\"views\":[]}"
     let all = std.json.Value.parse(board) catch { _ => return none }
     let .Object { keys, values, .. } = all else { return none }

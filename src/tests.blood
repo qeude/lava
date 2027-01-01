@@ -141,5 +141,6 @@ test "a screen kept for some people is not sent to the others" {
     assert board_for(board, someone("c", true)) == board
     assert board_for(board, someone("c", false)) == "{\"title\":\"T\",\"views\":[{\"path\":\"all\"},{\"path\":\"link\",\"visible\":false}]}"
     assert board_for(board, someone("b", false)) == "{\"title\":\"T\",\"views\":[{\"path\":\"all\"},{\"path\":\"link\",\"visible\":false},{\"path\":\"mine\",\"visible\":[{\"user\":\"a\"},{\"user\":\"b\"}],\"cards\":[{\"url\":\"https://x/\"}]}]}"
+    assert is_board("lovelace.config.lovelace") && is_board("lovelace/config/lovelace") && !is_board("lovelace/info")
     assert board_for("{\"visible\"", someone("c", false)) == "{\"views\":[]}"
 }
