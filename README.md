@@ -1,4 +1,4 @@
-<img src="page/icon/icon-192.png" width="96" alt="">
+<img src="page/icon/icon.svg" width="96" alt="">
 
 # Lava
 
