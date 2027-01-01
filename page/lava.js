@@ -64,9 +64,9 @@ act('#edit', () => location.assign(location.pathname + '?edit=1'));
 act('#app', () => hass().auth.external.fireMessage({ type: 'config_screen/show' }));
 act('#out', () => tell(root(), 'hass-logout'));
 
-// The interface ends the title of each page with its own name.
-const named = () => { const t = document.title.replace(/Home Assistant$/, 'Lava'); if (t !== document.title) document.title = t; };
-new MutationObserver(named).observe(document.querySelector('title'), { childList: true });
+// The interface gives each page its own title: the tab says Lava, whatever the page.
+const named = () => { if (document.title !== 'Lava') document.title = 'Lava'; };
+new MutationObserver(named).observe(document.querySelector('title'), { childList: true }); named();
 
 // A page shown in a screen (an iframe card) can ask for the appearance chosen here, to follow it: it posts { type: 'lava-look' } to its parent,
 // and gets { type: 'lava-look', dark } now and at each change.
