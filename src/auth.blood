@@ -149,6 +149,14 @@ fn Refresh.told(r: Refresh, current: str) -> str {
 
 /// An address as it is written; one that came as a number is made readable.
 fn written_address(s: str) -> str {
+    // Of IPv6, the first half: see `caller`.
+    if s.ends_with("/64") {
+        let hi = std.num.parse_u64(s[..s.len() - 3]) catch { _ => return cut(s, 64) }
+        let b: Vec<u8> = []
+        for i in 0..8u64 { b.push((hi >> (56 - 8 * i) & 255).to_u8()) }
+        let h = std.enc.hex_str(b)
+        return "${h[..4]}:${h[4..8]}:${h[8..12]}:${h[12..]}::/64"
+    }
     let n = std.num.parse_u64(s) catch { _ => return cut(s, 64) }
     "${n >> 24 & 255}.${n >> 16 & 255}.${n >> 8 & 255}.${n & 255}"
 }
