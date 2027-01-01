@@ -85,7 +85,7 @@ jobs:
         run: |
           D=out/lava-$VERSION-linux-$ARCH; mkdir -p "$D"
           docker build --target files --build-arg VERSION="$VERSION" -o "$D" .
-          cp -r LICENSE NOTICE.md README.md docs examples web release "$D/"
+          cp -r LICENSE NOTICE.md README.md CONTRIBUTING.md PARITY.md SECURITY.md docs examples web release "$D/"
           mkdir "$D/deploy" && cp deploy/lava.service "$D/deploy/"
           tar --owner=0 --group=0 -C out -czf "lava-$VERSION-linux-$ARCH.tar.gz" "lava-$VERSION-linux-$ARCH"; rm -rf out
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

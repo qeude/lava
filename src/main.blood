@@ -488,6 +488,8 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         for c in std.mem.take(mut server.home.commands) {
             if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${c.service} ${c.entity}"); continue }
             let o = Order { entity: c.entity.clone(), service: c.service.clone(), data: c.data.json(server.home.zone), context: c.context.clone(), user: c.user.clone() }
+            if server.home.entity(o.entity) is .Some(e) { o.owner = e.platform.clone() }
+            if from_module(o.owner) { let _ = orders[12].try_send(o); continue }
             // The Matter thread knows its entities by their unique ids, since they may come and go.
             let unique = server.home.matter_id(o.entity)
             if !unique.is_empty() { o.entity = unique; let _ = orders[10].try_send(o); continue }
@@ -539,7 +541,8 @@ fn new_house(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if !among(language, ["en", "fr"]) { std.sys.Stdio.eprintln("lava: the language is en or fr"); return 2 }
     try {
         if std.sys.Fs.exists(file)? { std.sys.Stdio.eprintln("lava: $file is already there, nothing was changed"); return 1 }
-        std.sys.Fs.make_dir_all(args[0])?
+        // 0700: it will hold keys, whatever the umask.
+        if !std.sys.Fs.exists(args[0])? { std.sys.Fs.create_dir_mode(args[0], 448)? }
         std.sys.Fs.write_durable(file, std.bytes.of_str("${std.json.format_pretty(std.json.encode(Settings { version: FOLLOWED.clone(), time_zone: zone, place, language }))?}\n"), .Stable)?
         0
     } catch { _ => { std.sys.Stdio.eprintln("lava: can't write $file"); 1 } }

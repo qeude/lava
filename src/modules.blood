@@ -132,7 +132,6 @@ pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports
             while open {
                 match move orders.try_recv() {
                     .Ok(o) => {
-                        if mine.lookup(o.entity) is .None { continue }
                         asked.insert(o.entity.clone(), (o.context.clone(), o.user.clone(), std.sys.Clock.now()))
                         child.write_all(std.bytes.of_str("{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"data\":${if o.data.is_empty() { "null" } else { o.data }}}\n")) catch { _ => open = false }
                     },
@@ -150,7 +149,7 @@ pub fn work_module(m: Module, dir: str, orders: std.sync.Channel<Order>, reports
     }
 }
 
-/// Runs every module, each in a thread of its own, and hands the orders on to all: each takes what is for it.
+/// Runs every module, each in a thread of its own, and hands each order to the one that owns the entity.
 pub fn work_modules(all: Vec<Module>, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let lines: Vec<std.sync.Channel<Order>> = []
     for _ in all { lines.push(std.sync.Channel.new(64)) }
@@ -160,7 +159,7 @@ pub fn work_modules(all: Vec<Module>, dir: str, orders: std.sync.Channel<Order>,
         for i in 0..all.len() { tasks.push(fork { work_module(all[i], dir, lines[i], reports, bell) }) }
         while true {
             let o = orders.recv() catch { _ => break }
-            for q in lines { let _ = q.try_send(o.clone()) }
+            for i in 0..all.len() { if platform_of(all[i].name) == o.owner { let _ = lines[i].try_send(o.clone()) } }
         }
         for q in lines { std.sync.Channel.close(q) }
         for t in move tasks { std.tasks.Task.join_ok(move t) }
