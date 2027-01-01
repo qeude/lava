@@ -131,6 +131,11 @@ try:
     except (OSError, http.client.HTTPException) as e: got = repr(e)
     check("four addresses that take every place keep nobody out", got == 200, got)
     for s in idle: s.close()
+    time.sleep(.5); idle = [socket.create_connection((HERE, WEB), timeout=5, source_address=(PROXY, 0)) for _ in range(192)]; time.sleep(.5)
+    try: got = ask("/auth/providers", source=PROXY)[0]
+    except (OSError, http.client.HTTPException) as e: got = repr(e)
+    check("one that holds the places of a proxy does not keep out the others behind it", got == 200, got)
+    for s in idle: s.close()
     check("the server still stands", server.poll() is None and until(lambda: ask("/auth/providers")[0] == 200))
 finally:
     server.terminate(); server.wait()
