@@ -3,6 +3,9 @@
 !package.lock
 !src
 !ref/modules_test.py
+!ref/accounts_test.py
+!ref/backup_test.py
+!page/backup.sh
 !ref/kit_test.py
 !kit
 !tools/module.py
