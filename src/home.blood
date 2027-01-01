@@ -4,9 +4,10 @@ namespace lava
 @derive(std.Json)
 pub struct User { id: str, name: str, username: str, salt: str, hash: str, rounds: u64, admin: bool = true, picture: str = "", unseen: bool = false }
 
-/// `id` and `key`: the access tokens Home Assistant signed for it are still good. A token meant to last has no `token` of its own.
+/// What one sign-in left. `key`: the access tokens Home Assistant signed for it are still good. A token meant to last has no `token` of its own, and `name` or `client` says whose it is.
+/// `created`, `used`: ns since 1970, 0 when it was before they were kept. `until`: when it ends if nobody uses it, 0 for never.
 @derive(std.Json)
-pub struct Refresh { token: str, client: str, user: str, id: str = "", key: str = "" }
+pub struct Refresh { token: str, client: str, user: str, id: str = "", key: str = "", name: str = "", created: i64 = 0, used: i64 = 0, from: str = "", until: i64 = 0 }
 
 @derive(std.Json)
 pub struct Sensor { unique: str, entity: str, off: bool = false }
@@ -101,7 +102,7 @@ pub struct Home {
     checked: u64 = 0, checking: u64 = 0,  // the passwords checked for strangers in the minute that began at `checking`
     friends: Vec<(str, str)> = [],        // the addresses that signed in, with the user they signed in
     proxies: Vec<u32> = [],               // the addresses whose X-Forwarded-For is believed
-    revoked: Vec<str> = [],     // refresh tokens whose connections must close
+    revoked: Vec<str> = [],     // the ids of the refresh tokens whose connections must close
     recipes: Vec<Recipe> = [],          // automations and scripts
     doing: Vec<Doing> = [],             // their runs
     happenings: Vec<Happening> = [], count: u64 = 0, minute: i64 = 0,
@@ -114,14 +115,14 @@ pub struct Home {
     weather: str = "", outlooks: Vec<Outlook> = [], weather_due: i64 = 0, weather_hour: i64 = 0,
     readings: Vec<Reading> = [], reading_due: Map<str, i64> = Map.new(), browse_due: i64 = 0,
     sky_due: i64 = 0,                   // when to look at the sun again
-    matter: bool = false,               // there is a Matter server
     modules: Vec<str> = [],             // their names
+    matter: bool = false,               // there is a Matter server
     complaints: Vec<str> = [],          // what the log must say
     purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
-    // The history: what is not written yet, and how far its upkeep got.
     speaking: str = "",                 // the owner of the phone that is being listened to
     pages: Map<str, Pages> = Map.new(),   // what each account may still have written in the history
     voices: Map<str, Voice> = Map.new(),  // what each account had the log say lately
+    // The history: what is not written yet, and how far its upkeep got.
     recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0, muffled: u64 = 0,
     origins: Vec<Line> = [],            // the first line of each recent context
     dirty: u64,     // when unsaved changes appeared, 0 when there are none
@@ -185,7 +186,6 @@ pub fn slug(name: str) -> str {
     if out.is_empty() { "unknown" } else { out }
 }
 
-/// A JSON object from names and values already in JSON.
 /// The first `most` bytes of `s` at most, without cutting a letter.
 pub fn cut(s: str, most: u64) -> str {
     if s.len() <= most { return s.clone() }
@@ -213,6 +213,7 @@ pub fn one_line(s: str) -> str {
     out
 }
 
+/// A JSON object from names and values already in JSON.
 pub fn object(attrs: Map<str, str>) -> str {
     let out: str = "{"
     attrs.for_each({ k, v =>
@@ -284,9 +285,9 @@ pub fn Home.add(mut h: Home, id: str, name: str, platform: str, device: str, sta
         attrs.for_each({ k, v => if h.saved.entities[i].attrs.lookup(k) is .None { h.saved.entities[i].attrs.insert(k.clone(), v.clone()) } })
         return
     }
-    let now = wall()
     // One that is already there stays, whatever its name: this is for those that come.
     if !looks_like_entity(id) { h.complain(id, "is not the id of an entity: it is made of a-z, 0-9 and _, as in light.desk"); return }
+    let now = wall()
     h.index.insert(id.clone(), h.saved.entities.len())
     let e = Entity { id: id.clone(), name: name.clone(), platform: platform.clone(), device: device.clone(), state: state.clone(), attrs, changed: now, updated: now, context: context_id(), by: "" }
     let full = full_state(e)

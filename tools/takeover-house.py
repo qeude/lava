@@ -1,7 +1,7 @@
 # Reads the real Home Assistant's house (never writes) and prints a tar of what Lava keeps in its data folder: home.json, state.json (who may sign in and with what,
 # the phones, the last state of every entity), bridge.json (Apple Home's pairings), image/ (the persons' pictures), the automations, and in ha/ what tools/registry.py needs.
 # It holds every key of the house: keep it at mode 600.   ssh HOST 'sudo python3 - CONFIG' < tools/takeover-house.py | tar -C DIR -x
-import base64,io,json,os,sqlite3,sys,tarfile
+import base64,datetime,io,json,os,sqlite3,sys,tarfile
 C=sys.argv[1].rstrip('/')+'/'; S=C+'.storage/'; whole=lambda n:json.load(open(S+n)); read=lambda n:whole(n)['data']
 out=tarfile.open(fileobj=sys.stdout.buffer,mode='w|')
 def put(name,x):
@@ -15,11 +15,12 @@ for p in persons:
     assert u['is_active'] and not u['local_only'] and hashes[name].startswith('$2') and len(hashes[name])==60
     r=next((e for e in ents if e['platform']=='person' and e['unique_id']==p['id']),{})
     users.append({'id':u['id'],'name':p['name'],'username':name,'salt':'','hash':hashes[name],'rounds':0,'admin':u['is_owner'] or 'system-admin' in u['group_ids'],'picture':p.get('picture') or '','unseen':bool(r.get('disabled_by'))})
-ours={u['id'] for u in users}; refresh=[]
+ours={u['id'] for u in users}; refresh=[]; moment=lambda s:int(datetime.datetime.fromisoformat(s).timestamp()*1e9) if s else 0
 for t in auth['refresh_tokens']:
     if t['user_id'] not in ours: continue
     lasting=t['token_type']=='long_lived_access_token'
-    refresh.append({'token':'' if lasting else t['token'],'client':t['client_id'] or t['client_name'] or '','user':t['user_id'],'id':t['id'],'key':t['jwt_key']})
+    refresh.append({'token':'' if lasting else t['token'],'client':t['client_id'] or t['client_name'] or '','user':t['user_id'],'id':t['id'],'key':t['jwt_key'],
+      'name':t.get('client_name') or '','created':moment(t.get('created_at')),'used':moment(t.get('last_used_at')),'from':t.get('last_used_ip') or '','until':0 if lasting else int((t.get('expire_at') or 0)*1e9)})
 order=[t for p in persons for t in p['device_trackers']]; phones=[]
 for x in entries:
     if x['domain']!='mobile_app' or x['disabled_by']: continue

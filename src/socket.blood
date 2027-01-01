@@ -24,8 +24,8 @@ const MOST_WEIGHT: u64 = 2097152
 /// The commands one message may hold. The interface sends a few dozens.
 const MOST_COMMANDS: u64 = 1000
 
-/// The signed-in side of a connection.
-pub struct Session { user: Option<User> = .None, refresh: str = "", fd: i32, subs: Vec<Sub> = [], tickets: Vec<(str, u64)> = [], out: Vec<str> = [], close: bool = false, behind: bool = false }
+/// The signed-in side of a connection. `refresh`: the id of what it signed in with. `from`: where it is.
+pub struct Session { user: Option<User> = .None, refresh: str = "", from: str = "", fd: i32, subs: Vec<Sub> = [], tickets: Vec<(str, u64)> = [], out: Vec<str> = [], close: bool = false, behind: bool = false }
 
 fn Session.result(mut s: Session, id: u64, body: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":true,\"result\":$body}") }
 fn Session.error(mut s: Session, id: u64, code: str, message: str) { s.out.push("{\"id\":$id,\"type\":\"result\",\"success\":false,\"error\":{\"code\":${quote(code)},\"message\":${quote(message)}}}") }
@@ -118,7 +118,7 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
     let kind = text_at(v, "type")
     let .Some(user) = s.user.clone() else {
         let found: Option<User> = .None
-        if kind == "auth" { if h.holder(text_at(v, "access_token")) is .Some(x) { found = .Some(x.0.clone()); s.refresh = x.1.clone() } }
+        if kind == "auth" { if h.holder(text_at(v, "access_token"), s.from) is .Some(x) { found = .Some(x.0.clone()); s.refresh = x.1.clone() } }
         if found is .Some(_) {
             s.user = move found
             s.out.push("{\"type\":\"auth_ok\",\"ha_version\":\"${h.version}\"}")
@@ -142,6 +142,25 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         "ping" => s.out.push("{\"id\":$id,\"type\":\"pong\"}"),
         "supported_features" => s.result(id, "null"),
         "auth/current_user" => s.result(id, "{\"id\":\"${user.id}\",\"name\":${quote(user.name)},\"is_owner\":${user.admin},\"is_admin\":${user.admin},\"credentials\":[{\"auth_provider_type\":\"homeassistant\",\"auth_provider_id\":null}],\"mfa_modules\":[]}"),
+        "auth/refresh_tokens" => {
+            h.end_expired()
+            let all: Vec<str> = []
+            for r in h.saved.refresh { if r.user == user.id { all.push(r.told(s.refresh)) } }
+            s.result(id, "[${std.text.join(all, ",")}]")
+        },
+        "auth/delete_refresh_token" | "auth/refresh_token_set_expiry" => {
+            let which = text_at(v, "refresh_token_id")
+            let .Some(i) = h.saved.refresh.find_index({ r => r.user == user.id && r.id == which && !which.is_empty() }) else { return s.error(id, "invalid_token_id", "Received invalid token") }
+            if kind == "auth/delete_refresh_token" { h.end_session(which) } else { h.saved.refresh[i].until = if flag_at(v, "enable_expiry", false) { wall() + UNUSED } else { 0 }; h.touch() }
+            s.result(id, "{}")
+        },
+        "auth/delete_all_refresh_tokens" => {
+            let sort = text_at(v, "token_type")
+            let ending: Vec<str> = []
+            for r in h.saved.refresh { if r.user == user.id && (sort.is_empty() || sort == r.sort()) && (r.id != s.refresh || flag_at(v, "delete_current_token", true)) { ending.push(r.id.clone()) } }
+            for x in ending { h.end_session(x) }
+            s.result(id, "{}")
+        },
         "get_config" => s.result(id, h.config()),
         "get_states" => {
             let all = h.saved.entities.map { e => full_state(e) }

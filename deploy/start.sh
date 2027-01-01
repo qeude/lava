@@ -1,7 +1,7 @@
 #!/bin/bash
 # `lava` in the image: the folder of the house is /house.
 #   lava module list|check|add|remove ...     the modules of the house, see docs/modules.md
-#   lava new [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]] | lava user NAME USERNAME [guest] | lava [serve] | lava version
+#   lava new [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]] | lava user NAME USERNAME [guest|admin] | lava [serve] | lava version
 set -eu; umask 077; L=/opt/lava
 new() {
   $L/lava new /house "$@"

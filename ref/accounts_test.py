@@ -163,6 +163,42 @@ def events():
     got = [m["event"]["event_type"] for m in w.listen(.5)]; check("its own events arrive", all(e in got for e in fine), got)
     check("the log says what was refused", "it may not fire the event state_changed" in log())
 
+def lost_password():
+    """A password that was lost is given again."""
+    stop(); s = saved(); [u.update(picture="/api/image/serve/x/512x512") for u in s["users"]]; s["refresh"].append({"token": "", "client": "A program", "user": next(u["id"] for u in s["users"] if u["username"] == "guest"), "id": "0" * 32, "key": "k"}); (d / "state.json").write_text(json.dumps(s))
+    start(); old = sign_in("guest"); admin = sign_in("alice"); stop()
+    r = user("Somebody", "Guest", password="another-password"); s = saved(); g = next(u for u in s["users"] if u["username"] == "guest")
+    check("a guest stays a guest, with their name and picture", not g["admin"] and g["name"] == "Guest" and g["picture"], g)
+    check("it says what it did", b"guest has a new password and is a guest. Signed out: " in r.stdout and b"1 of them tokens made to last" in r.stdout, r)
+    start(); again = lambda t: ask("/auth/token", {"grant_type": "refresh_token", "refresh_token": t["refresh_token"], "client_id": B + "/"}, form=True)
+    check("who was signed in with it no longer is", again(old).get("error") == "invalid_grant", again(old)); check("the others still are", "access_token" in again(admin), again(admin))
+    check("the new password opens, the old one does not", sign_in("guest", "another-password") and not sign_in("guest")); stop()
+    check("a word it does not know changes nothing", user("Guest", "guest", "gest", password="yet-another-one").returncode == 2)
+    user("Guest", "guest", "admin"); check("a role that is asked for is given", next(u for u in saved()["users"] if u["username"] == "guest")["admin"]); user("Guest", "guest", "guest"); check("and taken back", not next(u for u in saved()["users"] if u["username"] == "guest")["admin"])
+    start()
+
+def sessions():
+    """Who is signed in, as the profile page of the interface shows it."""
+    first, second = sign_in("guest"), sign_in("guest"); w = Socket(second["access_token"]); other = Socket(first["access_token"]); r = w.call("auth/refresh_tokens")
+    mine = r.get("result") or []; keys = {"auth_provider_type", "client_icon", "client_id", "client_name", "created_at", "expire_at", "id", "is_current", "last_used_at", "last_used_ip", "type"}
+    check("each sign-in is told as Home Assistant does", mine and all(set(t) == keys for t in mine) and sum(t["is_current"] for t in mine) == 1, r)
+    if not mine: return
+    now = next(t for t in mine if t["is_current"]); year = time.strftime("%Y-%m-%dT", time.gmtime())
+    check("when it was made, when it served last, and from where", now["created_at"].startswith(year) and now["last_used_at"].startswith(year) and now["last_used_ip"] == "127.0.0.1" and now["type"] == "normal" and now["client_id"] == B + "/" and now["expire_at"], now)
+    check("no secret is among it", first["refresh_token"] not in json.dumps(mine) and second["refresh_token"] not in json.dumps(mine))
+    check("one that ends with time may be made to stay", w.call("auth/refresh_token_set_expiry", refresh_token_id=now["id"], enable_expiry=False)["success"] and next(t for t in w.call("auth/refresh_tokens")["result"] if t["is_current"])["expire_at"] is None)
+    a = Socket(alice); check("nobody ends the sign-in of another", a.call("auth/delete_refresh_token", refresh_token_id=now["id"])["error"] == {"code": "invalid_token_id", "message": "Received invalid token"})
+    w.call("auth/delete_all_refresh_tokens", delete_current_token=False); check("all the others end at once, and their connections", [t["id"] for t in w.call("auth/refresh_tokens")["result"]] == [now["id"]] and other.closed())
+    check("with what they had opened", raw("/api/", token=first["access_token"])[0] == 401 and raw("/api/", token=second["access_token"])[0] == 200)
+    check("one ends its own", w.call("auth/delete_refresh_token", refresh_token_id=now["id"])["success"] and w.closed())
+    # Of before: no id, no date. And a token made to last, signed as Home Assistant signs.
+    import hashlib, hmac; b = lambda x: base64.urlsafe_b64encode(x).rstrip(b"="); stop(); s = saved(); g = next(u["id"] for u in s["users"] if u["username"] == "guest")
+    s["refresh"] += [{"token": "f" * 128, "client": B + "/", "user": g}, {"token": "", "client": "A program", "user": g, "id": "ab" * 16, "key": "signs"}, {"token": "e" * 128, "client": B + "/", "user": g, "id": "cd" * 16, "until": 1}]; (d / "state.json").write_text(json.dumps(s)); start()
+    body = b(b'{"alg":"HS256","typ":"JWT"}') + b"." + b(json.dumps({"iss": "ab" * 16, "iat": 1, "exp": 4102444800}).encode()); jwt = (body + b"." + b(hmac.new(b"signs", body, hashlib.sha256).digest())).decode()
+    r = ask("/auth/token", {"grant_type": "refresh_token", "refresh_token": "f" * 128, "client_id": B + "/"}, form=True); check("a sign-in of before this version still serves", "access_token" in r, r); w = Socket(r["access_token"]); raw("/api/", token=jwt, headers={"X-Forwarded-For": "192.0.2.7"})
+    t = {x["client_name"]: x for x in w.call("auth/refresh_tokens")["result"]}; check("a token made to last is told by its name, with its last use", t["A program"]["type"] == "long_lived_access_token" and t["A program"]["last_used_ip"] == "192.0.2.7" and t["A program"]["client_id"] is None, t); check("one that nobody used for too long is over", len(t) == 2, t)
+    held = Socket(jwt); w.call("auth/delete_refresh_token", refresh_token_id="ab" * 16); check("it can be ended too", raw("/api/", token=jwt)[0] == 401 and held.closed())
+
 def listening():
     """What a guest may hear."""
     g, a = Socket(guest), Socket(alice); r = g.call("subscribe_events"); check("not every event", r.get("error") == {"code": "unauthorized", "message": "Unauthorized"}, r)
@@ -200,7 +236,7 @@ def disk():
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (templates, phones, events, paths, listening, journal, disk):
+    for part in (templates, phones, events, paths, lost_password, sessions, listening, journal, disk):
         alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
         if only and part.__name__ not in only: continue
         print("----", part.__doc__, flush=True)
