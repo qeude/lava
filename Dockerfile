@@ -3,7 +3,7 @@
 #   docker build --target files -o DIR .    the program alone
 #   docker build --target test .            the checks that need no interface
 # Debian 12, whose C library is old enough for a Raspberry Pi OS of 2023 and all that came since.
-FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS source
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS source
 ARG BLOOD=0.0.25 BLOOD_x86_64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 BLOOD_aarch64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bash ca-certificates curl clang-19 git lld-19 libc6-dev openssl procps python3 tzdata >/dev/null \
  && ln -s /usr/bin/clang-19 /usr/local/bin/clang && ln -s /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
@@ -37,7 +37,7 @@ FROM scratch AS files
 COPY --from=build /lava/build/lava /
 
 # Python, for the backups and because most modules are written in it.
-FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bash ca-certificates curl openssl python3 tzdata >/dev/null && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m lava && install -d -o lava -g lava -m 700 /house
 COPY --from=build /lava/build/lava /opt/lava/lava
