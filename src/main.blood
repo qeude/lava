@@ -36,6 +36,7 @@ struct Conn {
     pinged: bool = false,
     close: bool = false,           // once the outbox is empty
     awaits: Option<Piece> = .None,  // a picture being fetched; nothing else is answered before it
+    held: str = "",                // the account whose turn it waits for; nothing more is read before it
 }
 
 struct Server { home: Home, secret: str = "", web: str, conns: Map<i32, Conn>, minute: u64 = 0, port: u64 = 0, apple: Apple, echoes: Vec<Echo> = [], asked: Vec<Piece> = [], look: bool = false, view: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, turn: i64 = 0, printed: str = "" }
@@ -260,9 +261,26 @@ fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Intere
     }
 }
 
-/// Handles every whole request or frame received.
+/// The account whose time a request takes; "" when it is nobody's.
+fn payer(mut server: Server, request: Request, from: str) -> str needs { std.sys.Clock } {
+    if request.path.starts_with("/api/webhook/") { return match server.home.phone_index(request.path[13..]) { .Some(i) => server.home.saved.phones[i].user.clone(), .None => "" } }
+    if !request.path.starts_with("/api/") { return "" }
+    match bearer(mut server, request, from) { .Some(u) => u.id, .None => "" }
+}
+
+/// Handles every whole request or frame received, as long as it is the turn of who asks: then `held` says who it is.
 fn digest(mut server: Server, mut c: Conn, fd: i32) needs { Sys } {
     while !c.close && c.awaits is .None {
+        if c.session is .Some(s) { c.held = s.payer() }
+        if server.home.wait_of(c.held) > 0 { return }
+        c.held = ""
+        let more = if c.session is .Some(s) { !s.rest.is_empty() } else { false }
+        if more {
+            let .Some(s) = std.mem.replace(mut c.session, .None) else { return }
+            s.go_on(mut server.home)
+            put_back(mut c, move s)
+            continue
+        }
         if c.session is .None {
             if c.inbox.len() < c.need { return }
             match parse_request(c.inbox) {
@@ -270,9 +288,13 @@ fn digest(mut server: Server, mut c: Conn, fd: i32) needs { Sys } {
                 .Bad => { answer(mut c.outbox, "400 Bad Request", "text/plain", "Connection: close\r\n", []); c.close = true },
                 .Got { request, used } => {
                     c.need = 0
+                    let who = payer(mut server, request, asker(server, c, request))
+                    if server.home.wait_of(who) > 0 { c.held = who; return }
+                    let began = std.sys.Clock.now()
                     c.inbox.consume(used)
                     if std.text.eq_ignore_ascii_case(header(request.head, "connection"), "close") { c.close = true }
                     route(mut server, request, mut c, fd)
+                    server.home.took(who, began)
                     if c.session is .Some(_) { c.close = false }
                 },
             }
@@ -335,6 +357,8 @@ fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys
         c.outbox = std.bytes.Bytes.new()
         if c.inbox.len() == 0 { c.inbox = std.bytes.Bytes.new() }
     }
+    // What is sent meanwhile stays in the socket: nothing tells of it, and it takes no memory here.
+    if !c.held.is_empty() && c.outbox.len() == 0 { std.sys.Poll.deregister(mut poll, fd) ?? (); return true }
     watch(mut poll, fd, fd.to_u64() + 1, if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) })
 }
 
@@ -350,7 +374,7 @@ fn drop(mut server: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.N
 fn on_ready(mut server: Server, mut poll: std.sys.Poller, fd: i32, readable: bool) needs { Sys } {
     let .Some(c) = server.conns.remove(fd) else { return }
     let open = true
-    if readable {
+    if readable && c.held.is_empty() {
         let f = std.os.from_raw(fd)
         let got: i64 = try { std.sys.Net.recv_upto(f, mut c.inbox, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
         let _ = std.os.into_raw(move f)
@@ -429,6 +453,19 @@ fn tell_apple(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     }
 }
 
+/// Goes on with the connections whose turn has come.
+fn go_round(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
+    for fd in server.conns.keys() {
+        let .Some(seen) = server.conns.get_view(fd) else { continue }
+        if seen.held.is_empty() || server.home.wait_of(seen.held) > 0 { continue }
+        let .Some(c) = server.conns.remove(fd) else { continue }
+        digest(mut server, mut c, fd)
+        let going = flush(mut poll, fd, mut c)
+        server.conns.insert(fd, move c)
+        if !going { drop(mut server, mut poll, fd) }
+    }
+}
+
 /// Closes the sessions whose sign-in was taken back.
 fn cut_off(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     let gone = std.mem.take(mut server.home.revoked)
@@ -451,7 +488,11 @@ fn publish(mut server: Server, mut poll: std.sys.Poller, posts: std.sync.Channel
     for fd in server.conns.keys() {
         let .Some(c) = server.conns.remove(fd) else { continue }
         let .Some(s) = std.mem.replace(mut c.session, .None) else { server.conns.insert(fd, move c); continue }
+        // Who follows a great many things pays for what it takes to tell them. The templates have an allowance of their own.
+        let began = std.sys.Clock.now()
+        let who = s.payer()
         for n in news { s.tell(server.home, n) }
+        server.home.took(who, began)
         if moved { s.refresh(mut server.home, false) }
         let some = !s.out.is_empty()
         put_back(mut c, move s)
@@ -498,6 +539,8 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         if due == 0 || server.home.sky_due < due { due = server.home.sky_due }
         if due > 0 { nap = std.num.clamp(due - wall(), 0, nap) }
         if !server.home.happenings.is_empty() { nap = 0 }
+        server.home.turn += 1
+        server.conns.for_each({ _, c => if !c.held.is_empty() { nap = std.num.min(nap, server.home.wait_of(c.held)) } })
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(nap.to_u64()))?
         for i in 0..ready.len() {
             let e = ready[i]
@@ -508,6 +551,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             else if e.hangup || e.error { drop(mut server, mut poll, (e.token.raw - 1).to_i32()) }
             else { on_ready(mut server, mut poll, (e.token.raw - 1).to_i32(), e.readable) }
         }
+        go_round(mut server, mut poll)
         server.home.look_up(wall())
         server.home.browse(wall())
         for p in move std.mem.take(mut server.asked) {

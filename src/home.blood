@@ -119,6 +119,7 @@ pub struct Home {
     matter: bool = false,               // there is a Matter server
     complaints: Vec<str> = [],          // what the log must say
     purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
+    shares: Map<str, Share> = Map.new(), turn: u64 = 0,   // the time each account may take, and the number of this turn of the loop
     speaking: str = "",                 // the owner of the phone that is being listened to
     pages: Map<str, Pages> = Map.new(),   // what each account may still have written in the history
     voices: Map<str, Voice> = Map.new(),  // what each account had the log say lately

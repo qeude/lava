@@ -131,12 +131,15 @@ fn Home.hear(mut h: Home, webhook: str, body: str, mut out: std.bytes.Bytes) nee
         "update_sensor_states" => {
             let answers: Map<str, str> = Map.new()
             let weight = h.weight_of(p)
+            // By name: a phone may send a very long list.
+            let known: Map<str, u64> = Map.new()
+            for j in 0..p.sensors.len() { known.insert(p.sensors[j].unique.clone(), j) }
             for k in 0..(if data.is_array() { data.len() } else { 0 }) {
                 let .Some(one) = data.at_view(k) else { continue }
                 let unique = text_at(one, "unique_id")
                 let entity: str = ""
                 let off = false
-                for s in h.saved.phones[i].sensors { if s.unique == unique { entity = s.entity.clone(); off = s.off } }
+                if known.lookup(unique) is .Some(j) { entity = p.sensors[j].entity.clone(); off = p.sensors[j].off }
                 if entity.is_empty() {
                     answers.insert(unique.clone(), "{\"success\":false,\"error\":{\"code\":\"not_registered\",\"message\":${quote("${text_at(one, "type")} $unique is not registered")}}}")
                     continue
@@ -173,9 +176,12 @@ fn Home.hear(mut h: Home, webhook: str, body: str, mut out: std.bytes.Bytes) nee
         },
         "render_template" => {
             let answers: Map<str, str> = Map.new()
+            let spent = false
             for m in as_members(.Some(from_json(data))) {
+                // Once its account has nothing left, the others are not even tried.
+                if spent { answers.insert(m.key.clone(), "{\"error\":${quote(TOO_MANY)}}"); continue }
                 let vars = as_members(m.value.member("variables"))
-                let made = h.value_for(p.user, word_at(m.value, "template"), vars, false) catch { BadTemplate { why } => Val.Dict([Member { key: "error", value: .Text(why) }]) }
+                let made = h.value_for(p.user, word_at(m.value, "template"), vars, false) catch { BadTemplate { why } => { if why == TOO_MANY { spent = true }; Val.Dict([Member { key: "error", value: .Text(why) }]) } }
                 answers.insert(m.key.clone(), made.json(h.zone))
             }
             p.reply(mut out, "200 OK", object(answers))

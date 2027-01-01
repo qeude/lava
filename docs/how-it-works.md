@@ -50,7 +50,7 @@ The app and the interface speak to Home Assistant by a protocol, with the same n
 | Covers of a Sonos speaker | fetched from the speaker or from the internet, never from another address of the house, and kept only if they are JPEG, PNG, GIF or WebP |
 | Keys of the devices | in the folder of the house, never in the log, and given to other programs on their standard input |
 | Secure connections to the outside | made by `openssl` and `curl`, since Blood's own code for this has not been audited |
-| The time of the one thread | a template stops after about a tenth of a second of work, and the templates of one account share an allowance that fills again with time. A question names at most a thousand entities more than the house has |
+| The time of the one thread | a template stops after about a tenth of a second of work, and the templates of one account share an allowance that fills again with time. A question names at most a thousand entities more than the house has. What one account asks is answered for a twentieth of a second at a time, with the others in between, and for a quarter of the time in the long run: its questions are never refused for that, they wait |
 | What an account or a phone writes | limited: the history (without what an event above 32 KB or attributes above 16 KB hold, as in Home Assistant), the phones and sensors, the notifications, and the log, where each message is one line |
 | The name of an entity | small letters, digits and `_` on each side of one dot, so that it is never a path |
 | What the network sends | read with limits. A request that fails gets an error, and does not stop the server. `ref/hostile.sh` and `ref/net_test.py` try it on each change |

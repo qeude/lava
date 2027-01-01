@@ -124,6 +124,32 @@ def templates():
     for _ in range(1100): r = w.call("subscribe_events", event_type="state_changed") if not (_ and not r["success"]) else r
     check("one connection follows a thousand things at most", not r["success"], r)
 
+def turns():
+    """Nobody waits long for the questions of another, and none of them is refused."""
+    global alice, guest
+    def waits(seconds=3):
+        """The longest that Alice waits meanwhile."""
+        worst, end = 0, time.time() + seconds
+        while time.time() < end: a = time.time(); s = raw("/api/", token=alice)[0]; worst = max(worst, time.time() - a if s == 200 else 99); time.sleep(.01)
+        return worst
+    past = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)); names = [f"sensor.no_{i}" for i in range(1000)]
+    w = Socket(guest); w.send([{"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names} for i in range(150)]); worst = waits(); check("150 long questions in one message hold nobody", worst < 1, worst)
+    got = [m for m in w.listen(20 if worst < 1 else 1) if m["type"] == "result"]; check("each gets its answer, in order", [m["id"] for m in got] == list(range(1, 151)) and all(m["success"] for m in got), (len(got), got[-1:]))
+    those = [Socket(guest) for _ in range(5)]
+    for s in those:
+        for i in range(25): s.send({"id": i + 1, "type": "history/history_during_period", "start_time": past, "entity_ids": names})
+    worst = waits(); check("nor do many messages on many connections", worst < 1, worst)
+    stop(); start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
+    w = Socket(guest); ids = lambda i: ["light.lampe_d_essai", f"light.x{i}"]
+    w.send([{"id": i + 1, "type": "logbook/event_stream", "start_time": past, "entity_ids": ids(i)} for i in range(900)])
+    got = [m for m in w.listen(8) if m["type"] == "result"]; check("900 logbooks are followed", len(got) == 900, len(got))
+    a = time.time()
+    for _ in range(40): raw("/api/services/light/toggle", {"entity_id": "light.lampe_d_essai"}, alice); w.listen(.001)
+    took = time.time() - a; check("and 40 changes are told to them in no time", took < 3, took)
+    check("they hear of it", sum(m["type"] == "event" and bool(m["event"].get("events")) for m in w.listen(3)) >= 900)
+    w = Socket(guest); many = [f"sensor.with_a_rather_long_name_{i:04}" for i in range(1000)]; got = [w.call("subscribe_entities", entity_ids=many) for _ in range(60)]
+    check("the names one connection follows have a limit", got[0]["success"] and not got[-1]["success"], got[-1])
+
 def phones():
     """Two people give their phones the same name."""
     hers = Phone(alice, "Alice Phone", "a1"); hers.say("update_location", {"location_name": "home"}); state = lambda e: ask("/api/states/" + e, token=alice).get("state")
@@ -241,7 +267,7 @@ def disk():
 try:
     start(); alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
     only = os.environ.get("ONLY", "").split()
-    for part in (modes, templates, phones, events, paths, lost_password, sessions, listening, journal, disk):
+    for part in (modes, templates, turns, phones, events, paths, lost_password, sessions, listening, journal, disk):
         alice = sign_in("alice")["access_token"]; guest = sign_in("guest")["access_token"]
         if only and part.__name__ not in only: continue
         print("----", part.__doc__, flush=True)

@@ -11,6 +11,8 @@ fn Session.follow(mut s: Session, mut h: Home, id: u64, states: bool, v: std.jso
     let w = wanted(v, from, to)
     if states && unknown_names(h, w.ids) { return s.error(id, "invalid_entity_ids", "Invalid entity_ids") }
     let ids = w.ids.clone()
+    let weight = names_weigh(ids)
+    if s.kept() + weight > MOST_WEIGHT { return s.error(id, "invalid_format", MANY_FOLLOWED) }
     let past = to != 0 && to <= now
     let edge = if past { to } else { now }
     s.result(id, "null")
@@ -49,7 +51,7 @@ fn Session.follow(mut s: Session, mut h: Home, id: u64, states: bool, v: std.jso
         },
     }
     if past { return }
-    s.subs.push(Sub { id, to: if states { .History { w } } else { .Logbook { ids, until: to } } })
+    s.subs.push(Sub { id, to: if states { .History { w } } else { .Logbook { ids, until: to } }, weight })
 }
 
 /// A state that was just written, for a client that follows its history.
@@ -63,15 +65,18 @@ fn live_state(h: Home, w: Wanted, l: Line) -> Option<str> {
     .Some("{\"states\":{${quote(l.entity)}:[{\"s\":${json_text(l.state)}$attrs,\"lu\":${stamp(l.at)}$changed}]}}")
 }
 
-/// What just happened, for a client that follows the logbook; none when it has nothing to say there.
-fn Home.live_entry(h: Home, l: Line, ids: Vec<str>) -> Option<str> {
+/// Whether what just happened may concern a client that follows the logbook of `ids`. `about`: the entity it names.
+pub fn Home.may_concern(h: Home, l: Line, about: str, ids: Vec<str>) -> bool {
     if l.kind.is_empty() {
-        if l.was is .None || l.was == l.state || l.changed != l.at || always_counting(domain_of(l.entity)) || h.measures(l.entity) { return .None }
-        if !ids.is_empty() && !ids.contains(l.entity) { return .None }
-    } else {
-        if !told_kinds(!ids.is_empty()).contains(l.kind) { return .None }
-        if !ids.is_empty() && !ids.contains(word_at(read_json(l.data), "entity_id")) { return .None }
-    }
+        if l.was is .None || l.was == l.state || l.changed != l.at || always_counting(domain_of(l.entity)) || h.measures(l.entity) { return false }
+    } else if !told_kinds(!ids.is_empty()).contains(l.kind) { return false }
+    ids.is_empty() || ids.contains(about)
+}
+
+pub fn about_of(l: Line) -> str { if l.kind.is_empty() { l.entity.clone() } else { word_at(read_json(l.data), "entity_id") } }
+
+/// How the logbook tells what just happened; none when it has nothing to say of it.
+pub fn Home.live_entry(h: Home, l: Line) -> Option<str> {
     let seen: Map<str, Line> = Map.new()
     for o in h.origins { seen.insert(o.context.clone(), o.clone()) }
     let all = h.told_lines([l.clone()], mut seen, false)

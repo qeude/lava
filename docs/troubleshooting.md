@@ -19,6 +19,7 @@ Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
 | `module X stopped, and starts again` | `lava module HOUSE check X` runs it and says what is wrong |
 | An automation does not appear | It has something that Lava does not know. The log and the notifications of the interface [say what](automations.md#what-is-not) |
 | `Too many templates at once` | The templates of one account ask for more than its share of the machine. Wait a moment; if it comes back, look for a card that reads every state of the house again and again |
+| `Too many names followed at once` | One connection follows the same entities again and again. Close what does not stop what it follows, often a card or a program |
 | `Template rendered too long` | One template does too much. Name the entities it needs instead of going through them all |
 | A change in a file does nothing | Lava reads its files when it starts, except `modules.json`: restart it |
 | `mute, not done` | `mute` is `true` in `home.json` |
