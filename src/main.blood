@@ -748,7 +748,8 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
                 let module_hands = fork { work_modules(modules, dir, orders[12], reports, bell) }
                 let cover_ears = fork { hear_covers(passes, orders[6]) }
-                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lava: the event queue failed") }
+                let held = true
+                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => { held = false; std.sys.Stdio.eprintln("lava: the event queue failed") } }
                 // Asked to stop: what is not kept yet is kept first.
                 server.home.fire("homeassistant_stop", "{}", "")
                 server.home.close_book()
@@ -780,8 +781,9 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.tasks.Task.join_ok(move printer_eye)
                 std.tasks.Task.join_ok(move printer_book)
                 std.tasks.Task.join_ok(move module_hands)
+                if !held { return 1 }
             }
-            1
+            0
         } catch { _ => { std.sys.Stdio.eprintln("lava: can't start: home.json, state.json or the port"); 1 } }
     }
 }

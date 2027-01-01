@@ -2,21 +2,47 @@
 
 # Lava
 
-A small home server that takes the place of Home Assistant in one house, written in [Blood](https://blood-lang.org).
+[![check](https://github.com/qeude/lava/actions/workflows/check.yml/badge.svg)](https://github.com/qeude/lava/actions/workflows/check.yml)
+
+A small home server that takes the place of Home Assistant, written in [Blood](https://blood-lang.org).
 The official Home Assistant phone app and dashboard connect to it as if nothing had changed.
 
 ![The dashboard of a demonstration house, light and dark](docs/dashboard.png)
 
-On the Raspberry Pi of that house, Home Assistant used about 410 MB of memory. Lava uses about 16 MB, plus about 6 MB for the `openssl`
-process that listens to the shutters' service. It took over on 31 December 2026.
+In the house it was made for, on a Raspberry Pi, Home Assistant used about 410 MB of memory. Lava uses about 16 MB, plus about 6 MB for the `openssl`
+process that listens to the shutters' service.
 
-**This is a personal project, shown as it is.** It drives the devices of one house, and it starts from an existing Home Assistant, whose settings it
-reads. There is no settings page, no support, and no promise that it will work for you. If you want a home server, use
-[Home Assistant](https://www.home-assistant.io): Lava exists thanks to it. Lava is not affiliated with Home Assistant, the Open Home Foundation,
-or any maker of the devices below.
+**This is a young personal project.** It knows the devices of one house; you bring yours with a [module](docs/modules.md). There is no settings page:
+settings are files. If you want a home server that knows everything, use [Home Assistant](https://www.home-assistant.io): Lava exists thanks to it. Lava
+is not affiliated with Home Assistant, the Open Home Foundation, or any maker of the devices below.
+
+## Start
+
+With Docker, on a PC or a Raspberry Pi (64 bits). First a house, with your time zone and where you are, for the sun and the weather:
+
+```sh
+docker run --rm -v lava:/house ghcr.io/qeude/lava new Europe/Paris 48.85 2.35
+```
+
+Then an account, whose password has at least 10 characters:
+
+```sh
+read -rsp 'Password: ' P; printf %s "$P" | docker run -i --rm -v lava:/house ghcr.io/qeude/lava user Alice alice
+```
+
+Then the server:
+
+```sh
+docker run -d --name lava --restart unless-stopped -p 8123:8123 -v lava:/house ghcr.io/qeude/lava
+```
+
+Open `http://localhost:8123`, or give the address of the machine to the Home Assistant app. The house is empty: [add a device](docs/modules.md).
+
+[docs/install.md](docs/install.md) has the rest: without Docker, updates, backups, and how to move from a Home Assistant that runs.
 
 ## What it does
 
+- **Modules**: bring your own devices, in any language, without changing Lava. [The guide](docs/modules.md) starts from an example that works as it is.
 - Sign-in, dashboards, history, logbook, statistics, automations, scripts, blueprints and templates, as Home Assistant 2026.12.4 does.
 - A screen kept for some people (`visible` in the official editor) is not sent to the others, where Home Assistant only hides its tab. The entities it
   shows stay readable through the API.
@@ -37,33 +63,16 @@ sides, then a list of the differences. `ref/` holds these checks and what the re
 `ref/hostile.sh` starts a throwaway server and sends it what no honest client would: broken requests and frames, wrong passwords, and thousands of
 random commands and templates each minute. It must still answer at the end.
 
-## Where things are
-
-- `src/`: the server. `src/main.blood` says how to run it.
-- `page/`: what is added to the official interface (with its icon), and the backup script.
-- `tools/build.sh`: tests, then builds for x86-64 and for a Raspberry Pi. It needs Blood 0.0.25, clang and lld.
-- `tools/release.mjs`: takes the official interface (`web/`) and its texts and icons (`release/`) from a Home Assistant of the version followed. They are
-  not in this repository.
-- `tools/try.sh`: runs a fresh server and drives it.
-- `tools/takeover.sh DIR [--trial]`: reads a house from Home Assistant into a private folder. It knows the devices listed above. A trial gives no order.
-- `ref/whole.sh DIR`: runs that trial and compares every entity with the real one.
-- `tools/switch.sh go|state`: gives the house to Lava. Home Assistant is stopped, not removed.
-- `tools/matter.sh pair CODE | list | remove NODE`: Matter devices, on the machine where Lava runs. Lava speaks to them itself, with no other server.
-  A device must already be on the network: pairing over Bluetooth is not there.
-- `tools/printer.py HOUSE HOST SERIAL`: adds a Bambu Lab A1 mini to a house; it reads the access code from its standard input.
-- `tools/prints.py HOUSE`: fills the book of prints with the files still on the printer's card.
-- `tools/bambu.py`: refreshes who vouches for these printers and the words of their faults, `page/bambu.pem` and `page/bambu.txt`.
-- `tools/makers.py`: refreshes the list of makers Matter recognises, `page/makers.txt`.
-- `tools/house.env.example`: the settings of these scripts.
-- `deploy/lava.service`: the service, on Home Assistant's own port.
-
-Some messages are in French, the language of the house.
-
 ## Security
 
-Lava speaks plain HTTP and is meant for a local network or a private one such as Tailscale. Do not open its port to the internet. The folder it runs on holds
-the keys of the house: keep it readable by its user only. An independent reading of the code found several ways to stop the server with one request; they
-are fixed, and `ref/hostile.sh` tries them again. That is no audit.
+Lava speaks plain HTTP and is meant for a local network or a private one such as Tailscale. Do not open its port to the internet. The folder of the house
+holds its keys: keep it readable by its user only. An independent reading of the code found several ways to stop the server with one request; they
+are fixed, and `ref/hostile.sh` tries them again on each change. That is no audit. [SECURITY.md](SECURITY.md) says how to report a problem.
+
+## Take part
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check it, and where things are. Questions go to the
+[discussions](https://github.com/qeude/lava/discussions).
 
 ## Licence
 

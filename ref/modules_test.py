@@ -78,7 +78,7 @@ try:
     check("the others did not notice", state("light.desk")["state"] == "off")
     log = open(d / "log").read()
     check("its faults are in the log", all(x in log for x in ("light.desk is not one of its entities", "not JSON", "can't run /no/such/program")), log[-600:])
-    t = time.time(); server.send_signal(signal.SIGTERM); server.wait(10); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
+    t = time.time(); server.send_signal(signal.SIGTERM); code = server.wait(10); check("asked to stop, it says that all went well", code == 0, code); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
     check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
     server = start([desk]); token = sign_in()
     check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))

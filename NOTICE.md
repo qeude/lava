@@ -8,7 +8,7 @@ It was written by following how these projects behave, and it carries some of th
 | Project | Used for | Licence |
 |---|---|---|
 | [Home Assistant Core](https://github.com/home-assistant/core) | the API, the automations, templates, history, statistics and units, the Matter tables, and recorded answers in `ref/` | Apache-2.0 |
-| [Home Assistant frontend](https://github.com/home-assistant/frontend) | the interface, which is not in this repository | Apache-2.0 |
+| [Home Assistant frontend](https://github.com/home-assistant/frontend) | the interface, which is not in this repository but is in the releases, with its name and icon changed; its licence is `web/LICENSE-home-assistant-frontend.md` | Apache-2.0 |
 | [HAP-python](https://github.com/ikalchev/HAP-python) | Apple Home | Apache-2.0 |
 | [ZHA](https://github.com/zigpy/zha) | Zigbee, and recorded frames in `ref/` | Apache-2.0 |
 | [zigpy](https://github.com/zigpy/zigpy), [bellows](https://github.com/zigpy/bellows) | Zigbee and its dongle | GPL-3.0 |
