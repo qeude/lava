@@ -29,7 +29,7 @@ test "websocket handshake and frames" {
 
 test "requests and forms" {
     let raw = "POST /auth/token?x=1 HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 28\r\n\r\ncode=a%2Bb&client_id=http%3A"
-    assert parse_request(std.bytes.of_str(raw[..40].clone())) is .More
+    assert parse_request(std.bytes.of_str(raw[..40].clone())) is .More { .. }
     let .Got { request, used } = parse_request(std.bytes.of_str(raw)) else { assert false; return }
     assert used == raw.len() && request.path == "/auth/token" && request.query == "x=1"
     assert form(request, "code") == .Some("a+b") && form(request, "client_id") == .Some("http:")

@@ -37,9 +37,11 @@ pub fn safe_xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").re
 /// What the first `<name ...>` holds, as it is written; "" when there is none.
 pub fn inside(doc: str, name: str) -> str {
     let from: u64 = 0
+    let end: u64 = 0
     while true {
         let at = std.text.find_from(doc, "<$name", from) catch { _ => return "" }
-        let end = std.text.find_from(doc, ">", at) catch { _ => return "" }
+        // The same ">" may end many of them: it is looked for once.
+        if end <= at { end = std.text.find_from(doc, ">", at) catch { _ => return "" } }
         let next = at + 1 + name.len()
         from = next
         // "<res" is not "<resMD".
@@ -171,7 +173,7 @@ fn Speaker.hear_play(s: Speaker, mut m: Ear, dir: str, mut said: Vec<Report>) ->
     } else { m.place = -1 }
     let rows = std.num.parse_i64(xml_of(media, "NrTracks")) ?? 0
     if s.entities.lookup("") is .Some(player) {
-        if art != m.cover { m.cover = art.clone(); m.picture = if art.is_empty() { "" } else { keep_cover(art, dir, player) } }
+        if art != m.cover { m.cover = art.clone(); m.picture = if art.is_empty() { "" } else { keep_cover(art, s.host, dir, player) } }
     }
     let state = if status == "PLAYING" || status == "TRANSITIONING" { "playing" } else if (status == "PAUSED_PLAYBACK" || status == "STOPPED") && !title.is_empty() { "paused" } else { "idle" }
     s.tell(mut said, "", state, [
@@ -184,14 +186,55 @@ fn Speaker.hear_play(s: Speaker, mut m: Ear, dir: str, mut said: Vec<Report>) ->
     true
 }
 
-/// Fetches a cover, and gives the address the interface asks it at.
-fn keep_cover(art: str, dir: str, player: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+/// An address of the internet: not of this machine, of a home, or of a private network. The ranges are those IANA keeps for special uses.
+pub fn is_public(address: str) -> bool {
+    if ip4_of(address) is .Some(ip) {
+        let b = ip.octets()
+        let (x, y, z) = (b[0], b[1], b[2])
+        return !(x == 0 || x == 10 || x == 127 || x >= 224 || x == 100 && y >= 64 && y < 128 || x == 169 && y == 254 || x == 172 && y >= 16 && y < 32
+            || x == 192 && (y == 168 || y == 0 && z == 0) || x == 198 && (y == 18 || y == 19))
+    }
+    let .Some(ip) = ip_of(address) else { return false }
+    // Of 2000::/3, 2001:0::/32 and 2002::/16 hide an IPv4 address.
+    ip.hi >> 61 == 1 && ip.hi >> 32 != 0x20010000 && ip.hi >> 48 != 0x2002
+}
+
+/// Where a cover may be fetched from: the speaker itself, or the internet. "" for anywhere else: what a speaker says, anybody of the network may have written.
+fn cover_source(art: str, host: str) -> str needs { std.sys.Process } {
+    let u = std.url.parse(art) catch { _ => return "" }
+    if u.host == host && u.port == .Some(1400) { return host.clone() }
+    let argv: Vec<str> = ["timeout", "10", "getent", "ahosts", "--", u.host.replace("[", "").replace("]", "")]
+    let done = std.sys.IoChild.close(std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) catch { _ => return "" }) catch { _ => return "" }
+    let six = ""
+    for line in std.text.from_utf8_lossy(done.stdout).split("\n") {
+        let address = line.split(" ")[0].clone()
+        if !is_public(address) { continue }
+        if !address.contains(":") { return address }
+        if six.is_empty() { six = "[$address]" }
+    }
+    six
+}
+
+/// JPEG, PNG, GIF or WebP.
+fn is_picture(b: [u8]) -> bool {
+    if b.len() < 12 { return false }
+    b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff || std.bytes.eq(b[..4], [0x89u8, 0x50, 0x4e, 0x47]) || std.bytes.eq(b[..4], [0x47u8, 0x49, 0x46, 0x38])
+        || std.bytes.eq(b[..4], [0x52u8, 0x49, 0x46, 0x46]) && std.bytes.eq(b[8..12], [0x57u8, 0x45, 0x42, 0x50])
+}
+
+/// Fetches a cover, and gives the address the interface asks it at. `host`: the speaker.
+fn keep_cover(art: str, host: str, dir: str, player: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let source = cover_source(art, host)
+    if source.is_empty() { return "" }
     try {
         std.sys.Fs.make_dir_all("$dir/covers")?
-        let argv: Vec<str> = ["curl", "-sf", "-m", "10", "--proto", "=http,https", "--max-filesize", "4000000", "-o", "$dir/covers/$player.new", "--", art.clone()]
+        let fresh = "$dir/covers/$player.new"
+        // Whatever the name becomes meanwhile, curl goes to the address that was checked.
+        let argv: Vec<str> = ["curl", "-q", "-sfg", "-m", "10", "--noproxy", "*", "--connect-to", "::$source:", "--proto", "=http,https", "--max-filesize", "4000000", "-o", fresh.clone(), "--", art.clone()]
         let done = std.sys.IoChild.close(std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?)?
         if !(done.status is .Code { code: 0 }) { return "" }
-        std.sys.Fs.rename("$dir/covers/$player.new", "$dir/covers/$player")?
+        if !is_picture(std.sys.Fs.read_regular_bounded(fresh, 4000000)?) { std.sys.Fs.remove(fresh)?; return "" }
+        std.sys.Fs.rename(fresh, "$dir/covers/$player")?
         "/api/media_player_proxy/$player?token=${random_hex(32)}&cache=${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(art)))[..16]}"
     } catch { _ => "" }
 }
@@ -282,7 +325,7 @@ fn Speaker.obey(s: Speaker, mut m: Ear, o: Order) -> str needs { Hands } {
     let bit = if on { "1" } else { "0" }
     let ok = true
     if !key.is_empty() {
-        let n = ((d.member("value") ?? .None).number() ?? 0.0).to_i64()
+        let n = std.f64.clamp((d.member("value") ?? .None).number() ?? 0.0, -1000.0, 1000.0).to_i64()
         for f in FACTS { if f.0 == key {
             let to = if f.2 == "n" { "$n" } else { bit.clone() }
             ok = if f.1.starts_with("EQ ") { !s.sound("SetEQ", "", [("EQType", f.1[3..].clone()), ("DesiredValue", to)]).is_empty() } else { !s.sound("Set${f.1}", if f.1 == "Loudness" { "Master" } else { "" }, [("Desired${f.1}", to)]).is_empty() }

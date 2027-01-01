@@ -47,6 +47,7 @@ The folder holds keys. Keep it readable by its user only.
 | `time_zone` | A name such as `Europe/Paris`. |
 | `place` | For the sun, the weather, and who is at home: `radius` is in metres. |
 | `listen` | `127.0.0.1` for this machine only, `0.0.0.0` for the others too. The Docker image sets it. |
+| `proxies` | The IPv4 addresses from which a proxy of yours, such as `tailscale serve`, speaks to Lava: `["192.168.1.20"]`. `127.0.0.1` is always one. See [The phone app](#the-phone-app). |
 | `announce` | `true` lets the app find the house by itself, through Avahi, which must run on the machine. |
 | `language` | `en` or `fr`, for the notifications and the names that Lava gives. The interface follows each person's own choice. |
 | `mute` | `true` starts a copy that touches nothing: no order, no module, no notification. Use it to try a copy of a real house. |
@@ -69,6 +70,8 @@ With `guest`, the person is not an administrator. In the editor of the dashboard
 Install the official Home Assistant app, and give it the address of Lava, such as `http://192.168.1.20:8123`. It brings its sensors, its location and its notifications. Notifications go through the same relay as those of Home Assistant.
 
 Away from home, use a private network such as [Tailscale](https://tailscale.com). Do not open the port to the internet.
+
+After five wrong passwords in a row, an address waits for a minute. Behind a proxy, everybody has the address of the proxy, so one person who guesses would keep out all the others. Lava therefore reads the address of each person in the last value of `X-Forwarded-For`, and only when the request comes from this machine at `127.0.0.1` or from an address of `proxies`. If your proxy is on another machine, or reaches Lava by another address than `127.0.0.1`, add the address it comes from to `proxies`. That proxy must add `X-Forwarded-For` itself.
 
 ## Apple Home
 

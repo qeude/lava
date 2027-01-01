@@ -18,15 +18,16 @@ const APPLE: u64 = 9223372036854775811
 const CAMERA: str = "printer"
 const LOOPBACK: u32 = 2130706433
 const MAX_CONNS: u64 = 256
-const MAX_EACH: u64 = 64         // of one address
+const MAX_EACH: u64 = 64         // of one address; of a proxy, all but these
 const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
 
 @derive(std.Json)
-struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false, language: str = "" }
+struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false, language: str = "", proxies: Vec<str> = [] }
 
 struct Conn {
     from: u32,                     // the address it came from
     inbox: std.bytes.Bytes,
+    need: u64 = 0,                 // it is not read again before it holds that much
     outbox: std.bytes.Bytes,
     message: Vec<u8> = [],         // the parts of a WebSocket message received so far
     session: Option<Session> = .None,
@@ -116,11 +117,17 @@ fn bearer(server: Server, request: Request) -> Option<User> needs { std.sys.Cloc
     server.home.user_of(given[7..].clone().trim())
 }
 
-/// Who asks: the address of the connection, or the one the proxy of this machine gives for it.
-fn asker(c: Conn, request: Request) -> str {
+/// Who asks: the address of the connection, or the one a proxy of the house gives for it. Only the last value is the proxy's own: the others are what it was told.
+fn asker(server: Server, c: Conn, request: Request) -> str {
     let told = header(request.head, "x-forwarded-for").split(",")
-    let last = told[told.len() - 1].trim()
-    if c.from == LOOPBACK && !last.is_empty() && last.len() <= 64 { last } else { "${c.from}" }
+    if server.home.proxies.contains(c.from) { if caller(told[told.len() - 1].trim()) is .Some(who) { return who } }
+    "${c.from}"
+}
+/// An address as the limits know it. Of IPv6 only the first half: one customer has all the rest.
+pub fn caller(address: str) -> Option<str> {
+    if ip4_of(address) is .Some(ip) { return .Some("${ip.addr}") }
+    if ip_of(address) is .Some(ip) { return .Some(if ip.hi == 0 && ip.lo >> 32 == 0xffff { "${ip.lo & 0xffffffff}" } else { "${ip.hi}/64" }) }
+    .None
 }
 
 fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys } {
@@ -191,8 +198,8 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         if path == "/auth/providers" { return json(mut c.outbox, "200 OK", "{\"providers\":[{\"name\":\"Home Assistant Local\",\"id\":null,\"type\":\"homeassistant\"}],\"preselect_remember_me\":true}") }
         if path == "/auth/authorize" && get { return send_file(server.web, request, "/authorize.html", false, mut c.outbox) }
         if path == "/auth/login_flow" && post { return server.home.begin_login(request.body, mut c.outbox) }
-        if path.starts_with("/auth/login_flow/") && post { return server.home.continue_login(path[17..].clone(), request.body, asker(c, request), mut c.outbox) }
-        if path == "/auth/token" && post { return server.home.token(request, mut c.outbox) }
+        if path.starts_with("/auth/login_flow/") && post { return server.home.continue_login(path[17..].clone(), request.body, asker(server, c, request), mut c.outbox) }
+        if path == "/auth/token" && post { return server.home.token(request, asker(server, c, request), mut c.outbox) }
         if path == "/auth/revoke" && post {
             server.home.revoke(form(request, "token") ?? "")
             return answer(mut c.outbox, "200 OK", "application/octet-stream", "", [])
@@ -255,10 +262,12 @@ fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Intere
 fn digest(mut server: Server, mut c: Conn, fd: i32) needs { Sys } {
     while !c.close && c.awaits is .None {
         if c.session is .None {
+            if c.inbox.len() < c.need { return }
             match parse_request(c.inbox) {
-                .More => return,
+                .More { need } => { c.need = need; return },
                 .Bad => { answer(mut c.outbox, "400 Bad Request", "text/plain", "Connection: close\r\n", []); c.close = true },
                 .Got { request, used } => {
+                    c.need = 0
                     c.inbox.consume(used)
                     if std.text.eq_ignore_ascii_case(header(request.head, "connection"), "close") { c.close = true }
                     route(mut server, request, mut c, fd)
@@ -358,6 +367,25 @@ fn on_ready(mut server: Server, mut poll: std.sys.Poller, fd: i32, readable: boo
     if !going { drop(mut server, mut poll, fd) }
 }
 
+/// When every place is taken, closes the quietest connection of whoever holds the most without having signed in; with `only`, that address's own.
+fn make_room(mut server: Server, mut poll: std.sys.Poller, only: Option<u32>) needs { Sys } {
+    let held: Map<u32, u64> = Map.new()
+    let idle: Vec<(i32, u32, u64)> = []
+    server.conns.for_each({ fd, c =>
+        let known = match c.session { .Some(s) => s.user is .Some(_), .None => false } || match c.parley { .Some(p) => p.sealed, .None => false }
+        if !known && (only is .None || only == .Some(c.from)) { held.insert(c.from, (held.lookup(c.from) ?? 0) + 1); idle.push((fd, c.from, c.seen)) }
+    })
+    let (worst, most, since): (i32, u64, u64) = (-1, 0, 0)
+    for (fd, from, seen) in idle {
+        // A proxy speaks for many.
+        let n = (held.lookup(from) ?? 0) * (if server.home.proxies.contains(from) { 1 } else { 3 })
+        if n > most || n == most && seen < since { worst = fd; most = n; since = seen }
+    }
+    if worst >= 0 { drop(mut server, mut poll, worst) }
+}
+
+fn held_by(server: Server, from: u32) -> u64 { let n: u64 = 0; server.conns.for_each({ _, c => if c.from == from { n += 1 } }); n }
+
 fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: bool) needs { Sys } {
     while true {
         let l = std.os.from_raw(listener)
@@ -367,10 +395,13 @@ fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple
         let near = std.os.from_raw(next)
         let from: u32 = std.os.peer_addr(near) catch { _ => 0 }
         let _ = std.os.into_raw(move near)
-        // One address can't take every place; this machine's proxy speaks for many.
-        let same_place: u64 = 0
-        server.conns.for_each({ _, c => if c.from == from { same_place += 1 } })
-        if server.conns.len() >= MAX_CONNS || same_place >= (if from == LOOPBACK { MAX_CONNS - MAX_EACH } else { MAX_EACH }) || !watch(mut poll, next, next.to_u64() + 1, std.sys.Interest.of(.Readable)) { raw_close(next); continue }
+        // One address can't take every place; a proxy speaks for many.
+        let proxy = server.home.proxies.contains(from)
+        let most = if proxy { MAX_CONNS - MAX_EACH } else { MAX_EACH }
+        if server.conns.len() >= MAX_CONNS { make_room(mut server, mut poll, .None) }
+        // Behind a proxy, one that holds its places does not keep the others out.
+        if proxy && held_by(server, from) >= most { make_room(mut server, mut poll, .Some(from)) }
+        if server.conns.len() >= MAX_CONNS || held_by(server, from) >= most || !watch(mut poll, next, next.to_u64() + 1, std.sys.Interest.of(.Readable)) { raw_close(next); continue }
         server.conns.insert(next, Conn { from, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), seen: seconds(), parley: if apple { .Some(Parley { fd: next, plain: std.bytes.Bytes.new() }) } else { .None } })
     }
 }
@@ -556,8 +587,10 @@ fn load(dir: str, release: str) -> Home needs { std.sys.Fs, std.sys.Random, std.
     for i in 0..saved.entities.len() { index.insert(saved.entities[i].id.clone(), i) }
     // The language of the house: French, or English for any other.
     let language = if settings.language.is_empty() { word_at(read_json(std.sys.Fs.read_text("$release/config.json") ?? "{}"), "language") } else { settings.language.clone() }
+    let proxies: Vec<u32> = [LOOPBACK]
+    for p in settings.proxies { proxies.push(std.sys.Ipv4Addr.parse(p)?.addr) }
     Home {
-        language: if language == "fr" { "fr" } else { "en" },
+        proxies, language: if language == "fr" { "fr" } else { "en" },
         listen: settings.listen.clone(), announce: settings.announce, trial: settings.trial, mute: settings.mute, dir: dir.clone(), release: release.clone(), version: settings.version, place: settings.place, zone: time.load_system(settings.time_zone)?, time_zone: settings.time_zone.clone(), saved, index,
         access: Map.new(), flows: Map.new(), codes: Map.new(), notices: [], listening: Map.new(),
         news: [], timers: [], posts: [], dirty: 0,

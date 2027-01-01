@@ -10,7 +10,7 @@ A home server in Blood that the official Home Assistant app and interface take f
 
 ## Before you finish
 
-Run `blood check && blood test`, and `python3 ref/modules_test.py` after a build. A change to `kit/`, `src/modules.blood` or `src/trial.blood` also needs `python3 ref/kit_test.py`, and `cd kit && blood test`. A change to what the network can reach also needs `ref/hostile.sh`.
+Run `blood check && blood test`, and `python3 ref/modules_test.py` after a build. A change to `kit/`, `src/modules.blood` or `src/trial.blood` also needs `python3 ref/kit_test.py`, and `cd kit && blood test`. A change to what the network can reach also needs `python3 ref/net_test.py` and `ref/hostile.sh`.
 
 ## What the code does not say
 
@@ -19,6 +19,6 @@ Run `blood check && blood test`, and `python3 ref/modules_test.py` after a build
 - `Home.learn` is the only way in for what devices say, and `Report.context` keeps who caused a change.
 - TLS goes through `openssl` and `curl`, since Blood's own is not audited. Secrets go through standard input: arguments can be read by every user.
 - Names in `src/` share one namespace, `lava`, across files: search before you name a function.
-- `pkill -x lava` in some scripts of `ref/` and `tools/` stops every Lava on the machine, a real house included. Use `ref/modules_test.py`, `ref/kit_test.py` or `ref/hostile.sh`, which stop only their own.
+- `pkill -x lava` in some scripts of `ref/` and `tools/` stops every Lava on the machine, a real house included. Use `ref/modules_test.py`, `ref/kit_test.py`, `ref/net_test.py` or `ref/hostile.sh`, which stop only their own.
 - `tools/switch.sh go` changes a real house. Only a person starts it.
 - This repository is public. Tests, examples and messages use made-up names, places and keys.

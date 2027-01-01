@@ -416,7 +416,7 @@ pub fn read_as(row: str, values: Map<str, Val>, end: u64, now: i64) -> Val {
         "no" => .Bool(!v.truth()),
         "lux" => .Float(if n == zero { 0.0 } else { tidy_round(std.f64.pow(10.0, (n - 1.0) / 10000.0), 10.0) }),
         "half" => .Int(i / 2),
-        "plus" => .Int(i + 1),
+        "plus" => .Int(std.num.min(i, 9223372036854775806) + 1),
         "open" => .Int(std.f64.round_ties_even((10000.0 - n) / 100.0).to_i64()),
         "epoch" => .Text(utc_moment(i)),
         "y2k" => .Text(utc_moment(std.num.min(i, MAX_SECONDS) + 946684800)),
@@ -439,7 +439,7 @@ pub fn write_as(row: str, x: Val) -> Option<str> {
     if how.starts_with("div:") { return .Some("${std.f64.round_ties_even(n * (parse_float(how[4..]) ?? 1.0)).to_i64()}") }
     match how {
         "kelvin" => .Some(if n < 1.0 { "null" } else { "${std.num.min((1000000.0 / n).to_i64(), 65279)}" }),
-        "plus" => .Some("${n.to_i64() - 1}"),
+        "plus" => .Some("${std.num.max(n.to_i64(), 0) - 1}"),
         _ => .Some("${n.to_i64()}"),
     }
 }
@@ -534,7 +534,7 @@ fn Fixture.arrived(f: Fixture, values: Map<str, Val>) -> Option<bool> {
     }
     known
 }
-fn openness(v: Val) -> Option<i64> { match v.number() { .Some(n) => .Some(100 - std.f64.floor(n / 100.0).to_i64()), .None => .None } }
+fn openness(v: Val) -> Option<i64> { match v.number() { .Some(n) => .Some(100 - std.f64.floor(std.f64.clamp(n, 0.0, 10000.0) / 100.0).to_i64()), .None => .None } }
 fn Fixture.cover(f: Fixture, values: Map<str, Val>) -> (str, Vec<(str, str)>) {
     let has = bits(f.at(values, "258/65532"))
     let tilt_only = has & 2 != 0 && has & 1 == 0

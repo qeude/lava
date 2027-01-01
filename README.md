@@ -77,7 +77,7 @@ random commands and templates each minute. It must still answer at the end.
 
 Lava speaks plain HTTP and is meant for a local network or a private one such as Tailscale. Do not open its port to the internet. The folder of the house
 holds its keys: keep it readable by its user only. An independent reading of the code found several ways to stop the server with one request; they
-are fixed, and `ref/hostile.sh` tries them again on each change. That is no audit. [SECURITY.md](SECURITY.md) says how to report a problem.
+are fixed, and `ref/hostile.sh` and `ref/net_test.py` try them again on each change. That is no audit. [SECURITY.md](SECURITY.md) says how to report a problem.
 
 ## Take part
 

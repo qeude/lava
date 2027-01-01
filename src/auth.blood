@@ -4,6 +4,10 @@ namespace lava
 const ROUNDS: u64 = 200000
 const IOS: str = "https://home-assistant.io/iOS"
 const ANDROID: str = "https://home-assistant.io/android"
+// Wrong passwords before a minute of rest, from one address and for one name; and the passwords checked each minute for addresses not seen before, since each check holds up the whole house.
+const MOST_WRONG: u64 = 5
+const MOST_NAMED: u64 = 10
+const MOST_CHECKED: u64 = 30
 
 pub fn hash_password(password: str, salt: str, rounds: u64) -> str {
     std.enc.hex_str(std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), std.bytes.of_str(salt), rounds.to_u32(), 32) catch { _ => return "" })
@@ -65,26 +69,52 @@ pub fn Home.begin_login(mut h: Home, body: str, mut out: std.bytes.Bytes) needs 
     json(mut out, "200 OK", login_form(id, "{}"))
 }
 
+fn Home.failures(h: Home, from: str) -> u64 { match h.wrong.find_index({ w => w.from == from }) { .Some(i) => h.wrong[i].count, .None => 0 } }
+fn Home.failed(mut h: Home, from: str, until: u64) {
+    if h.wrong.find_index({ w => w.from == from }) is .Some(i) { h.wrong[i].count += 1; h.wrong[i].until = until } else { h.wrong.push(Wrong { from: from.clone(), count: 1, until }) }
+}
+
+/// This address holds a sign-in of `user`: what others get wrong under that name does not close the door to it.
+fn Home.befriend(mut h: Home, from: str, user: str) {
+    for f in h.friends { if f.0 == from && f.1 == user { return } }
+    if h.friends.len() >= 500 { h.friends = h.friends[1..].to_vec() }
+    h.friends.push((from.clone(), user.clone()))
+}
+
+/// The user whose name and password these are, or "". It takes as long when nobody has this name, so that the time does not tell who lives here.
+fn Home.who_opens(h: Home, name: str, password: str) -> str {
+    let found: str = ""
+    // Passwords that come from Home Assistant are kept another way, which takes another time: one of each is checked.
+    for old in [false, true] {
+        let .Some(any) = h.saved.users.find_index({ u => u.hash.starts_with("$$2") == old }) else { continue }
+        let at = h.saved.users.find_index({ u => u.hash.starts_with("$$2") == old && u.username == name }) ?? any
+        let u = h.saved.users[at].clone()
+        if u.opens_with(password) && u.username == name { found = u.id.clone() }
+    }
+    found
+}
+
 /// `from`: the address that asks.
 pub fn Home.continue_login(mut h: Home, id: str, body: str, from: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
     let v = std.json.Value.parse(body) catch { _ => return json(mut out, "400 Bad Request", "{\"message\":\"Invalid JSON specified.\"}") }
     let now = seconds()
     let .Some(f) = h.flows.get_view(id) else { return json(mut out, "404 Not Found", "{\"message\":\"Invalid flow specified\"}") }
     if f.until < now || f.client != text_at(v, "client_id") { return json(mut out, "400 Bad Request", "{\"message\":\"Invalid client id\"}") }
-    // Checking a password takes a while on purpose; five wrong ones close the door for a minute, to that address only.
-    h.wrong.retain({ w => w.until > now })
-    let tried = h.wrong.find_index({ w => w.from == from })
-    if tried is .Some(i) { if h.wrong[i].count >= 5 { return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}")) } }
     let name = std.text.ascii_lower_str(text_at(v, "username").trim())
-    let found: str = ""
-    for u in h.saved.users {
-        if u.username == name && u.opens_with(text_at(v, "password")) { found = u.id.clone() }
-    }
+    let friend = false
+    for u in h.saved.users { if u.username == name { for f in h.friends { if f.0 == from && f.1 == u.id { friend = true } } } }
+    h.wrong.retain({ w => w.until > now })
+    if now >= h.checking + 60 { h.checking = now; h.checked = 0 }
+    if name.len() > 200 || h.failures(from) >= MOST_WRONG || !friend && (h.failures("@$name") >= MOST_NAMED || h.checked >= MOST_CHECKED) { return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}")) }
+    if !friend { h.checked += 1 }
+    let found = h.who_opens(name, text_at(v, "password"))
     if found.is_empty() {
-        if tried is .Some(i) { h.wrong[i].count += 1; h.wrong[i].until = now + 60 } else { h.wrong.push(Wrong { from: from.clone(), count: 1, until: now + 60 }) }
+        h.failed(from, now + 60)
+        if !friend { h.failed("@$name", now + 60) }
         return json(mut out, "200 OK", login_form(id, "{\"base\":\"invalid_auth\"}"))
     }
     h.wrong.retain({ w => w.from != from })
+    h.befriend(from, found)
     let .Some(f) = h.flows.remove(id) else { return }
     let code = random_hex(16)
     h.codes.insert(code.clone(), Code { client: f.client.clone(), user: found, challenge: f.challenge.clone(), until: now + 600 })
@@ -142,7 +172,8 @@ pub fn Home.revoke(mut h: Home, token: str) needs { std.sys.Clock } {
     h.touch()
 }
 
-pub fn Home.token(mut h: Home, request: Request, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
+/// `from`: the address that asks.
+pub fn Home.token(mut h: Home, request: Request, from: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
     if form(request, "action") == .Some("revoke") {
         h.revoke(form(request, "token") ?? "")
         return answer(mut out, "200 OK", "text/plain", "", [])
@@ -166,6 +197,7 @@ pub fn Home.token(mut h: Home, request: Request, mut out: std.bytes.Bytes) needs
             let user: str = ""
             for r in h.saved.refresh { if !token.is_empty() && same(r.token, token) && (client.is_empty() || r.client == client) { user = r.user.clone() } }
             if user.is_empty() { return refuse(mut out, "invalid_grant") }
+            h.befriend(from, user)
             let access = h.grant(user, token)
             json(mut out, "200 OK", "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"expires_in\":1800}")
         },

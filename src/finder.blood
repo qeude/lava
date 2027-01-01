@@ -25,14 +25,15 @@ fn two_be(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
 /// The name at `at` and what follows it. A name may end with that of another place in the packet, always an earlier one.
 fn name_at(b: [u8], at: u64) -> Option<(str, u64)> {
     let out: Vec<u8> = []
-    let (p, after, limit) = (at, 0u64, at)
+    let (p, after, limit, jumps) = (at, 0u64, at, 0u64)
     while p < b.len {
         let n = b[p].to_u64()
         if n == 0 { return .Some((std.text.ascii_lower_str(std.text.from_utf8_lossy(out)), if after == 0 { p + 1 } else { after })) }
         if n >= 192 {
             if p + 2 > b.len { return .None }
             let to = two_be(b, p) & 16383
-            if to >= limit { return .None }
+            jumps += 1
+            if to >= limit || jumps > 16 { return .None }
             if after == 0 { after = p + 2 }
             p = to
             limit = to

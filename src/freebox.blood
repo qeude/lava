@@ -76,7 +76,7 @@ fn Freebox.read(b: Freebox, mut session: str, trust: str, zone: time.TimeZone) -
         b.say(mut said, "lan_port $id speed", if up { (p.member("speed") ?? .None).show(zone) } else { "unknown" }, [])
     }
     // The hour it started, to the second: worked out from how long it has run, so it may move by one.
-    let since = wall() / 1000000000 - ((system.member("uptime_val") ?? .None).number() ?? 0.0).to_i64()
+    let since = wall() / 1000000000 - std.f64.clamp((system.member("uptime_val") ?? .None).number() ?? 0.0, 0.0, 4000000000.0).to_i64()
     b.say(mut said, "box", "home", [("in_zones", "[\"zone.home\"]"), ("IPv4", quote(word_at(line, "ipv4"))), ("IPv6", quote(word_at(line, "ipv6"))), ("connection_type", quote(word_at(line, "media"))),
         ("uptime", local_time(zone, since)), ("firmware_version", quote(word_at(system, "firmware_version"))), ("serial", quote(word_at(system, "serial")))])
     if hosts { for d in as_list(.Some(got[4].clone())) {

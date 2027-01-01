@@ -66,6 +66,7 @@ pub fn new_hub(v: Vaulted, seed: [u8], now: u64) -> Option<Hub> {
     for t in v.nodes { h.peers.push(peer_of(t, now)) }
     .Some(h)
 }
+fn ip4_of(s: str) -> Option<std.sys.Ipv4Addr> { .Some(std.sys.Ipv4Addr.parse(s) catch { _ => return .None }) }
 fn ip_of(s: str) -> Option<std.sys.Ipv6Addr> { .Some(std.sys.Ipv6Addr.parse(s) catch { _ => return .None }) }
 fn peer_of(t: Tenant, now: u64) -> Peer {
     let p = Peer { id: t.id, late: now + GRACE * SECOND, again: now }
@@ -534,7 +535,8 @@ pub fn Hub.packet(mut h: Hub, b: [u8], from: std.sys.SocketAddr, now: u64) needs
     if l.code == 5 { h.reported(k, l, p, now); return }
     if h.peers[k].chat == l.chat && h.peers[k].stage is .Filling {
         if l.code == 4 {
-            let span = uint_in(l.body, p, 2) ?? PULSE
+            // Never longer than what was asked for.
+            let span = std.num.min(uint_in(l.body, p, 2) ?? PULSE, SLOW_PULSE)
             h.mail.close(l.chat, now)
             h.peers[k].sub = uint_in(l.body, p, 0) ?? 0
             // The time to say it five times if it gets lost.

@@ -15,16 +15,15 @@ pub fn header(head: str, name: str) -> str {
     ""
 }
 
-pub enum Parsed { More, Bad, Got { request: Request, used: u64 } }
+/// `need`: nothing can be told before that many bytes are there.
+pub enum Parsed { More { need: u64 }, Bad, Got { request: Request, used: u64 } }
 
 /// The first whole request of `rx`.
 pub fn parse_request(rx: [u8]) -> Parsed {
     let n = rx.len()
-    let end: u64 = 0
-    for i in 3..std.num.min(n, MAX_HEAD) {
-        if rx[i] == '\n' && rx[i - 1] == '\r' && rx[i - 2] == '\n' && rx[i - 3] == '\r' { end = i + 1; break }
-    }
-    if end == 0 { return if n >= MAX_HEAD { .Bad } else { .More } }
+    let most = std.num.min(n, MAX_HEAD)
+    let end = std.bytes.find(rx, 0, most, std.bytes.of_str("\r\n\r\n")) + 4
+    if end > most { return if n >= MAX_HEAD { .Bad } else { .More { need: n + 1 } } }
     let head = std.text.from_utf8_lossy(rx[..end])
     let first = head.lines()[0].split(" ")
     if first.len() < 3 || !first[1].starts_with("/") { return .Bad }
@@ -33,7 +32,7 @@ pub fn parse_request(rx: [u8]) -> Parsed {
     let length = header(head, "content-length")
     let size = if length.is_empty() { 0 } else { std.num.parse_u64(length) ?? (MAX_BODY + 1) }
     if size > MAX_BODY { return .Bad }
-    if n < end + size { return .More }
+    if n < end + size { return .More { need: end + size } }
     let mark = first[1].find("?") ?? first[1].len()
     .Got {
         request: Request {

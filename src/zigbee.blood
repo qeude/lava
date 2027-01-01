@@ -517,11 +517,12 @@ fn Hive.hears(mut h: Hive, thing: u64, cluster: u64, attribute: u64, value: i64,
     if cluster == 0 && attribute == 0x4000 { h.things[thing].memo.build = words.clone(); h.dirty = true; return }
     let v = value
     if thing == REMOTE && cluster == 1 && attribute == 33 {
+        v = std.num.clamp(value, 0, 255)
         if h.things[REMOTE].memo.build.is_empty() {
             let i = h.take_on(.Build, REMOTE)
-            h.duties[i].value = value
+            h.duties[i].value = v
             h.post(REMOTE, h.duties[i].id, way_to(0), zcl_read([0x4000]), now)
-        } else if h.things[REMOTE].old_count() { v = value * 2 }
+        } else if h.things[REMOTE].old_count() { v = v * 2 }
     }
     h.things[thing].memo.known.insert("$cluster:$attribute", v)
     h.dirty = true
