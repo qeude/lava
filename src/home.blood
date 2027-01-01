@@ -45,6 +45,7 @@ pub struct Place { name: str, latitude: f64, longitude: f64, elevation: i64, rad
 pub struct Saved { instance: str, users: Vec<User>, refresh: Vec<Refresh>, phones: Vec<Phone>, entities: Vec<Entity>, data: Map<str, str>, off: Vec<str> = [], names: Map<str, str> = Map.new(), matter: Settlers = Settlers {} }
 
 pub struct Access { user: str, refresh: str, until: u64 }
+/// `from`: an address, or "@" and a user name.
 pub struct Wrong { from: str, count: u64, until: u64 }
 pub struct Flow { client: str, redirect: str, challenge: str, until: u64 }
 pub struct Code { client: str, user: str, challenge: str, until: u64 }
@@ -96,7 +97,10 @@ pub struct Home {
     news: Vec<News>,
     timers: Vec<Timer>,
     posts: Vec<Post>,
-    wrong: Vec<Wrong> = [],     // the addresses that gave wrong passwords lately
+    wrong: Vec<Wrong> = [],     // the addresses that gave wrong passwords lately, and the names they were for
+    checked: u64 = 0, checking: u64 = 0,  // the passwords checked for strangers in the minute that began at `checking`
+    friends: Vec<(str, str)> = [],        // the addresses that signed in, with the user they signed in
+    proxies: Vec<u32> = [],               // the addresses whose X-Forwarded-For is believed
     revoked: Vec<str> = [],     // refresh tokens whose connections must close
     recipes: Vec<Recipe> = [],          // automations and scripts
     doing: Vec<Doing> = [],             // their runs

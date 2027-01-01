@@ -22,7 +22,7 @@ const MAX_EACH: u64 = 64         // of one address
 const MAX_PENDING: u64 = 8388608   // bytes a client may leave unread before it is dropped
 
 @derive(std.Json)
-struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false, language: str = "" }
+struct Settings { version: str, time_zone: str, place: Place, listen: str = "127.0.0.1", announce: bool = false, trial: bool = false, mute: bool = false, language: str = "", proxies: Vec<str> = [] }
 
 struct Conn {
     from: u32,                     // the address it came from
@@ -117,11 +117,17 @@ fn bearer(server: Server, request: Request) -> Option<User> needs { std.sys.Cloc
     server.home.user_of(given[7..].clone().trim())
 }
 
-/// Who asks: the address of the connection, or the one the proxy of this machine gives for it.
-fn asker(c: Conn, request: Request) -> str {
+/// Who asks: the address of the connection, or the one a proxy of the house gives for it. Only the last value is the proxy's own: the others are what it was told.
+fn asker(server: Server, c: Conn, request: Request) -> str {
     let told = header(request.head, "x-forwarded-for").split(",")
-    let last = told[told.len() - 1].trim()
-    if c.from == LOOPBACK && !last.is_empty() && last.len() <= 64 { last } else { "${c.from}" }
+    if server.home.proxies.contains(c.from) { if caller(told[told.len() - 1].trim()) is .Some(who) { return who } }
+    "${c.from}"
+}
+/// An address as the limits know it. Of IPv6 only the first half: one customer has all the rest.
+pub fn caller(address: str) -> Option<str> {
+    if ip4_of(address) is .Some(ip) { return .Some("${ip.addr}") }
+    if ip_of(address) is .Some(ip) { return .Some(if ip.hi == 0 && ip.lo >> 32 == 0xffff { "${ip.lo & 0xffffffff}" } else { "${ip.hi}/64" }) }
+    .None
 }
 
 fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys } {
@@ -192,8 +198,8 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
         if path == "/auth/providers" { return json(mut c.outbox, "200 OK", "{\"providers\":[{\"name\":\"Home Assistant Local\",\"id\":null,\"type\":\"homeassistant\"}],\"preselect_remember_me\":true}") }
         if path == "/auth/authorize" && get { return send_file(server.web, request, "/authorize.html", false, mut c.outbox) }
         if path == "/auth/login_flow" && post { return server.home.begin_login(request.body, mut c.outbox) }
-        if path.starts_with("/auth/login_flow/") && post { return server.home.continue_login(path[17..].clone(), request.body, asker(c, request), mut c.outbox) }
-        if path == "/auth/token" && post { return server.home.token(request, mut c.outbox) }
+        if path.starts_with("/auth/login_flow/") && post { return server.home.continue_login(path[17..].clone(), request.body, asker(server, c, request), mut c.outbox) }
+        if path == "/auth/token" && post { return server.home.token(request, asker(server, c, request), mut c.outbox) }
         if path == "/auth/revoke" && post {
             server.home.revoke(form(request, "token") ?? "")
             return answer(mut c.outbox, "200 OK", "application/octet-stream", "", [])
@@ -559,8 +565,10 @@ fn load(dir: str, release: str) -> Home needs { std.sys.Fs, std.sys.Random, std.
     for i in 0..saved.entities.len() { index.insert(saved.entities[i].id.clone(), i) }
     // The language of the house: French, or English for any other.
     let language = if settings.language.is_empty() { word_at(read_json(std.sys.Fs.read_text("$release/config.json") ?? "{}"), "language") } else { settings.language.clone() }
+    let proxies: Vec<u32> = [LOOPBACK]
+    for p in settings.proxies { proxies.push(std.sys.Ipv4Addr.parse(p)?.addr) }
     Home {
-        language: if language == "fr" { "fr" } else { "en" },
+        proxies, language: if language == "fr" { "fr" } else { "en" },
         listen: settings.listen.clone(), announce: settings.announce, trial: settings.trial, mute: settings.mute, dir: dir.clone(), release: release.clone(), version: settings.version, place: settings.place, zone: time.load_system(settings.time_zone)?, time_zone: settings.time_zone.clone(), saved, index,
         access: Map.new(), flows: Map.new(), codes: Map.new(), notices: [], listening: Map.new(),
         news: [], timers: [], posts: [], dirty: 0,
