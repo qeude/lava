@@ -1,0 +1,75 @@
+# The house
+
+A house is one folder. With Docker it is the volume `lava`, seen as `/house` in the container. Lava reads it when it starts: restart it after a change, with `docker restart lava` or `systemctl --user restart lava`.
+
+To change a file in the volume, such as `home.json`, take it out, edit it, and put it back:
+
+```sh
+docker exec lava cat /house/home.json > home.json
+docker exec -i lava sh -c 'cat > /house/home.json' < home.json && docker restart lava
+```
+
+## Files
+
+| File | |
+|---|---|
+| `home.json` | the settings below |
+| `modules.json`, `modules/` | [your devices](modules.md) |
+| `devices.json` | [the devices and services that Lava knows by itself](devices.md) |
+| `automations.yaml`, `scripts.yaml`, `blueprints/` | [automations](automations.md) |
+| `state.json` | the accounts, the phones and the last states. Lava writes it: change it only when Lava is stopped |
+| `home-assistant_v2.db` | the history of the last ten days, in Home Assistant's format |
+| `bridge.json`, `accessories.json` | the pairing with Apple Home |
+| `backups/` | the nightly backups, when they are [set up](devices.md#a-backup-each-night) |
+
+The folder holds keys. Keep it readable by its user only.
+
+## Settings
+
+`lava new` writes `home.json`:
+
+```json
+{
+  "version": "2026.12.4",
+  "time_zone": "Europe/Paris",
+  "place": { "name": "Home", "latitude": 48.85, "longitude": 2.35, "elevation": 0, "radius": 100.0 },
+  "listen": "127.0.0.1",
+  "announce": false,
+  "trial": false,
+  "mute": false,
+  "language": "en"
+}
+```
+
+| Field | |
+|---|---|
+| `version` | The version of Home Assistant that the app is told. Leave it. |
+| `time_zone` | A name such as `Europe/Paris`. |
+| `place` | For the sun, the weather, and who is at home: `radius` is in metres. |
+| `listen` | `127.0.0.1` for this machine only, `0.0.0.0` for the others too. The Docker image sets it. |
+| `announce` | `true` lets the app find the house by itself, through Avahi, which must run on the machine. |
+| `language` | `en` or `fr`, for the notifications and the names that Lava gives. The interface follows each person's own choice. |
+| `mute` | `true` starts a copy that touches nothing: no order, no module, no notification. Use it to try a copy of a real house. |
+| `trial` | Set by the trial of `tools/takeover.sh`. Leave it. |
+
+## People
+
+Stop Lava, add the account, and start it again. The password comes on the standard input and has at least 10 characters.
+
+```sh
+docker stop lava
+read -rsp 'Password: ' P; printf %s "$P" | docker run -i --rm -v lava:/house ghcr.io/qeude/lava user Bob bob guest
+docker start lava
+```
+
+With `guest`, the person is not an administrator. In the editor of the dashboard, `visible` says who sees a screen: Lava does not send it to the others.
+
+## The phone app
+
+Install the official Home Assistant app, and give it the address of Lava, such as `http://192.168.1.20:8123`. It brings its sensors, its location and its notifications. Notifications go through the same relay as those of Home Assistant.
+
+Away from home, use a private network such as [Tailscale](https://tailscale.com). Do not open the port to the internet.
+
+## Apple Home
+
+Lava keeps the pairing that a Home Assistant already had, on port 21064, when the house was made by `tools/takeover.sh`.

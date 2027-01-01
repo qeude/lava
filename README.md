@@ -38,7 +38,17 @@ docker run -d --name lava --restart unless-stopped -p 8123:8123 -v lava:/house g
 
 Open `http://localhost:8123`, or give the address of the machine to the Home Assistant app. The house is empty: [add a device](docs/modules.md).
 
-[docs/install.md](docs/install.md) has the rest: without Docker, updates, backups, and how to move from a Home Assistant that runs.
+## Documentation
+
+| | |
+|---|---|
+| [Install](docs/install.md) | without Docker, updates, backups, and how to move from a Home Assistant that runs |
+| [The house](docs/house.md) | its files and settings, people, the phone app |
+| [Modules](docs/modules.md) | bring your own devices |
+| [Automations](docs/automations.md) | automations, scripts and templates, with examples |
+| [Devices and services](docs/devices.md) | weather, groups, nightly backup, Matter, printer |
+| [How it works](docs/how-it-works.md) | the threads, and an order from end to end |
+| [When something is wrong](docs/troubleshooting.md) | what you see, and what to do |
 
 ## What it does
 
@@ -51,7 +61,7 @@ Open `http://localhost:8123`, or give the address of the machine to the Home Ass
 - Devices: Meross plugs, a Xiaomi fan, a Dreame vacuum, Sonos, a Freebox, Velux shutters, an Ember mug, a Govee thermometer, a Midea air
   conditioner, a Bambu Lab A1 mini printer, an IKEA bulb and remote over Zigbee, and the usual Matter devices.
 - The history stays in Home Assistant's own database format, so it can go back.
-- An encrypted backup each night.
+- An encrypted backup each night, [once it has a password](docs/devices.md#a-backup-each-night).
 
 [PARITY.md](PARITY.md) says what was compared with Home Assistant, what was only tried on simulators, and what is left out.
 

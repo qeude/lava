@@ -4,6 +4,7 @@ A home server in Blood that the official Home Assistant app and interface take f
 
 - Build, checks and layout: [CONTRIBUTING.md](CONTRIBUTING.md). Read it before you change code.
 - Modules, the protocol for outside devices: [docs/modules.md](docs/modules.md). Read it to add a device, and update it with any change to `src/modules.blood`.
+- What people read to use it: [docs/](docs/README.md). A change to a setting, a message or a file of the house goes there too.
 - Blood is younger than your training: `blood guide` and `blood guide std` are its manual, and `blood show NAME` gives a signature.
 
 ## Before you finish

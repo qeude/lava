@@ -1,0 +1,52 @@
+# How it works
+
+```mermaid
+flowchart LR
+    app[Phone app and browser] -- HTTP and WebSocket --> main
+    apple[Apple Home] --> main
+    subgraph lava[Lava]
+        main[One thread<br>clients, states, automations]
+        main -- orders --> drivers[One thread for each<br>kind of device]
+        drivers -- reports --> main
+        main --> book[History]
+    end
+    drivers --> devices[Devices]
+    drivers <-- lines of JSON --> modules[Your modules]
+```
+
+## One thread answers everybody
+
+One thread holds the house: the states, the people, the automations and the connections. It never waits for a device or a disk. Each kind of device has a thread of its own, and so do the history and the notifications. They talk by channels.
+
+So a device that does not answer slows nobody, and no two threads change the house at once.
+
+## An order, from end to end
+
+1. You press a lamp in the app, which sends `light.turn_on` on its WebSocket.
+2. The main thread checks who you are and what you may do. It sends an order to the thread of this device, with a context that says who asked.
+3. That thread talks to the device, then reports what became of it.
+4. The main thread changes the state, and tells the clients that watch it.
+5. The automations that wait for this change start. The history writes it down.
+
+The state changes when the device has answered, and not when you press. An entity is `unavailable` until its device has spoken.
+
+## Modules
+
+A module is a process of its own, which exchanges lines of JSON with Lava. If it stops, its entities become unavailable, and Lava starts it again. [Modules](modules.md) has the whole protocol.
+
+## Why the app believes it
+
+The app and the interface speak to Home Assistant by a protocol, with the same names, the same answers and the same mistakes. Lava gives those of version 2026.12.4. The interface itself is the official one, built from its sources with small additions: the files that the browser gets are those of Home Assistant.
+
+[PARITY.md](../PARITY.md) says how this was compared, and what is left out.
+
+## What protects what
+
+| What | How |
+|---|---|
+| Passwords | kept as a slow hash only |
+| Keys of the devices | in the folder of the house, never in the log, and given to other programs on their standard input |
+| Secure connections to the outside | made by `openssl` and `curl`, since Blood's own code for this has not been audited |
+| What the network sends | read with limits. A request that fails gets an error, and does not stop the server. `ref/hostile.sh` tries it on each change |
+
+Lava speaks plain HTTP. Somebody who listens to your network can read what you send: use a network you trust, or a private one such as Tailscale. A module runs as the same user as Lava and can read the whole house: install only those you trust.
