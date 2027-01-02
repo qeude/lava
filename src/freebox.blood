@@ -100,7 +100,7 @@ pub fn work_freebox(b: Freebox, trust: str, zone: time.TimeZone, orders: std.syn
         if order is .Some(o) {
             for (key, path) in [("reboot", "system/reboot/"), ("mark_calls_as_read", "call/log/mark_all_as_read/")] {
                 if b.entities.lookup(key) != .Some(o.entity.clone()) || o.service != "press" { continue }
-                if b.ask(mut session, "POST", [path.clone()], trust).is_empty() { let _ = reports.try_send(Report { entity: o.entity.clone(), state: "", trouble: "the Freebox did not take it" }) }
+                if b.ask(mut session, "POST", [path.clone()], trust).is_empty() { let _ = reports.try_send(o.failed("the Freebox did not take it")) }
                 due = 0
             }
             continue

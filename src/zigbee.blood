@@ -547,7 +547,7 @@ fn Hive.hears(mut h: Hive, thing: u64, cluster: u64, attribute: u64, value: i64,
 fn Hive.say(mut h: Hive, thing: u64, role: str, state: str, more: Vec<(str, str)>, context: str, user: str) {
     if h.things[thing].set.entities.lookup(role) is .Some(e) { h.said.push(Report { entity: e.clone(), state: state.clone(), more: more.clone(), context: context.clone(), user: user.clone() }) }
 }
-fn Hive.trouble(mut h: Hive, order: Option<Order>, why: str) { if order is .Some(o) { h.said.push(Report { entity: o.entity.clone(), state: "", trouble: why.clone() }) } }
+fn Hive.trouble(mut h: Hive, order: Option<Order>, why: str) { if order is .Some(o) { h.said.push(o.failed(why)) } }
 
 fn Hive.show_all(mut h: Hive, thing: u64) needs { std.sys.Clock } {
     let roles: Vec<str> = []
@@ -867,7 +867,7 @@ fn Hive.tick(mut h: Hive, now: u64) needs { std.sys.Clock, std.sys.Random } {
 
 /// The dongle is gone: nothing can be said of the devices any more.
 fn Hive.go_dark(mut h: Hive) needs { std.sys.Clock } {
-    for d in h.duties { if d.order is .Some(o) { h.said.push(Report { entity: o.entity.clone(), state: "", trouble: "the dongle is gone" }) } }
+    for d in h.duties { if d.order is .Some(o) { h.said.push(o.failed("the dongle is gone")) } }
     h.duties = []
     h.asks = []
     h.busy = false

@@ -83,6 +83,6 @@ pub fn Plug.obey(p: Plug, mut s: PlugState, o: Order, mut said: Vec<Report>) nee
     if o.entity == p.refresh || o.entity == p.reload { s.slow = 0; return p.poll(mut s, mut said) }
     let on = o.service == "turn_on"
     let done = if o.entity == p.outlet { p.ask("SET", "Appliance.Control.ToggleX", "{\"togglex\":{\"channel\":0,\"onoff\":${if on { "1" } else { "0" }}}}") } else { p.ask("SET", "Appliance.System.DNDMode", "{\"DNDMode\":{\"mode\":${if on { "0" } else { "1" }}}}") }
-    if done is .None { said.push(Report { entity: o.entity.clone(), state: "", trouble: "${p.name} did not answer" }); s.due = 0; return }
+    if done is .None { said.push(o.failed("${p.name} did not answer")); s.due = 0; return }
     if o.entity == p.dnd { p.say_dnd(o.context, o.user, mut said) } else { said.push(Report { entity: o.entity.clone(), state: if on { "on" } else { "off" }, context: o.context.clone(), user: o.user.clone() }) }
 }

@@ -277,7 +277,8 @@ pub fn Home.welcome(mut h: Home, w: Word) needs { std.sys.Fs, std.sys.Clock, std
         .Away => for e in h.saved.entities.clone() { if e.platform == "matter" && e.state != "unavailable" { h.show_matter(e.id, "unavailable", [], "", "") } },
         .Said { unique, state, more, context, user } => if h.saved.matter.ids.lookup(unique) is .Some(id) { h.show_matter(id, state, more, context, user) },
         .Answer { ticket, code, body } => h.news.push(.Reply { ticket: ticket.clone(), code: code.clone(), body: body.clone() }),
-        .Trouble { what, why } => h.complain(h.saved.matter.ids.lookup(what) ?? what, why),
+        // About an entity, it is an order that failed.
+        .Trouble { what, why } => if h.saved.matter.ids.lookup(what) is .Some(id) { h.complain(id, why); h.regret(id) } else { h.complain(what, why) },
     }
 }
 

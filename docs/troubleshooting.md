@@ -15,6 +15,7 @@ Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
 | `it may not fire the event ...` | A phone fires its own events only. Give yours another name |
 | The house is empty | That is how it starts. [Add a device](port.md) |
 | An entity is `unavailable` | Its device has not answered, or its module stopped: [`lava module HOUSE list`](modules.md#the-modules-of-a-house) says which |
+| `The device did not carry out the last order, or did not confirm it` | Look for the name of the entity in the log: it says what the device answered, or that nothing came for 30 seconds. The device may have done it all the same |
 | `module X: can't run ...` | The program is not there. The Docker image has Python 3, `curl` and `openssl`, and for more you make an image `FROM ghcr.io/qeude/lava` |
 | `module X stopped, and starts again` | `lava module HOUSE check X` runs it and says what is wrong |
 | An automation does not appear | It has something that Lava does not know. The log and the notifications of the interface [say what](automations.md#what-is-not) |
