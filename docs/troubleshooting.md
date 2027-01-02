@@ -6,6 +6,7 @@ Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
 |---|---|
 | Another machine does not reach Lava | Without Docker, put `"listen": "0.0.0.0"` in `home.json`. Then look at the firewall of the machine |
 | `can't start: home.json, state.json or the port` | One of the two is not valid JSON, or something else has the port 8123, such as a Home Assistant. `python3 -m json.tool home.json` says where a mistake is |
+| The service stops at once, with `226/NAMESPACE` or `217/USER` | The system does not let your programs make namespaces, which [lock Lava in](install.md#locked-in). `sysctl kernel.apparmor_restrict_unprivileged_userns` says so on Ubuntu when it is 1. Allow them, or take the lines from `PrivateUsers` to `InaccessiblePaths` out of `lava.service` |
 | `a password needs 10 characters` | Choose a longer one |
 | The right password is refused | After five wrong ones, wait for a minute. If this happens to everybody behind a proxy, give Lava [the address of the proxy](house.md#the-phone-app) |
 | A cover of Sonos does not appear | Lava takes covers from the speaker and from the internet only, not from a music server at a private address |

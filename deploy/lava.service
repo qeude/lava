@@ -7,7 +7,32 @@ StartLimitIntervalSec=0
 ExecStart=%h/lava/lava serve %h/lava/house %h/lava/web %h/lava/release 8123
 Environment=MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072
 UMask=0077
+
+# What Lava sees of the machine: its own folder, where it writes to the house only, and nothing else of your home. See "Locked in" in docs/install.md.
 NoNewPrivileges=yes
+PrivateUsers=yes
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/lava
+BindPaths=%h/lava/house
+ProtectSystem=strict
+ReadWritePaths=%h/lava/house
+PrivateTmp=yes
+# Who may speak to these commands the whole machine.
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/podman
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
 MemoryHigh=200M
 # Lava needs a quarter of it. Beyond, what it started is stopped first (a film, a backup), and the machine keeps going: this fits a Raspberry Pi of 512 MB.
 MemoryMax=320M
