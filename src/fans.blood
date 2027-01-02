@@ -187,7 +187,7 @@ pub fn work_fan(fans: Vec<Fan>, orders: std.sync.Channel<Order>, reports: std.sy
                 if !fans[i].all().contains(o.entity) { continue }
                 let wrong = fans[i].obey(mut talks[i], o)
                 said = fans[i].read(mut talks[i], o.context, o.user)
-                if !wrong.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+                if !wrong.is_empty() { said.push(o.failed(wrong)) }
             } else {
                 said = fans[i].read(mut talks[i], "", "")
                 missed[i] = if said.is_empty() { missed[i] + 1 } else { 0 }

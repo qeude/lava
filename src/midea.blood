@@ -576,8 +576,9 @@ fn Unit.publish(mut u: Unit, w: Wire) needs { Airs } {
     w.bell.wake()
 }
 
-fn Wire.refuse(w: Wire, why: str) {
-    let r = Report { entity: w.midea.entity.clone(), state: "", trouble: why.clone() }
+fn Wire.refuse(w: Wire, o: Order, why: str) {
+    let r = o.failed(why)
+    r.entity = w.midea.entity.clone()
     let _ = w.reports.try_send(move r)
     w.bell.wake()
 }
@@ -677,13 +678,13 @@ fn Unit.converse(mut u: Unit, w: Wire, fd: std.os.Fd, mut poll: std.sys.Poller) 
             match move w.inbox.try_recv() { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => return, .Err(.Empty) => () }
             let .Some(o) = order else { break }
             let (wanted, wrong) = u.plan(o, now)
-            if !wrong.is_empty() { w.refuse(wrong) }
+            if !wrong.is_empty() { w.refuse(o, wrong) }
             let .Some(a) = wanted else { continue }
             u.context = o.context.clone()
             u.user = o.user.clone()
             u.cause_ends = now + AIR_HOLD
             let frame = u.message(2, a.body())
-            if !t.send(fd, device, frame) { w.refuse("the air conditioner did not take ${o.service}"); return }
+            if !t.send(fd, device, frame) { w.refuse(o, "the air conditioner did not take ${o.service}"); return }
             u.asked = .Some(a)
             u.asked_at = now
             u.publish(w)
@@ -785,7 +786,7 @@ fn Unit.live(mut u: Unit, w: Wire, mut poll: std.sys.Poller) needs { Airs } {
         pause = if was_up && std.sys.Clock.now() - from > AIR_HOLD { 0 } else { std.num.clamp(pause * 2, 5000000000, 60000000000) }
         let end = std.sys.Clock.now() + pause
         while true {
-            match move w.inbox.try_recv() { .Ok(o) => { w.refuse("the air conditioner does not answer: ${o.service} is lost"); continue }, .Err(.Closed) => return, .Err(.Empty) => () }
+            match move w.inbox.try_recv() { .Ok(o) => { w.refuse(o, "the air conditioner does not answer: ${o.service} is lost"); continue }, .Err(.Closed) => return, .Err(.Empty) => () }
             if std.sys.Clock.now() >= end { break }
             air_wait(mut poll, end)
         }

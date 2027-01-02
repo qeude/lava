@@ -30,6 +30,8 @@ So a device that does not answer slows nobody, and no two threads change the hou
 
 The state changes when the device has answered, and not when you press. An entity is `unavailable` until its device has spoken.
 
+When the device says that it could not do it, a notification of the interface names it, and the log says why. So does an order to turn on or off a light, a switch, a fan, a humidifier or a siren that nothing has confirmed after 30 seconds. The notification leaves when an order to this device succeeds.
+
 ## Modules
 
 A module is a process of its own, which exchanges lines of JSON with Lava. If it stops, its entities become unavailable, and Lava starts it again. A module that is added, changed or taken out needs no restart. [Modules](modules.md) has the whole protocol.

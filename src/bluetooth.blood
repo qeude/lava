@@ -387,7 +387,7 @@ fn Bluetooth.turn(at: Bluetooth, mut c: Cup, mut w: Watch, mut b: Bus, fd: std.o
     }
     if order is .Some(o) { if at.has(o.entity) {
         let wrong = at.serve(mut c, mut b, fd, o)
-        if !wrong.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+        if !wrong.is_empty() { said.push(o.failed(wrong)) }
         w.due = 0
     } }
     if at.mug.is_empty() || now < w.due { return }
@@ -413,7 +413,7 @@ pub fn work_bluetooth(at: Bluetooth, orders: std.sync.Channel<Order>, reports: s
         if at.bus.is_empty() { match move orders.recv_timeout(3600000000000) { .Err(.Closed) => return, _ => continue } }
         let fd = std.sys.Unix.connect(at.bus) catch { _ => {
             match move orders.recv_timeout(15000000000) {
-                .Ok(o) => if at.has(o.entity) { let _ = reports.try_send(Report { entity: o.entity.clone(), state: "", trouble: "Bluetooth does not answer" }); bell.wake() },
+                .Ok(o) => if at.has(o.entity) { let _ = reports.try_send(o.failed("Bluetooth does not answer")); bell.wake() },
                 .Err(.Closed) => return, .Err(.Timeout) => (),
             }
             continue

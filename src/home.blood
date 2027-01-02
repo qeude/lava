@@ -107,6 +107,7 @@ pub struct Home {
     doing: Vec<Doing> = [],             // their runs
     happenings: Vec<Happening> = [], count: u64 = 0, minute: i64 = 0,
     commands: Vec<Command> = [],        // for the devices
+    hoped: Vec<Hoped> = [],             // the orders that nothing confirmed yet
     made: Map<str, str> = Map.new(),    // the devices of the modules, as the interface reads them
     mirrors: Vec<Mirror> = [], groups: Vec<Group> = [], scripted: Vec<Scripted> = [],
     lowered: Vec<str> = [],             // the covers whose last move was down: toggle then opens them

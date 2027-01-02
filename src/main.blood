@@ -589,10 +589,12 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         if server.look { server.look = false; let _ = looks.try_send("") }
         for e in move std.mem.take(mut server.home.errands) { let _ = errands.try_send(move e) }
         server.home.run_due()
+        server.home.give_up(seconds())
         server.home.think()
         // Each kind of device has its thread, so that a slow one holds up nobody; each takes what is for it.
         for c in std.mem.take(mut server.home.commands) {
             if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${one_line("${c.service} ${c.entity}")}"); continue }
+            server.home.hope(c.entity, c.service)
             let o = Order { entity: c.entity.clone(), service: c.service.clone(), data: c.data.json(server.home.zone), context: c.context.clone(), user: c.user.clone() }
             if server.home.entity(o.entity) is .Some(e) { o.owner = e.platform.clone() }
             if from_module(o.owner) { let _ = orders[12].try_send(o); continue }

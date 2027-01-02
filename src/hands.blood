@@ -27,6 +27,40 @@ pub struct Order { entity: str, service: str, data: str, context: str, user: str
 /// `module`: the module that says it, `name`: what it calls the entity, `device`: what it is a part of, `gone`: the entity leaves, or the whole module when none is named.
 pub struct Report { entity: str, state: str, more: Vec<(str, str)> = [], context: str = "", user: str = "", trouble: str = "", module: str = "", name: str = "", device: str = "", gone: bool = false }
 
+/// What became of an order that its device did not carry out. Its context says that somebody, or an automation, waits for it.
+pub fn Order.failed(o: Order, why: str) -> Report { Report { entity: o.entity.clone(), state: "", trouble: why.clone(), context: o.context.clone(), user: o.user.clone() } }
+
+/// An order to turn something on or off that nothing has confirmed yet.
+pub struct Hoped { entity: str, state: str, until: u64 }
+const HOPE: u64 = 30   // seconds a device has to say that it did it
+
+/// An order leaves for its device. One that turns on or off what says "on" and "off" is waited for.
+pub fn Home.hope(mut h: Home, entity: str, service: str) needs { std.sys.Clock } {
+    let state = match service { "turn_on" => "on", "turn_off" => "off", _ => return }
+    let p = std.text.split_once(entity, ".") catch { _ => return }
+    if !among(p.before, ["light", "switch", "fan", "siren", "humidifier"]) { return }
+    let .Some(e) = h.entity(entity) else { return }
+    // The last order is the one that counts.
+    h.hoped.retain({ x => x.entity != entity })
+    if e.state != state { h.hoped.push(Hoped { entity: entity.clone(), state: state.clone(), until: seconds() + HOPE }) }
+}
+
+/// Says which orders were waited for in vain.
+pub fn Home.give_up(mut h: Home, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    let late = h.hoped.filter { x => x.until <= now }
+    if late.is_empty() { return }
+    h.hoped.retain({ x => x.until > now })
+    for x in late { h.complain(x.entity, "not ${x.state} $HOPE s after the order"); h.regret(x.entity) }
+}
+
+fn regret_of(entity: str) -> str { "lava_order_${entity.replace(".", "_")}" }
+/// Tells people that an order was not carried out: one notice for each entity, until an order to it succeeds.
+fn Home.regret(mut h: Home, entity: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(e) = h.entity(entity) else { return }
+    h.hoped.retain({ x => x.entity != entity })
+    h.notify(regret_of(entity), e.name, h.says("The device did not carry out the last order, or did not confirm it. The log says more.", "L'appareil n'a pas exécuté le dernier ordre, ou ne l'a pas confirmé. Le journal en dit plus."))
+}
+
 /// The entities of the devices; each stays "unavailable" until its device answers.
 pub fn Home.equip(mut h: Home, gear: Gear) needs { std.sys.Clock, std.sys.Random } {
     for p in gear.plugs {
@@ -114,7 +148,12 @@ fn Home.place(mut h: Home, id: str, name: str, platform: str, device: str, state
 
 /// Takes in what the devices said.
 pub fn Home.learn(mut h: Home, r: Report) needs { std.sys.Clock, std.sys.Random } {
-    if !r.trouble.is_empty() { h.complain(r.entity, r.trouble) }
+    if !r.trouble.is_empty() { h.complain(r.entity, r.trouble); if !r.context.is_empty() { h.regret(r.entity) } }
+    else if !r.state.is_empty() && r.state != "unavailable" {
+        let done = h.hoped.any({ x => x.entity == r.entity && x.state == r.state })
+        if done { h.hoped.retain({ x => x.entity != r.entity }) }
+        if done || !r.context.is_empty() { h.dismiss(regret_of(r.entity)) }
+    }
     if !r.module.is_empty() { h.admit(r); return }
     if r.entity == "notice" { if r.more[1].1.is_empty() { h.dismiss(r.state) } else { h.notify(r.state, r.more[0].1, r.more[1].1) }; return }
     if r.state.is_empty() && r.more.is_empty() { return }

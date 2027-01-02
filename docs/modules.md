@@ -84,7 +84,7 @@ When its standard input closes, the module must end.
 ```
 
 - Only `entity` is needed. What you leave out stays as it was; an attribute that is `null` stays, with no value.
-- After an order, say what became of the device. Until then the page shows the old state.
+- After an order, say what became of the device. Until then the page shows the old state. An order to turn on or off that is not confirmed within 30 seconds is told to people as one that failed.
 - When the device does not answer, say `"state": "unavailable"`.
 - `device` is the device it is a part of, as said below.
 - The kinds are `alarm_control_panel`, `binary_sensor`, `button`, `climate`, `cover`, `date`, `datetime`, `device_tracker`, `event`, `fan`, `humidifier`, `lawn_mower`, `light`, `lock`, `media_player`, `number`, `remote`, `select`, `sensor`, `siren`, `switch`, `text`, `time`, `update`, `vacuum`, `valve` and `water_heater`. Their states and attributes are those of [Home Assistant](https://developers.home-assistant.io/docs/core/entity).

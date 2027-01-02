@@ -20,3 +20,33 @@ test "the devices of a module, and its leaving" {
         assert h.entity("light.shelf") is .None && h.entity("valve.garden") is .None && !h.devices().contains("made_up:strip")
     }
 }
+
+test "an order that fails is told, until one succeeds" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        h.add("light.shelf", "Shelf", "", "", "off", Map.new())
+        h.notices.clear()
+        let o = Order { entity: "light.shelf", service: "turn_on", data: "", context: "c", user: "u" }
+        // What a device says is wrong by itself is for the log only.
+        h.learn(Report { entity: "light.shelf", state: "", trouble: "slow" })
+        assert h.notices.is_empty()
+        h.learn(o.failed("no answer"))
+        h.learn(o.failed("no answer"))
+        assert h.notices.len() == 1 && h.notices[0].title == "Shelf"
+        h.learn(Report { entity: "light.shelf", state: "on", context: "c" })
+        assert h.notices.is_empty()
+        // Nothing is waited for when it is already so, and what is confirmed is not waited for any more.
+        h.hope("light.shelf", "turn_on")
+        h.hope("button.bell", "press")
+        assert h.hoped.is_empty()
+        h.hope("light.shelf", "turn_off")
+        h.learn(Report { entity: "light.shelf", state: "off" })
+        assert h.hoped.is_empty()
+        // Silence.
+        h.hope("light.shelf", "turn_on")
+        h.give_up(seconds())
+        assert h.notices.is_empty() && h.hoped.len() == 1
+        h.give_up(seconds() + HOPE + 1)
+        assert h.notices.len() == 1 && h.hoped.is_empty()
+    }
+}

@@ -406,6 +406,7 @@ pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.
             let steady: Turn = Turn {}
             let since = last
             let sent: Turn = Turn {}
+            let asked: Option<(Order, u64)> = .None
             child.write_all(mqtt_hello("bblp", set.code)) catch { _ => open = false }
             while open {
                 let n = child.read_stdout_within(mut rx, ORDER_WAIT) catch { _ => 0 }
@@ -442,14 +443,15 @@ pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.
                             let (line, no) = p.order(role, o)
                             // It takes the printer seconds to say that it prints: a second touch must not send the print twice.
                             if role == "history" && up && !line.is_empty() { if p.sent != 0 && now < p.sent + 30 * SECONDS { line = ""; no = "a print was just sent" } else { p.sent = now } }
-                            if !line.is_empty() && up { child.write_all(mqtt_say("device/${set.serial}/request", line)) catch { _ => open = false } }
-                            if !no.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: no }) }
+                            if !line.is_empty() && up { asked = .Some((o.clone(), now)); child.write_all(mqtt_say("device/${set.serial}/request", line)) catch { _ => open = false } }
+                            if !no.is_empty() { said.push(o.failed(no)) }
                         },
                         .Err(.Closed) => { hang_up(move child); return },
                         .Err(.Empty) => break,
                     }
                 }
-                if !trouble.is_empty() { said.push(Report { entity: set.entities.lookup("status") ?? "", state: "", trouble }) }
+                // It names no order: it answers the last one at once.
+                if !trouble.is_empty() { said.push(if asked is .Some(a) && now < a.1 + 10 * SECONDS { a.0.failed(trouble) } else { Report { entity: set.entities.lookup("status") ?? "", state: "", trouble } }) }
                 if !said.is_empty() { for r in move said { let _ = reports.try_send(move r) }; bell.wake() }
                 if up && now > pinged + 30 * SECONDS { pinged = now; child.write_all([0xc0u8, 0]) catch { _ => open = false } }
                 // Each ping gets an answer, and so does a greeting: silence means the line is dead.

@@ -408,7 +408,7 @@ pub fn work_sonos(speakers: Vec<Speaker>, secret: str, back: str, dir: str, orde
                     s.entities.for_each({ _, e => if e == o.entity { mine = true } })
                     if !mine { continue }
                     let wrong = s.obey(mut ears[i], o)
-                    if !wrong.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+                    if !wrong.is_empty() { said.push(o.failed(wrong)) }
                     // Told at once, though the speaker will tell it too.
                     if o.entity.starts_with("media_player.") { if o.service.starts_with("volume") { again.push("volume") } else { again.push("play") } } else { again.push("sound"); again.push("device") }
                 }

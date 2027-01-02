@@ -179,27 +179,27 @@ fn Shed.obey(mut s: Shed, b: Blinds, dir: str, zone: str, orders: Vec<Order>, mu
         let key = ""
         b.entities.for_each({ k, e => if e == o.entity { key = k.clone() } })
         if key.is_empty() { continue }
-        if s.home.is_empty() { said.push(Report { entity: o.entity.clone(), state: "", trouble: "Velux has not answered yet" }); continue }
+        if s.home.is_empty() { said.push(o.failed("Velux has not answered yet")); continue }
         if key.ends_with("_identify") && o.service == "press" {
             let id = key[..key.len() - 9].clone()
             let bridge = s.bridges.lookup(id) ?? ""
             let more = if bridge.is_empty() { "" } else { ",\"bridge\":${quote(bridge)}" }
             let got = s.ask(b, dir, "$VELUX/syncapi/v1/setstate", "POST", "application/json", "{\"app_type\":\"app_velux\",\"app_version\":\"$VELUX_APP\",\"home\":{\"id\":${quote(s.home)},\"timezone\":${quote(zone)},\"modules\":[{\"id\":${quote(id)},\"identify\":true$more}]}}")
             if got is .Some(v) { if errors_of(v).is_empty() { continue } }
-            said.push(Report { entity: o.entity.clone(), state: "", trouble: "Identify command failed" })
+            said.push(o.failed("Identify command failed"))
             continue
         }
         if key.ends_with("_controlled_openers") && o.service == "select_option" {
             let to = word_at(read_json(o.data), "option")
             let id = key[..key.len() - 19].clone()
-            if !["windows", "external_covers"][..].to_vec().contains(to) { said.push(Report { entity: o.entity.clone(), state: "", trouble: "no such choice: $to" }); continue }
+            if !["windows", "external_covers"][..].to_vec().contains(to) { said.push(o.failed("no such choice: $to")); continue }
             let got = s.ask(b, dir, "$VELUX/syncapi/v1/setconfigs", "POST", "application/json", "{\"home_id\":${quote(s.home)},\"home\":{\"modules\":[{\"id\":${quote(id)},\"bridge\":${quote(s.bridges.lookup(id) ?? "")},\"controlled_openers\":${quote(to)}}]}}")
             if got is .Some(v) { if errors_of(v).is_empty() && word_at(v, "status") == "ok" {
                 s.chosen.insert(id, to.clone())
                 said.push(Report { entity: o.entity.clone(), state: to, context: o.context.clone(), user: o.user.clone() })
                 continue
             } }
-            said.push(Report { entity: o.entity.clone(), state: "", trouble: "Failed to update controlled products" })
+            said.push(o.failed("Failed to update controlled products"))
             continue
         }
         let to: i64 = match o.service {
@@ -219,7 +219,7 @@ fn Shed.obey(mut s: Shed, b: Blinds, dir: str, zone: str, orders: Vec<Order>, mu
     if got is .Some(v) { taken = word_at(v, "status") == "ok" && errors_of(v).is_empty() }
     for m in moves {
         let x = (s.blinds.lookup(m.1) ?? Blind {}).clone()
-        if !taken { said.push(Report { entity: m.0.entity.clone(), state: "", trouble: "Could not ${if m.2 < 0 { "stop cover" } else { "set cover position to ${m.2}%" }} for ${x.name}: ${if got is .None { s.trouble.clone() } else { "VELUX did not accept the command" }}" }); continue }
+        if !taken { said.push(m.0.failed("Could not ${if m.2 < 0 { "stop cover" } else { "set cover position to ${m.2}%" }} for ${x.name}: ${if got is .None { s.trouble.clone() } else { "VELUX did not accept the command" }}")); continue }
         x.aim = if m.2 == x.at { -1 } else { m.2 }
         let r = x.report(m.0.entity)
         r.context = m.0.context.clone()

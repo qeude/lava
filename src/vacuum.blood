@@ -194,7 +194,7 @@ pub fn work_vacuum(v: Vacuum, zone: time.TimeZone, orders: std.sync.Channel<Orde
             v.entities.for_each({ _, e => if e == o.entity { mine = true } })
             if !mine { continue }
             let wrong = v.obey(mut t, r, o, zone)
-            if !wrong.is_empty() { let _ = reports.try_send(Report { entity: o.entity.clone(), state: "", trouble: wrong }) }
+            if !wrong.is_empty() { let _ = reports.try_send(o.failed(wrong)) }
             lively = std.sys.Clock.now() + 60000000000
         }
         let said = v.read(mut t, mut r, zone)
