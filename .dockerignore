@@ -3,6 +3,7 @@
 !package.lock
 !src
 !ref/modules_test.py
+!ref/replay_test.py
 !ref/accounts_test.py
 !ref/backup_test.py
 !page/backup.sh

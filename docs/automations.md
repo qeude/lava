@@ -79,6 +79,32 @@ Lava reads the two files when it starts, and each time an administrator asks for
 - When the file is not valid YAML, nothing changes, and the interface gives the line of the mistake.
 - After a change to a blueprint, reload the automations.
 
+## Try one on the past
+
+`lava replay` says what an automation of the file would have done over the last 24 hours, from the history. It sends nothing and writes nothing, and Lava may run meanwhile. The automation does not have to be loaded yet, so you can try a change before you reload it.
+
+```sh
+docker exec lava lava replay /house automation.hall_light      # in Docker
+~/lava/lava replay ~/lava/house "Hall light" 48                # as a service, over two days
+```
+
+```text
+Hall light, from 2027-01-01 08:00:00 to 2027-01-02 08:00:00
+
+2027-01-01 12:10:31  triggered by state of binary_sensor.hall: a condition is not met
+2027-01-01 22:04:07  triggered by state of binary_sensor.hall
+2027-01-01 22:04:07    light.turn_on {"entity_id":["light.hall"]}
+2027-01-01 22:09:07    light.turn_off {"entity_id":["light.hall"]}
+
+It would have run once, and its conditions would have stopped it once. In that time it really ran once.
+```
+
+The history keeps ten days, and it has limits:
+
+- The devices do what they really did then. What the orders would have changed is not counted, nor is what other automations would have done of it.
+- Some attributes are not kept, as in Home Assistant, such as the brightness of a light or the height of the sun. They are taken as they are today, and the answer names them.
+- The answer also names the hours when Lava was stopped.
+
 ## What is there
 
 | | |

@@ -119,6 +119,7 @@ pub struct Home {
     modules: Vec<str> = [],             // their names
     matter: bool = false,               // there is a Matter server
     rereading: Vec<str> = [],           // the files that a service asked to read again
+    replaying: bool = false,            // this is `lava replay`: no order leaves
     complaints: Vec<str> = [],          // what the log must say
     purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
     shares: Map<str, Share> = Map.new(), turn: u64 = 0,   // the time each account may take, and the number of this turn of the loop

@@ -1,0 +1,224 @@
+/// `lava replay`: what an automation would have done over the last hours, from the history. It sends nothing and writes nothing.
+namespace lava
+
+const REPLAY_USAGE: str = "usage: lava replay DIR AUTOMATION [HOURS]   AUTOMATION is a name or automation.the_name; HOURS: 24, and 240 at most"
+const MOST_TOLD: u64 = 200
+
+/// A state or an event of the past. `attrs`: where its attributes are in `Past.texts`, 0 for none. An event has a `kind`, and its data in `state`.
+struct Bygone { at: i64, entity: str = "", kind: str = "", state: Option<str> = .None, attrs: i64 = 0, changed: i64 = 0, context: str = "", user: str = "" }
+
+/// `first`: the states when the period begins. `holes`: when nothing was written.
+struct Past { first: Vec<Bygone> = [], then: Vec<Bygone> = [], texts: Map<i64, str> = Map.new(), since: i64 = 0, holes: Vec<str> = [] }
+
+struct Replay { lines: Vec<str> = [], more: u64 = 0, runs: u64 = 0, refused: u64 = 0, really: u64 = 0 }
+
+fn from_instant(x: f64) -> i64 { (x * 1000000.0).round().to_i64() * 1000 }
+
+fn moment_of(vals: Vec<bsqlite.OwnedVal>) -> Bygone {
+    let at = from_instant(num(vals[1]) ?? 0.0)
+    let parent = show_context(raw(vals[6]))
+    Bygone { at, entity: words(vals[0]) ?? "", state: words(vals[2]), attrs: long(vals[3]), changed: match num(vals[4]) { .Some(x) => from_instant(x), .None => at }, context: if parent.is_empty() { show_context(raw(vals[5])) } else { "${show_context(raw(vals[5]))}/$parent" }, user: std.enc.hex_str(raw(vals[7])) }
+}
+
+const PAST_STATE: str = "select m.entity_id, s.last_updated_ts, s.state, s.attributes_id, s.last_changed_ts, s.context_id_bin, s.context_parent_id_bin, s.context_user_id_bin, s.state_id from states s join states_meta m on m.metadata_id = s.metadata_id"
+
+/// The states and the events of the history between two moments, a page at a time.
+fn read_past(mut db: bsqlite.Database, from: i64, to: i64, zone: time.TimeZone) -> Past needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = Past {}
+    let oldest = db.query("select min(last_updated_ts) from states")?
+    p.since = from_instant(num(oldest.rows[0].vals[0]) ?? instant(to))
+    for m in db.query("select metadata_id from states_meta")?.rows {
+        let r = db.query_params("select state_id from states where metadata_id = ?1 and last_updated_ts < ?2 order by last_updated_ts desc limit 1", [m.vals[0].clone(), .Real(instant(from))])?
+        if r.len() > 0 { for x in db.query_params("$PAST_STATE where s.state_id = ?1", [r.rows[0].vals[0].clone()])?.rows { p.first.push(moment_of(x.vals)) } }
+    }
+    let at = instant(from)
+    let row: i64 = 0
+    while true {
+        let r = db.query_params("$PAST_STATE where s.last_updated_ts >= ?1 and s.last_updated_ts < ?2 and (s.last_updated_ts > ?1 or s.state_id > ?3) order by s.last_updated_ts, s.state_id limit $PAGE", [.Real(at), .Real(instant(to)), .Int(row)])?
+        for x in r.rows { p.then.push(moment_of(x.vals)); at = num(x.vals[1]) ?? at; row = long(x.vals[8]) }
+        if r.len() < PAGE { break }
+    }
+    for x in db.query_params("select t.event_type, e.time_fired_ts, coalesce(d.shared_data, '{}'), 0, null, e.context_id_bin, e.context_parent_id_bin, e.context_user_id_bin from events e join event_types t on t.event_type_id = e.event_type_id left join event_data d on d.data_id = e.data_id where e.time_fired_ts >= ?1 and e.time_fired_ts < ?2 order by e.time_fired_ts, e.event_id", [.Real(instant(from)), .Real(instant(to))])?.rows {
+        let m = moment_of(x.vals)
+        m.kind = m.entity.clone()
+        m.entity = ""
+        p.then.push(move m)
+    }
+    p.then.sort_by { a, b => a.at.cmp(b.at) }
+    for m in p.first { p.texts.insert(m.attrs, "") }
+    for m in p.then { p.texts.insert(m.attrs, "") }
+    for id in p.texts.keys() { for x in db.query_params("select shared_attrs from state_attributes where attributes_id = ?1", [.Int(id)])?.rows { p.texts.insert(id, words(x.vals[0]) ?? "") } }
+    // While Lava was stopped, nothing was written.
+    let stopped: str = ""
+    for x in db.query_params("select start, \"end\", closed_incorrect from recorder_runs where \"end\" is null or \"end\" >= ?1 order by start", [mark(stamp_text(from - 30 * 86400 * 1000000000))])?.rows {
+        let start = words(x.vals[0]) ?? ""
+        if !stopped.is_empty() && start > stopped && stamp_ns(start) > from && stamp_ns(stopped) < to && stamp_ns(start) - stamp_ns(stopped) >= MINUTE { p.holes.push("from ${clock_text(zone, stamp_ns(stopped))} to ${clock_text(zone, stamp_ns(start))}") }
+        if long(x.vals[2]) != 0 && words(x.vals[1]) is .Some(e) { if stamp_ns(e) > from && stamp_ns(e) < to { p.holes.push("for a while before ${clock_text(zone, stamp_ns(e))}, as Lava did not stop by itself") } }
+        stopped = words(x.vals[1]) ?? ""
+    }
+    p
+}
+
+/// "2027-01-02 18:20:00.123456", as the history writes it, in nanoseconds.
+fn stamp_ns(s: str) -> i64 { match parse_time(time.TimeZone.utc(), s) { .Some(.Time { ns, .. }) => ns, _ => 0 } }
+
+fn clock_text(zone: time.TimeZone, ns: i64) -> str { show_time(zone, ns, LOCAL, " ")[..19].clone() }
+
+/// The attributes of a moment; those that the history leaves out are as they are today.
+fn Past.attributes(p: Past, m: Bygone, today: Home) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if today.entity(m.entity) is .Some(e) { e.attrs.for_each({ k, v => if left_out(domain_of(m.entity), k) { out.insert(k.clone(), v.clone()) } }) }
+    for a in as_members(.Some(read_json(p.texts.lookup(m.attrs) ?? "{}"))) { out.insert(a.key.clone(), a.value.json(today.zone)) }
+    out
+}
+
+/// The clock goes to `to`, and stops wherever the automation has something to do.
+fn Replay.pass(mut r: Replay, mut h: Home, to: i64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    while true {
+        let now = wall()
+        let next = (floor_div(now, MINUTE) + 1) * MINUTE   // a template may ask for the time
+        let due = h.next_due()
+        if due > 0 && due < next { next = std.num.max(due, now + 1000000) }
+        if next > to { break }
+        std.sys.Clock.TestControl.advance(std.time.nanos((next - now).to_u64()))
+        h.think()
+        r.tell(mut h)
+    }
+    if to > wall() { std.sys.Clock.TestControl.advance(std.time.nanos((to - wall()).to_u64())) }
+}
+
+/// Keeps what the automation did since the last time.
+fn Replay.tell(mut r: Replay, mut h: Home) needs { std.sys.Clock } {
+    for n in std.mem.take(mut h.news) {
+        let .Bus { kind, event } = n else { continue }
+        let data = read_json(event).member("data") ?? .None
+        match kind {
+            "automation_triggered" => { r.runs += 1; r.line(h, "triggered by ${word_at(data, "source")}", true) },
+            "script_started" => r.line(h, "runs ${word_at(data, "entity_id")}", false),
+            "call_service" => if word_at(data, "domain") != "script" {
+                let about = data.member("service_data") ?? .Dict([])
+                r.line(h, "${word_at(data, "domain")}.${word_at(data, "service")} ${about.json(h.zone)}", false)
+            },
+            _ => r.line(h, "event $kind ${data.json(h.zone)}", false),
+        }
+    }
+    for c in std.mem.take(mut h.complaints) { if c.ends_with(NOT_MET) { r.refused += 1 }; r.line(h, c, true) }
+    h.commands.clear()
+    h.lines.clear()
+}
+
+fn Replay.line(mut r: Replay, h: Home, what: str, first: bool) needs { std.sys.Clock } {
+    if r.lines.len() >= MOST_TOLD { r.more += 1; return }
+    r.lines.push("${clock_text(h.zone, wall())}  ${if first { "" } else { "  " }}${one_line(what)}")
+}
+
+/// Runs `recipes` over the past: the automation, and the scripts that it may call. The clock is at the beginning of time.
+fn Home.relive(move today: Home, move recipes: Vec<Recipe>, p: Past, from: i64, to: i64) -> Replay needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    std.sys.Clock.TestControl.advance(std.time.nanos(from.to_u64()))
+    let ours = recipes.map { r => r.entity.clone() }
+    let h = today.clone()
+    h.saved.entities = []
+    h.index = Map.new()
+    h.replaying = true
+    for m in p.first {
+        let .Some(state) = m.state else { continue }
+        if ours.contains(m.entity) { continue }
+        h.index.insert(m.entity.clone(), h.saved.entities.len())
+        let (name, platform, device) = match today.entity(m.entity) { .Some(e) => (e.name, e.platform, e.device), .None => (m.entity.clone(), "", "") }
+        h.saved.entities.push(Entity { id: m.entity.clone(), name, platform, device, state: state.clone(), attrs: p.attributes(m, today), changed: m.changed, updated: m.at, context: m.context.clone(), by: m.user.clone() })
+    }
+    let r = Replay {}
+    h.adopt(move recipes)
+    h.happenings.clear()
+    h.news.clear()
+    for m in p.then {
+        r.pass(mut h, m.at)
+        if !m.kind.is_empty() {
+            let who = word_at(read_json(m.state ?? "{}"), "entity_id")
+            if among(m.kind, ["automation_triggered", "script_started"]) && ours.contains(who) { if m.kind == "automation_triggered" { r.really += 1 }; continue }
+            h.fire_as(m.kind, m.state ?? "{}", m.context, m.user)
+        } else {
+            if ours.contains(m.entity) { continue }
+            let attrs = p.attributes(m, today)
+            match m.state {
+                .None => h.drop(m.entity),
+                .Some(state) => if h.entity(m.entity) is .Some(was) {
+                    was.attrs.for_each({ k, _ => if attrs.lookup(k) is .None { attrs.insert(k.clone(), "") } })
+                    h.set(m.entity, state, attrs, m.context, m.user)
+                } else { h.add(m.entity, m.entity, "", "", state, attrs) },
+            }
+        }
+        // What the house did is known. What comes next is what the automation does of it.
+        h.news.clear()
+        h.think()
+        r.tell(mut h)
+    }
+    r.pass(mut h, to)
+    r
+}
+
+/// What the history can't say of the entities that a recipe names.
+fn Home.unsure(h: Home, text: str, p: Past) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.saved.entities {
+        if !speaks_of(text, e.id) { continue }
+        let known = false
+        for m in p.first { if m.entity == e.id { known = true; break } }
+        if !known { for m in p.then { if m.entity == e.id { known = true; break } } }
+        if !known { out.push("${e.id} has no history") }
+        let gone: Vec<str> = []
+        e.attrs.for_each({ k, _ => if left_out(domain_of(e.id), k) && speaks_of(text, k) { gone.push(k.clone()) } })
+        if !gone.is_empty() { out.push("the history does not keep ${std.text.join(gone, ", ")} of ${e.id}: it is taken as it is today") }
+    }
+    out
+}
+
+pub fn replay_past(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let hours: i64 = if args.len() == 3 { std.num.parse_i64(args[2]) ?? 0 } else { 24 }
+    if args.len() < 2 || args.len() > 3 || hours < 1 || hours > KEEP_DAYS * 24 { std.sys.Stdio.eprintln(REPLAY_USAGE); return 2 }
+    let h = load(args[0], "") catch { _ => { std.sys.Stdio.eprintln("lava: can't read ${args[0]}"); return 1 } }
+    let recipes: Vec<Recipe> = []
+    let names: Vec<str> = []
+    for (kind, file) in RECIPE_FILES {
+        let all = h.read_recipes(kind, file) catch { BadRecipe { why } => { std.sys.Stdio.eprintln("lava: $file: $why"); return 1 } }
+        for r in move all.recipes {
+            if kind == "automation" { names.push(r.entity.clone()); if r.entity != args[1] && r.name != args[1] || !recipes.is_empty() { continue } } else if recipes.is_empty() { break }
+            recipes.push(move r)
+        }
+        // One that can't run here says why, when it is the one that is asked for.
+        if kind == "automation" && recipes.is_empty() { for w in all.refused { let p = std.text.split_once(w, ": ") catch { _ => continue }; if p.before == args[1] || "automation.${slug(p.before)}" == args[1] { std.sys.Stdio.eprintln("lava: $w"); return 1 } } }
+    }
+    if recipes.is_empty() { std.sys.Stdio.eprintln("lava: there is no automation ${one_line(args[1])}. There are: ${if names.is_empty() { "none" } else { std.text.join(names, ", ") }}"); return 1 }
+    let to = wall()
+    let from = to - hours * 3600 * 1000000000
+    let db = bsqlite.Database.open("${h.dir}/$BOOK") catch { _ => { std.sys.Stdio.eprintln("lava: this house has no history yet"); return 1 } }
+    let why = ""
+    let p = try { let _ = db.exec("pragma cache_size = -1000")?; read_past(mut db, from, to, h.zone)? } catch { e => { why = "$e"; Past {} } }
+    db.close()
+    if !why.is_empty() { std.sys.Stdio.eprintln("lava: the history can't be read: $why"); return 1 }
+    let name = recipes[0].name.clone()
+    // With the scripts that it calls, and those that they call.
+    let text = recipes[0].text(h.zone)
+    let met: Vec<str> = [recipes[0].entity.clone()]
+    let grew = true
+    while grew {
+        grew = false
+        for r in recipes { if !met.contains(r.entity) && speaks_of(text, r.entity) { met.push(r.entity.clone()); text = "$text ${r.text(h.zone)}"; grew = true } }
+    }
+    let about = h.unsure(text, p)
+    let zone = h.zone.clone()
+    let r = provide { std.sys.Clock.Test } { (move h).relive(move recipes, p, from, to) }
+    let out: Vec<str> = ["$name, from ${clock_text(zone, from)} to ${clock_text(zone, to)}", ""]
+    for l in r.lines { out.push(l.clone()) }
+    if r.more > 0 { out.push("and ${r.more} more lines") }
+    if !r.lines.is_empty() { out.push("") }
+    out.push("It would have run ${so_often(r.runs)}${if r.refused > 0 { ", and its conditions would have stopped it ${so_often(r.refused)}" } else { "" }}. In that time it really ran ${so_often(r.really)}.")
+    out.push("No order was sent. The devices do what they really did then: what these orders would have changed is not counted.")
+    if p.since > from { out.push("The history only begins at ${clock_text(zone, p.since)}.") }
+    for x in p.holes { out.push("Nothing was written $x.") }
+    for x in about { out.push("Not sure: $x.") }
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(out, "\n")}\n")) ?? ()
+    0
+}
+
+fn so_often(n: u64) -> str { if n == 1 { "once" } else { "$n times" } }

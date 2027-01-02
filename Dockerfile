@@ -26,10 +26,10 @@ COPY ref/templates ref/templates
 COPY ref/automations ref/automations
 RUN blood --frozen check && blood --frozen test && touch /passed
 FROM build AS modules
-COPY ref/modules_test.py ref/accounts_test.py ref/backup_test.py ref/
+COPY ref/modules_test.py ref/accounts_test.py ref/backup_test.py ref/replay_test.py ref/
 COPY page/backup.sh page/
 COPY examples examples
-RUN python3 ref/modules_test.py && python3 ref/accounts_test.py && python3 ref/backup_test.py && touch /passed
+RUN python3 ref/modules_test.py && python3 ref/accounts_test.py && python3 ref/backup_test.py && python3 ref/replay_test.py && touch /passed
 FROM build AS kit
 COPY ref/kit_test.py ref/
 COPY tools/module.py tools/
