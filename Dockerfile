@@ -18,7 +18,7 @@ COPY src src
 
 FROM source AS build
 ARG VERSION=dev
-RUN sed -i "s/^const VERSION: str = \"dev\"/const VERSION: str = \"$VERSION\"/" src/main.blood && blood --frozen build -o build/lava && build/lava version
+RUN sed -i "s/^const VERSION: str = \"dev\"/const VERSION: str = \"$VERSION\"/" src/main.blood && blood --frozen build --opt s -o build/lava && build/lava version
 
 # Side by side: the unit tests, and a server with modules.
 FROM source AS unit

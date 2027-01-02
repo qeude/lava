@@ -120,6 +120,7 @@ pub fn Home.amend(mut h: Home, entity: str, v: std.json.Value) -> std.Result<str
         h.saved.names.insert(entity.clone(), called.clone())
         if h.index.lookup(entity) is .Some(i) { h.saved.entities[i].name = called.clone() }
         h.learn(Report { entity: entity.clone(), state: "", more: [("friendly_name", quote(called))] })
+        h.touch()
     }
     h.fire("entity_registry_updated", "{\"action\":\"update\",\"entity_id\":${quote(entity)},\"changes\":{}}", "")
     .Ok(now)

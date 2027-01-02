@@ -75,7 +75,7 @@ fn miio_send(host: str, packet: Vec<u8>, patience: u64) -> Vec<u8> needs { Hands
         while std.sys.Clock.now() < limit && got.len() == 0 {
             let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 4096)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
             if n == -1 { break }
-            if n == -2 { std.sys.Clock.sleep(std.time.millis(10)) }
+            if n == -2 { readable_within(fd, 100) }
         }
     } catch { _ => () }
     std.sys.Net.close_quiet(move fd)

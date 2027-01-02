@@ -554,13 +554,18 @@ fn tidy(mut server: Server, mut poll: std.sys.Poller) needs { Sys } {
     server.minute = now / 60
 }
 
-fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>, looks: std.sync.Channel<str>, views: std.sync.Channel<std.bytes.Bytes>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
+/// From `now`, in ns, to a second of the same clock.
+fn time_to(second: u64, now: u64) -> i64 { let at = second * 1000000000; if at > now { (at - now).to_i64() } else { 0 } }
+
+fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, stop: std.sys.SignalWatcher, orders: Vec<std.sync.Channel<Order>>, rings: std.sync.Channel<std.sys.Waker>, mut rung: Vec<std.sys.Waker>, reports: std.sync.Channel<Report>, posts: std.sync.Channel<Post>, errands: std.sync.Channel<Errand>, answers: std.sync.Channel<Fetched>, pieces: std.sync.Channel<Piece>, drawn: std.sync.Channel<str>, signs: std.sync.Channel<Vec<Sign>>, words: std.sync.Channel<Word>, looks: std.sync.Channel<str>, views: std.sync.Channel<std.bytes.Bytes>) needs { Sys, std.sys.Signals } fails { std.sys.IoError } {
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let tidied = seconds()
     while true {
-        let wait: u64 = if server.home.timers.is_empty() && server.home.dirty == 0 { 5 } else { 1 }
         ready.clear()
-        let nap = (wait * 1000000000).to_i64()
+        let nap: i64 = 5000000000
+        let here = std.sys.Clock.now()
+        for t in server.home.timers { nap = std.num.min(nap, time_to(t.at, here)) }
+        if server.home.dirty != 0 { nap = std.num.min(nap, time_to(server.home.dirty, here)) }
         let due = server.home.next_due()
         if due == 0 || server.home.sky_due < due { due = server.home.sky_due }
         if due > 0 { nap = std.num.clamp(due - wall(), 0, nap) }
@@ -603,6 +608,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
             let unique = server.home.matter_id(o.entity)
             if !unique.is_empty() { o.entity = unique; let _ = orders[10].try_send(o); continue }
             for q in orders { let _ = q.try_send(o.clone()) }
+            ring_all(rings, mut rung)
         }
         for c in std.mem.take(mut server.home.complaints) { std.sys.Stdio.eprintln("lava: ${one_line(c)}") }
         // Apple Home must know whether the bridge has an owner.
@@ -848,6 +854,11 @@ pub fn main() -> u8 needs { std.os.Libc } {
             defer std.sync.Channel.release(move views)
             let bell = poll.waker(std.sys.Token { raw: BELL })?
             defer std.sys.Waker.release(move bell)
+            // Those who listen to a device all the time are rung when there is an order.
+            let rings: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(16)
+            defer std.sync.Channel.close_drain(move rings) { move w => std.sys.Waker.release(move w) }
+            let rung: Vec<std.sys.Waker> = []
+            defer { for w in move rung { std.sys.Waker.release(move w) } }
             let passes: std.sync.Channel<str> = std.sync.Channel.new(4)
             defer std.sync.Channel.release(move passes)
             let zone = home.zone.clone()
@@ -873,21 +884,21 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 let box_hands = fork { work_freebox(gear.freebox, "${args[3]}/freebox.pem", zone, orders[2], reports, bell) }
                 let sonos_hands = fork { work_sonos(gear.sonos, secret, if listen == "127.0.0.1" { "" } else { "http://%:$port/api/lava/sonos/" }, dir, orders[3], reports, bell) }
                 let vacuum_hands = fork { work_vacuum(gear.vacuum, zone, orders[4], reports, bell) }
-                let radio_hands = fork { work_bluetooth(gear.bluetooth, orders[5], reports, bell) }
+                let radio_hands = fork { work_bluetooth(gear.bluetooth, orders[5], reports, bell, rings) }
                 let cover_hands = fork { work_covers(gear.covers, dir, zone, zone_name, orders[6], passes, reports, bell) }
                 let vault_hands = fork { work_vault(gear.vault, dir, args[3], zone, language, mute, orders[7], reports, bell) }
                 let air_hands = fork { work_midea(gear.midea, orders[8], reports, bell) }
-                let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell) }
+                let zigbee_hands = fork { work_zigbee(if mute { Zigbee {} } else { gear.zigbee }, dir, orders[9], reports, bell, rings) }
                 let matter_hands = fork { work_matter(gear.matter, dir, args[3], zone, orders[10], words, bell) }
-                let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], language, orders[11], turns, reports, bell) }
+                let printer_hands = fork { work_printer(if mute { Printer {} } else { gear.printer }, args[3], language, orders[11], turns, reports, bell, rings) }
                 let printer_book = fork { work_prints(gear.printer, dir, args[3], language, zone, fetchings, fetched_well, orders[13], turns, orders[11], looks, reports, bell) }
                 let printer_errands = fork { work_fetching(fetchings, fetched_well) }
                 let printer_eye = fork { work_camera(gear.printer, args[3], looks, views, bell) }
                 // A trial gives no order, and Lava cannot hold back what a module does.
                 let module_hands = fork { if !mute { work_modules(dir, orders[12], reports, bell) } }
-                let cover_ears = fork { hear_covers(passes, orders[6]) }
+                let cover_ears = fork { hear_covers(passes, orders[6], rings) }
                 let held = true
-                try { run(mut server, mut poll, raw, apple_raw, stop, orders, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => { held = false; std.sys.Stdio.eprintln("lava: the event queue failed") } }
+                try { run(mut server, mut poll, raw, apple_raw, stop, orders, rings, mut rung, reports, posts, errands, answers, pieces, drawn, signs, words, looks, views)? } catch { std.sys.IoError { .. } => { held = false; std.sys.Stdio.eprintln("lava: the event queue failed") } }
                 // Asked to stop: what is not kept yet is kept first.
                 server.home.fire("homeassistant_stop", "{}", "")
                 server.home.close_book()
@@ -904,10 +915,12 @@ pub fn main() -> u8 needs { std.os.Libc } {
                 std.tasks.Task.join_ok(move herald)
                 std.tasks.Task.join_ok(move runner)
                 for q in orders { std.sync.Channel.close(q) }
+                ring_all(rings, mut rung)
                 std.tasks.Task.join_ok(move sonos_hands)
                 std.tasks.Task.join_ok(move vacuum_hands)
                 std.tasks.Task.join_ok(move radio_hands)
                 std.tasks.Task.join_ok(move cover_hands)
+                ring_all(rings, mut rung)
                 std.tasks.Task.join_ok(move cover_ears)
                 std.tasks.Task.join_ok(move vault_hands)
                 std.tasks.Task.join_ok(move zigbee_hands)

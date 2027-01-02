@@ -10,7 +10,7 @@ pub struct ZigbeeThing { ieee: str = "", id: str = "", nwk: u64 = 0, seen: i64 =
 @derive(std.Json)
 pub struct Zigbee { port: str = "", bulb: ZigbeeThing = ZigbeeThing {}, remote: ZigbeeThing = ZigbeeThing {}, mains_silence: i64 = 7200, battery_silence: i64 = 21600, check: u64 = 0 }
 
-bundle Serial = { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Fs }
+bundle Serial = { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
 
 const BULB: u64 = 0
 const REMOTE: u64 = 1
@@ -1181,15 +1181,33 @@ fn Hive.deliver(mut h: Hive, reports: std.sync.Channel<Report>, bell: std.sys.Wa
     bell.wake()
 }
 
+/// How long nothing has to be done unless somebody speaks, in ns.
+fn Hive.rest(h: Hive, d: Dongle, beat: u64, now: u64) -> u64 {
+    if !d.told.is_empty() || !d.line.got.is_empty() || !h.said.is_empty() { return 0 }
+    // A port that is full says nothing when it has room again.
+    if !d.line.out.is_empty() { return SECOND / 50 }
+    let next = std.num.min(beat, h.poll)
+    if d.line.flying { next = std.num.min(next, d.line.sent + d.line.patience) }
+    if h.timer > 0 { next = std.num.min(next, h.timer) }
+    if h.dirty { next = std.num.min(next, h.saved + 10 * SECOND) }
+    for t in h.things { if !t.pinging { next = std.num.min(next, t.look) } }
+    // A question whose time has come and that is still here waits for the answer to another.
+    for a in h.asks { next = std.num.min(next, if a.due > now { a.due } else { now + SECOND / 50 }) }
+    if next > now { next - now } else { 0 }
+}
+
 /// One stay on the network, until the dongle is lost (false) or Lava stops (true).
-fn Hive.live(mut h: Hive, mut d: Dongle, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) -> bool needs { Serial } {
+fn Hive.live(mut h: Hive, mut d: Dongle, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker, mut ear: Vigil) -> bool needs { Serial } {
     h.start(std.sys.Clock.now())
     // As ZHA at each start: the green devices are told that nobody listens for new ones, and the routers let nobody in.
     d.broadcast(0xFFFD, Way { profile: 0xA1E0, cluster: 0x21, from: 242, to: 242 }, 1, [0x19, 1, 2, 8])
     d.broadcast(0xFFFC, Way { profile: 0, cluster: 0x36, from: 0, to: 0 }, 2, [2, 0, 0])
     let beat = std.sys.Clock.now() + 10 * SECOND
+    ear.point([d.fd])
     while d.lost.is_empty() {
-        d.turn(if h.asks.is_empty() { 20 } else { 5 })
+        let rest = h.rest(d, beat, std.sys.Clock.now())
+        if rest > 0 { ear.wait(rest) }
+        d.turn(0)
         while !d.told.is_empty() {
             let all = std.mem.replace(mut d.told, [])
             for t in all { h.told(mut d, t.0, t.1) }
@@ -1207,8 +1225,9 @@ fn Hive.live(mut h: Hive, mut d: Dongle, dir: str, orders: std.sync.Channel<Orde
 }
 
 /// Keeps the dongle going, and tries again calmly when it is gone.
-pub fn work_zigbee(set: Zigbee, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Hands, std.sys.Fs, std.os.Libc } {
+pub fn work_zigbee(set: Zigbee, dir: str, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker, rings: std.sync.Channel<std.sys.Waker>) needs { Hands, std.sys.Fs, std.sys.Poll } {
     while set.port.is_empty() { match move orders.recv_timeout(3600 * SECOND) { .Err(.Closed) => return, _ => () } }
+    let .Some(ear) = new_vigil(rings) else { return }
     let kept: Option<ZigbeeKept> = try { .Some(std.json.decode<ZigbeeKept>(std.sys.Fs.read_text("$dir/zigbee.json")?)?) } catch { _ => .None }
     let h = Hive { set: set.clone(), lamp: set.bulb.lamp(), things: [
         Thing { set: set.bulb.clone(), memo: set.bulb.memo(), ieee: ieee_bytes(set.bulb.ieee), sleepy: false, silence: set.mains_silence },
@@ -1223,7 +1242,7 @@ pub fn work_zigbee(set: Zigbee, dir: str, orders: std.sync.Channel<Order>, repor
         if wrong.is_empty() {
             wait = 5
             told = ""
-            if h.live(mut d, dir, orders, reports, bell) { close_port(d.fd); return }
+            if h.live(mut d, dir, orders, reports, bell, mut ear) { close_port(d.fd); return }
             wrong = d.lost.clone()
         }
         close_port(d.fd)

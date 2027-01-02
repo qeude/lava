@@ -5,7 +5,7 @@ namespace lava
 @derive(std.Json)
 pub struct Bluetooth { bus: str = "", adapter: str = "hci0", thermometer: str = "", thermometer_entities: Map<str, str> = Map.new(), mug: str = "", mug_entities: Map<str, str> = Map.new(), presets: Map<str, f64> = Map.new(), keep: f64 = 0.0 }
 
-bundle Radio = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Unix }
+bundle Radio = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Poll, std.os.Libc }
 
 const BLUEZ: str = "org.bluez"
 const PROPERTIES: str = "org.freedesktop.DBus.Properties"
@@ -119,19 +119,24 @@ fn Bus.fill(mut b: Bus, fd: std.os.Fd, patience: u64) needs { Radio } {
         if n > 0 { for i in 0..into.len() { b.got.push(into.byte(i)) }; return }
         if n == 0 { b.dead = true; return }
         if std.sys.Clock.now() >= end { return }
-        std.sys.Clock.sleep(std.time.millis(20))
+        readable_within(fd, std.num.max((end - std.num.min(std.sys.Clock.now(), end)) / 1000000, 1))
     }
 }
 
-/// The next whole message, if there is one.
-fn Bus.next(mut b: Bus) -> Option<Told> {
+/// Where the body of the next message begins, and its size, once it is whole.
+fn Bus.whole(b: Bus) -> Option<(u64, u64)> {
     if b.got.len() < 16 { return .None }
     let u = Unpack { b: b.got[..16].to_vec(), at: 4 }
     let size = u.whole(4).to_u64()
     let _ = u.whole(4)
     let fields = u.whole(4).to_u64()
     let body_at = (16 + fields + 7) / 8 * 8
-    if b.got.len() < body_at + size { return .None }
+    if b.got.len() < body_at + size { .None } else { .Some((body_at, size)) }
+}
+
+/// The next whole message, if there is one.
+fn Bus.next(mut b: Bus) -> Option<Told> {
+    let .Some((body_at, size)) = b.whole() else { return .None }
     let head = Unpack { b: b.got[..body_at].to_vec(), at: 12 }
     let told = Told { kind: b.got[1] }
     let sig = ""
@@ -406,11 +411,12 @@ fn Bluetooth.turn(at: Bluetooth, mut c: Cup, mut w: Watch, mut b: Bus, fd: std.o
     if !c.there { at.without_mug(mut said) }
 }
 
-pub fn work_bluetooth(at: Bluetooth, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Radio } {
+pub fn work_bluetooth(at: Bluetooth, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker, rings: std.sync.Channel<std.sys.Waker>) needs { Radio } {
     let c = Cup { kept: std.f64.round(at.keep * 100.0).to_i64() }
     let w = Watch { heard: std.sys.Clock.now() }
+    while at.bus.is_empty() { match move orders.recv_timeout(3600000000000) { .Err(.Closed) => return, _ => () } }
+    let .Some(ear) = new_vigil(rings) else { return }
     while true {
-        if at.bus.is_empty() { match move orders.recv_timeout(3600000000000) { .Err(.Closed) => return, _ => continue } }
         let fd = std.sys.Unix.connect(at.bus) catch { _ => {
             match move orders.recv_timeout(15000000000) {
                 .Ok(o) => if at.has(o.entity) { let _ = reports.try_send(o.failed("Bluetooth does not answer")); bell.wake() },
@@ -430,9 +436,18 @@ pub fn work_bluetooth(at: Bluetooth, orders: std.sync.Channel<Order>, reports: s
                 if b.all_of(fd, path, "org.bluez.Device1") is .Some(p) { let _ = thermometer_says(at, p, mut said) }
             }
         } else { b.dead = true }
+        ear.point([fd.borrow().raw_fd()])
         while !b.dead {
             let order: Option<Order> = .None
-            match move orders.recv_timeout(300000000) { .Ok(o) => order = .Some(o.clone()), .Err(.Closed) => { std.sys.Net.close_quiet(move fd); return }, .Err(.Timeout) => () }
+            match move orders.try_recv() {
+                .Ok(o) => order = .Some(o.clone()),
+                .Err(.Closed) => { std.sys.Net.close_quiet(move fd); return },
+                .Err(.Empty) => {
+                    // What came during a question waits for its turn.
+                    let now = std.sys.Clock.now()
+                    if b.news.is_empty() && b.whole() is .None && said.is_empty() { ear.wait(if at.mug.is_empty() { 30000000000 } else if w.due > now { w.due - now } else { 0 }) }
+                },
+            }
             at.turn(mut c, mut w, mut b, fd, order, mut said)
             if !w.quiet && std.sys.Clock.now() - w.heard > SILENCE { w.quiet = true; at.thermometer_entities.for_each({ _, e => said.push(Report { entity: e.clone(), state: "unavailable" }) }) }
             if order is .Some(o) { for x in mut said { if x.entity == o.entity { x.context = o.context.clone(); x.user = o.user.clone() } } }

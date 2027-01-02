@@ -7,7 +7,7 @@ namespace lava
 @derive(std.Json)
 pub struct Printer { host: str = "", serial: str = "", code: str = "", entities: Map<str, str> = Map.new() }
 
-bundle Prints = { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs }
+bundle Prints = { std.sys.Poll, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs }
 
 const MQTT_PORT: u16 = 8883
 const CAMERA_PORT: u16 = 6000
@@ -16,8 +16,6 @@ const MOST_PICTURE: u64 = 4194304
 const SECONDS: u64 = 1000000000
 /// How long the camera stays open once nobody looks.
 const LOOK_ON: u64 = 10000000000
-/// How long an order may wait for its turn.
-const ORDER_WAIT: u64 = 40000000
 
 /// What is kept of its messages.
 const PRINT_KEYS: [str; 23] = ["ipcam", "gcode_state", "stg_cur", "mc_percent", "mc_remaining_time", "subtask_name", "gcode_file", "layer_num", "total_layer_num", "nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper", "spd_lvl", "wifi_signal", "ams", "vt_tray", "lights_report", "print_error", "hms", "fun", "flag3", "nozzle_diameter"]
@@ -382,8 +380,9 @@ fn Printer.line(set: Printer, port: u16, trust: str) -> Option<std.sys.IoChild> 
 fn hang_up(move child: std.sys.IoChild) needs { std.sys.Process } { std.sys.IoChild.abort(move child) }
 
 /// Listens to the printer and passes orders on. `release` holds who vouches for the printers, and the words of their faults.
-pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Prints } {
+pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.Channel<Order>, turns: std.sync.Channel<Turn>, reports: std.sync.Channel<Report>, bell: std.sys.Waker, rings: std.sync.Channel<std.sys.Waker>) needs { Prints } {
     if set.host.is_empty() { while true { let _ = orders.recv() catch { _ => return } } }
+    let .Some(ear) = new_vigil(rings) else { return }
     let pause: u64 = 0
     let away = false
     let why = ""
@@ -408,13 +407,17 @@ pub fn work_printer(set: Printer, release: str, language: str, orders: std.sync.
             let sent: Turn = Turn {}
             let asked: Option<(Order, u64)> = .None
             child.write_all(mqtt_hello("bblp", set.code)) catch { _ => open = false }
+            ear.point([end_of(child.pid(), 1)])
             while open {
-                let n = child.read_stdout_within(mut rx, ORDER_WAIT) catch { _ => 0 }
+                // What came while we spoke is there already, and rings no more.
+                let n = said_by(mut child, mut rx)
+                if n == 0 { ear.wait(if steady == sent { 10 * SECONDS } else { SECONDS }); n = said_by(mut child, mut rx) }
+                if n < 0 { break }
                 let now = std.sys.Clock.now()
                 let said: Vec<Report> = []
                 let news = false
                 let trouble = ""
-                if n > 0 { last = now } else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+                if n > 0 { last = now }
                 while mqtt_read(rx.view_of()) is .Some(k) {
                     rx.consume(k.used)
                     match k.kind {

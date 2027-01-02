@@ -129,7 +129,7 @@ pub struct Home {
     // The history: what is not written yet, and how far its upkeep got.
     recording: bool = false, lines: Vec<Line> = [], counted: i64 = 0, purged: i64 = 0, purging: bool = false, purge_before: i64 = 0, troubled: u64 = 0, muffled: u64 = 0,
     origins: Vec<Line> = [],            // the first line of each recent context
-    dirty: u64,     // when unsaved changes appeared, 0 when there are none
+    dirty: u64,     // when what changed must be written, 0 when nothing did
 }
 
 // ---- small things ----
@@ -361,7 +361,8 @@ pub fn Home.set(mut h: Home, id: str, state: str, more: Map<str, str>, context: 
     h.note(move line)
     h.saved.entities[i] = move e
     h.follow_on(id, context, user)
-    h.touch()
+    // A device says again how it is when Lava comes back, and the history has it. The others are only known here.
+    if among(h.saved.entities[i].platform, ["", "lava", "automation", "script"]) { h.touch() } else { h.touch_late() }
 }
 
 pub fn Home.fire(mut h: Home, kind: str, data: str, user: str) needs { std.sys.Clock, std.sys.Random } { h.fire_as(kind, data, context_id(), user) }
@@ -386,7 +387,10 @@ fn Home.begins(mut h: Home, l: Line) {
 
 // ---- what is kept ----
 
-pub fn Home.touch(mut h: Home) needs { std.sys.Clock } { if h.dirty == 0 { h.dirty = seconds() + 1 } }
+/// Something to keep: an account, a setting, what somebody asked for.
+pub fn Home.touch(mut h: Home) needs { std.sys.Clock } { let at = seconds() + 1; if h.dirty == 0 || at < h.dirty { h.dirty = at } }
+/// Something that a crash may lose. state.json is written whole, and a house says something new every few seconds: this spares the card of a small machine.
+fn Home.touch_late(mut h: Home) needs { std.sys.Clock } { if h.dirty == 0 { h.dirty = seconds() + 60 } }
 
 pub fn Home.save(mut h: Home) needs { std.sys.Fs, std.sys.Stdio } {
     h.dirty = 0

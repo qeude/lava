@@ -1,0 +1,71 @@
+/// Waiting without looking: a thread that listens to a device and to the house at once sleeps until one of them speaks.
+/// A program that is asked "anything new?" fifty times a second costs a Raspberry Pi more than all it has to say.
+namespace lava
+
+/// Hears what it is pointed at, and whoever rings the waker that it was made with.
+pub struct Vigil { poll: std.sys.Poller, some: Vec<std.sys.PollEvent> = Vec.with_capacity(8), fds: Vec<i32> = [] }
+
+const SAID: u64 = 1
+const RUNG: u64 = 2
+/// How often to look at what can't be listened to, in ns.
+const LOOK_AGAIN: u64 = 40000000
+
+/// Listens to these, and no longer to those of before. What ended has left by itself.
+fn Vigil.point(mut e: Vigil, fds: [i32]) needs { std.sys.Poll } {
+    for fd in e.fds { std.sys.Poll.deregister(mut e.poll, fd) ?? () }
+    e.fds = []
+    for fd in fds { if fd >= 0 { try { std.sys.Poll.register(mut e.poll, fd, std.sys.Token { raw: SAID }, std.sys.Interest.of(.Readable))?; e.fds.push(fd) } catch { _ => () } } }
+}
+
+/// Sleeps until something is said, until somebody rings, or for `ns`. It may also come back for nothing.
+fn Vigil.wait(mut e: Vigil, ns: u64) needs { std.sys.Poll } {
+    e.some.clear()
+    let _ = std.sys.Poll.wait(mut e.poll, mut e.some, .Some(if e.fds.is_empty() { std.num.min(ns, LOOK_AGAIN) } else { ns })) catch { _ => 0u64 }
+}
+
+/// Gives back what it holds of the system. One that lasts as long as Lava needs no closing.
+fn Vigil.close(mut e: Vigil) needs { std.sys.Poll } { std.sys.Poll.close(mut e.poll) ?? () }
+
+/// Our end of what a program that we started writes: 1 is what it says, 2 is what it complains of. -1 when it can't be told.
+/// The standard library keeps it to itself, and only offers to look again every 20 ms.
+fn end_of(pid: u32, stream: u64) -> i32 needs { std.sys.Fs } {
+    let pipe = std.sys.Fs.read_link("/proc/$pid/fd/$stream") catch { _ => return -1 }
+    if !pipe.starts_with("pipe:") { return -1 }
+    for f in std.sys.Fs.list("/proc/self/fd") catch { _ => return -1 } {
+        let to = std.sys.Fs.read_link("/proc/self/fd/${f.name}") catch { _ => continue }
+        if to == pipe { return (std.num.parse_i64(f.name) ?? -1).to_i32() }
+    }
+    -1
+}
+
+/// Takes in what a program said, without waiting. -1 when it will say no more.
+fn said_by(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> i64 {
+    let n = child.read_stdout_within(mut into, 0) catch { e => return if e.kind is .TimedOut { 0 } else { -1 } }
+    if n == 0 { -1 } else { n.to_i64() }
+}
+
+/// The same for what it complains of.
+fn complained_by(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> i64 {
+    let n = child.read_stderr_within(mut into, 0) catch { e => return if e.kind is .TimedOut { 0 } else { -1 } }
+    if n == 0 { -1 } else { n.to_i64() }
+}
+
+/// Waits until there is something to read, for `ms` at most.
+fn readable_within(fd: std.os.Fd, ms: u64) needs { std.os.Libc } {
+    let watched = std.os.poll_batch(fd.borrow().raw_fd(), 1)
+    let _ = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), ms.to_i32()) catch { _ => 0 }
+}
+
+/// One for the thread that asks. What wakes it goes to `rings`, for those who give it orders.
+fn new_vigil(rings: std.sync.Channel<std.sys.Waker>) -> Option<Vigil> needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() catch { _ => return .None }
+    let ring = poll.waker(std.sys.Token { raw: RUNG }) catch { _ => return .None }
+    match move rings.try_send(move ring) { .Ok(_) => (), .Err(.Full { item } | .Closed { item }) => { std.sys.Waker.release(move item); return .None } }
+    .Some(Vigil { poll: move poll })
+}
+
+/// Wakes them all. To call after the order is in its channel: one that is not in `rings` yet has not looked there yet either.
+fn ring_all(rings: std.sync.Channel<std.sys.Waker>, mut rung: Vec<std.sys.Waker>) {
+    while move rings.try_recv() is .Ok(w) { rung.push(move w) }
+    for w in rung { w.wake() }
+}

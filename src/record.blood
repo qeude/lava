@@ -209,10 +209,18 @@ pub fn Home.close_book(mut h: Home) needs { std.sys.Fs, std.sys.Clock } {
     let _ = h.in_book({ mut db => try { let _ = db.exec_params("update recorder_runs set \"end\" = ?1 where \"end\" is null", [mark(now)])?; "" } catch { e => "$e" } })
 }
 
+const MANY_LINES: u64 = 1000
+const WRITE_EVERY: i64 = 30000000000
+
 /// Every few seconds: writes, counts, and at 4:12 throws away what is too old, a little at a time.
 pub fn Home.keep_book(mut h: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !h.recording { return }
-    h.write_down()
+    // Each writing costs the disk the same few pages, whatever it holds. Who reads the history has it written first.
+    if !h.lines.is_empty() {
+        let age = wall() - h.lines[0].at
+        // Below 0, the clock was put back.
+        if h.lines.len() >= MANY_LINES || age < 0 || age >= WRITE_EVERY { h.write_down() }
+    }
     h.count_statistics()
     let now = wall()
     let clock = floor_div(now, 1000000000) + offset_at(h.zone, now, LOCAL)

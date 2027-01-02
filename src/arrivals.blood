@@ -359,6 +359,7 @@ fn Home.rename(mut h: Home, entity: str, name: str) needs { std.sys.Clock, std.s
     let .Some(i) = h.index.lookup(entity) else { return }
     h.saved.entities[i].name = name.clone()
     h.learn(Report { entity: entity.clone(), state: "", more: [("friendly_name", quote(name))] })
+    h.touch()
 }
 /// The name a Matter entity shows, from its entry.
 fn Home.matter_name(h: Home, entry: Val) -> str needs { std.sys.Fs } {
