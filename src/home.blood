@@ -638,8 +638,9 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
                     put_each(mut own, as_members(.Some(given)))
                     h.start(i, own, context, user, "", wall())
                 } else if domain == "automation" {
-                    h.set(id, if service == "turn_on" || (service == "toggle" && !on) { "on" } else { "off" }, Map.new(), context, user)
-                    if service != "turn_on" && on { h.doing.retain({ d => d.entity != id }) }
+                    let more: Map<str, str> = Map.new()
+                    if service != "turn_on" && on { h.doing.retain({ d => d.entity != id }); more.insert("current", "0") }
+                    h.set(id, if service == "turn_on" || (service == "toggle" && !on) { "on" } else { "off" }, more, context, user)
                 } else {
                     h.doing.retain({ d => d.entity != id })
                     let none: Map<str, str> = Map.new()

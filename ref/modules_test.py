@@ -60,6 +60,7 @@ shutil.copytree(root / "examples/modules/desk", d / "modules/desk")
 subprocess.run([lava, "user", str(d), "Test", "test"], input=b"test-password", check=True)
 desk = json.loads((root / "examples/modules.json").read_text())[0]
 rogue = {"name": "rogue", "command": [sys.executable, "./rogue.py"]}
+(d / "scripts.yaml").write_text("slow:\n  alias: Slow one\n  sequence:\n    - delay: '00:05:00'\n")
 server = start([desk, rogue, {"name": "absent", "command": ["/no/such/program"]}])
 try:
     token = sign_in()
@@ -86,9 +87,11 @@ try:
     log = lambda: open(d / "log").read()
     check("an order that nothing confirms is told", until(lambda: "switch.deaf: not on 30 s after the order" in log(), 40), log()[-600:])
     check("one that is confirmed is not", "light.desk: not" not in log(), log()[-600:])
+    ask("/api/services/script/slow", {}, token); check("a script waits", until(lambda: state("script.slow")["state"] == "on"), state("script.slow"))
     t = time.time(); server.send_signal(signal.SIGTERM); code = server.wait(10); check("asked to stop, it says that all went well", code == 0, code); check(f"Lava stops at once ({time.time() - t:.2f} s)", time.time() - t < 2)
     check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
     server = start([desk]); token = sign_in()
+    check("what the stop interrupted is told", "Slow one: was running when Lava stopped" in open(d / "log").read(), open(d / "log").read()[-600:])
     check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))
     (d / "modules.json").write_text(json.dumps([{**desk, "command": ["/no/such/program"]}]))
     check("a new version that can't run leaves no old state behind", until(lambda: state("light.desk")["state"] == "unavailable"), state("light.desk"))
