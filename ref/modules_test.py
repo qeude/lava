@@ -13,6 +13,7 @@ say(entity="button.desk_hello", state="stolen"); say(entity="light.desk", state=
 print("not json", flush=True)
 for i in range(1500): say(entity=f"sensor.many_{i}", state=i)
 say(entity="switch.deaf", state="off"); say(entity="switch.fragile", name="Fragile", state="on"); say(entity="sensor.leaves", state="1"); say(forget="sensor.leaves")
+print("half a line", end="", file=sys.stderr, flush=True)
 for line in sys.stdin:
     print("rogue was sent", line, file=sys.stderr, flush=True)
     if json.loads(line)["service"] == "turn_off": os._exit(3)
@@ -99,6 +100,14 @@ try:
     check("and leaves no module behind", subprocess.run(["pgrep", "-f", str(d / "modules")], capture_output=True).stdout == b"")
     server = start([desk]); token = sign_in()
     check("what the stop interrupted is told", "Slow one: was running when Lava stopped" in open(d / "log").read(), open(d / "log").read()[-600:])
+    spent = lambda: sum(map(int, open(f"/proc/{server.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+    half = {"name": "half", "command": ["sh", "-c", "printf 'no end' >&2; exec cat"]}
+    fds = lambda: len(os.listdir(f"/proc/{server.pid}/fd")); there = lambda: bool(subprocess.run(["pgrep", "-P", str(server.pid), "-x", "cat"], capture_output=True).stdout)
+    held = fds()
+    for _ in range(3):
+        (d / "modules.json").write_text(json.dumps([desk, half])); until(there); began = spent(); time.sleep(.7); took = spent() - began
+        (d / "modules.json").write_text(json.dumps([desk])); until(lambda: not there())
+    check(f"half a line keeps nothing busy ({took:.2f} s of 0.7)", took < .3); check("modules that come and go leave nothing open", until(lambda: fds() <= held + 1, 3), (held, fds()))
     check("a module taken away takes its entities with it", until(lambda: state("light.desk")["state"] == "off") and state("switch.fragile").get("status") == 404, state("switch.fragile"))
     (d / "modules.json").write_text(json.dumps([{**desk, "command": ["/no/such/program"]}]))
     check("a new version that can't run leaves no old state behind", until(lambda: state("light.desk")["state"] == "unavailable"), state("light.desk"))

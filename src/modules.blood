@@ -8,7 +8,6 @@ namespace lava
 pub struct Module { name: str, command: Vec<str>, settings: std.json.Value = std.json.Value.Null }
 
 const LONGEST: u64 = 1048576   // bytes of one message
-const MODULE_WAIT: u64 = 50000000   // ns an order may wait
 /// The kinds of entity a module may bring: those whose orders Lava knows, and those that only tell.
 const KINDS: str = " alarm_control_panel binary_sensor button climate cover date datetime device_tracker event fan humidifier lawn_mower light lock media_player number remote select sensor siren switch text time update vacuum valve water_heater "
 /// How often modules.json and the programs are looked at, in ns.
@@ -172,10 +171,10 @@ fn Module.start(m: Module, dir: str) -> Option<std.sys.IoChild> needs { std.sys.
 
 fn order_line(o: Order) -> str { "{\"entity\":${quote(o.entity)},\"service\":${quote(o.service)},\"data\":${if o.data.is_empty() { "null" } else { o.data }}}\n" }
 
-bundle Modules = { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+bundle Modules = { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
 
 /// Keeps one module running and carries messages both ways.
-fn work_module(m: Module, dir: str, orders: std.sync.Receiver<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Modules } {
+fn work_module(m: Module, dir: str, orders: std.sync.Receiver<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker, mut ear: Vigil) needs { Modules } {
     let pause: u64 = 0
     let mine: Map<str, bool> = Map.new()
     let pulse = Pulse {}
@@ -204,12 +203,18 @@ fn work_module(m: Module, dir: str, orders: std.sync.Receiver<Order>, reports: s
         let open = true
         let (rx, ex) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         let asked: Map<str, (str, str, u64)> = Map.new()
+        ear.point([end_of(child.pid(), 1), end_of(child.pid(), 2)])
+        let mute = false
         while open {
-            let n = child.read_stdout_within(mut rx, MODULE_WAIT) catch { _ => 0 }
-            let _ = child.read_stderr_within(mut ex, 0) catch { _ => 0 }
+            // What came while we spoke is there already, and rings no more: one sleeps once both have nothing left.
+            let n = said_by(mut child, mut rx)
+            let more = if mute { 0 } else { complained_by(mut child, mut ex) }
+            // It said its last complaint: that end would ring for ever.
+            if more < 0 { mute = true; ear.point([end_of(child.pid(), 1)]) }
+            if n == 0 && more == 0 { ear.wait(if stale { 1000000000 } else { 10000000000 }) }
             for line in whole_lines(mut ex) { std.sys.Stdio.eprintln(line); pulse.note(line); stale = true }
             if ex.len() > LONGEST { ex.clear() }
-            if n == 0 { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
+            if n < 0 { break }
             let rang = false
             for line in whole_lines(mut rx) {
                 let r = module_says(m.name, line)
@@ -254,22 +259,25 @@ fn work_module(m: Module, dir: str, orders: std.sync.Receiver<Order>, reports: s
 }
 
 /// A module that runs. `print`: what it was started from. Closing `line` ends it.
-linear struct Running { name: str, print: str, line: std.sync.Channel<Order>, task: std.tasks.Task<(), std.tasks.NoError> }
+linear struct Running { name: str, print: str, line: std.sync.Channel<Order>, ring: std.sys.Waker, task: std.tasks.Task<(), std.tasks.NoError> }
 
 fn Running.end(move r: Running) needs { std.tasks.Tasks } {
-    let Running { line, task, .. } = move r
+    let Running { line, ring, task, .. } = move r
     std.sync.Channel.close(line)
+    ring.wake()
     std.tasks.Task.join_ok(move task)
     std.sync.Channel.release(move line)
+    std.sys.Waker.release(move ring)
 }
 
-linear struct Hired { module: Module, orders: std.sync.Receiver<Order> }
+linear struct Hired { module: Module, orders: std.sync.Receiver<Order>, ear: Vigil }
 
 fn be_hired(hires: std.sync.Channel<Hired>, taken: std.sync.Channel<bool>, dir: str, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Modules } {
-    let Hired { module, orders } = hires.recv() catch { _ => return }
+    let Hired { module, orders, ear } = hires.recv() catch { _ => return }
     defer std.sync.Receiver.release(move orders)
     let _ = taken.try_send(true)
-    work_module(module, dir, orders, reports, bell)
+    work_module(module, dir, orders, reports, bell, mut ear)
+    ear.close()
 }
 
 /// Runs every module of DIR/modules.json, each in a thread of its own, and hands each order to the one that owns the entity.
@@ -289,7 +297,7 @@ pub fn work_modules(dir: str, orders: std.sync.Channel<Order>, reports: std.sync
         while true {
             let now = std.sys.Clock.now()
             match move orders.recv_timeout(if due > now { due - now } else { 0 }) {
-                .Ok(o) => { for r in running { if platform_of(r.name) == o.owner { let _ = r.line.try_send(o.clone()) } }; continue },
+                .Ok(o) => { for r in running { if platform_of(r.name) == o.owner { let _ = r.line.try_send(o.clone()); r.ring.wake() } }; continue },
                 .Err(.Closed) => break,
                 .Err(.Timeout) => (),
             }
@@ -322,15 +330,17 @@ pub fn work_modules(dir: str, orders: std.sync.Channel<Order>, reports: std.sync
                 if running.any({ r => r.print == wanted[i] }) { continue }
                 let _ = reports.send(Report { entity: "module", state: "", module: all[i].name.clone() })
                 bell.wake()
+                let poll = std.sys.Poll.open() catch { _ => continue }
+                let ring = poll.waker(std.sys.Token { raw: RUNG }) catch { _ => { std.sys.Poll.close(mut poll) ?? (); continue } }
                 let line: std.sync.Channel<Order> = std.sync.Channel.new(64)
                 let mouth = line.with_receiver { r => r.share() }
-                match move hires.send(Hired { module: all[i].clone(), orders: move mouth }) {
+                match move hires.send(Hired { module: all[i].clone(), orders: move mouth, ear: Vigil { poll: move poll } }) {
                     .Ok(_) => (),
-                    .Err(.Full { item } | .Closed { item }) => { let Hired { orders, .. } = move item; std.sync.Receiver.release(move orders); std.sync.Channel.release(move line); continue },
+                    .Err(.Full { item } | .Closed { item }) => { let Hired { orders, ear, .. } = move item; ear.close(); std.sync.Receiver.release(move orders); std.sync.Channel.release(move line); std.sys.Waker.release(move ring); continue },
                 }
                 let task = fork { be_hired(hires, taken, dir, reports, bell) }
                 let _ = taken.recv() ?? false
-                running.push(Running { name: all[i].name.clone(), print: wanted[i].clone(), line: move line, task: move task })
+                running.push(Running { name: all[i].name.clone(), print: wanted[i].clone(), line: move line, ring: move ring, task: move task })
             }
         }
         for r in move running { Running.end(move r) }

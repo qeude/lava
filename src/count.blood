@@ -29,27 +29,30 @@ fn Home.count_statistics(mut h: Home) needs { std.sys.Fs, std.sys.Clock, std.sys
     // Ten seconds late, as Home Assistant: the last states are written by then.
     let ready = floor_div(now - 10, FIVE) * FIVE
     if h.counted >= ready { return }
+    h.write_down()
     if h.counted == 0 {
         let last: Vec<i64> = [0]
         let _ = h.in_book({ mut db => try {
             let r = db.query("select max(start) from statistics_runs")?
             if words(r.rows[0].vals[0]) is .Some(s) { if parse_time(time.TimeZone.utc(), s) is .Some(.Time { ns, .. }) { last[0] = floor_div(ns, 1000000000) + FIVE } }
+            // Before the first state there is nothing to count.
+            let first = num(db.query("select min(last_updated_ts) from states")?.rows[0].vals[0]) ?? 0.0
+            last[0] = std.num.max(last[0], floor_div(first.to_i64(), FIVE) * FIVE)
             ""
         } catch { e => "$e" } })
         h.counted = std.num.max(last[0], floor_div(now - KEEP_DAYS * 86400, 3600) * 3600)
     }
     let sensors = h.saved.entities.filter { e => kept_as(e) is .Some(_) }.map { e => e.clone() }
     let zone = h.zone.clone()
-    for _n in 0..12u64 {
-        if h.counted >= ready { return }
-        let start = h.counted
-        let good = h.in_book({ mut db => try { count_period(mut db, zone, sensors, start, now)?; "" } catch { e => "$e" } })
-        if !good { return }
-        h.counted = start + FIVE
-        if h.counted >= ready {
-            h.fire("recorder_5min_statistics_generated", "{}", "")
-            if start % 3600 == 3300 { h.fire("recorder_hourly_statistics_generated", "{}", "") }
-        }
+    // An hour at a time, after a long absence.
+    let from = h.counted
+    let to = std.num.min(ready, from + 12 * FIVE)
+    let good = h.in_book({ mut db => try { let at = from; while at < to { count_period(mut db, zone, sensors, at, now)?; at += FIVE }; "" } catch { e => "$e" } })
+    if !good { return }
+    h.counted = to
+    if to >= ready {
+        h.fire("recorder_5min_statistics_generated", "{}", "")
+        if (to - FIVE) % 3600 == 3300 { h.fire("recorder_hourly_statistics_generated", "{}", "") }
     }
 }
 

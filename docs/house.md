@@ -22,6 +22,8 @@ docker exec -i lava sh -c 'cat > /house/home.json' < home.json && docker restart
 | `bridge.json`, `accessories.json` | the pairing with Apple Home |
 | `backups/` | the nightly backups, when they are [set up](devices.md#a-backup-each-night) |
 
+Lava spares the disk. An account, a phone, a setting or an automation is written a second after it changes. What devices say is written within a minute in `state.json`, and about every 30 seconds in the history. All of it is written when Lava stops, so only a power cut can lose the last of it.
+
 The folder holds keys. Keep it readable by its user only: what Lava writes there is, and `chmod -R go= DIR` does it for what was there before.
 
 ## Settings

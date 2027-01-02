@@ -7,7 +7,7 @@ Thank you. For a device, start with a [module](docs/modules.md): it needs no cha
 You need Linux, [Blood](https://blood-lang.org) 0.0.30, clang, lld and git. Then, for the program:
 
 ```sh
-blood pkg fetch && blood build -o build/lava
+blood pkg fetch && blood build --opt s -o build/lava
 ```
 
 For the official interface you need Docker and Node 24. This makes `web/` and `release/`, which git ignores:

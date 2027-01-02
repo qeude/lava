@@ -209,7 +209,7 @@ pub fn Home.follow_on(mut h: Home, id: str, context: str, user: str) needs { std
     }
 }
 
-bundle Hands = { std.sys.Net, std.sys.Clock, std.sys.Random }
+bundle Hands = { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
 
 /// Asks each plug how it is every 30 seconds, and carries out orders in between.
 pub fn work(gear: Gear, orders: std.sync.Channel<Order>, reports: std.sync.Channel<Report>, bell: std.sys.Waker) needs { Hands } {
@@ -249,7 +249,7 @@ pub fn local_ask(host: str, port: u16, method: str, path: str, head: str, body: 
         std.sys.Net.set_nonblocking(fd, true)?
         while std.sys.Clock.now() < limit {
             let n: i64 = try { std.sys.Net.recv_upto(fd, mut got, 65536)?.to_i64() } catch { e => if e.kind is .WouldBlock { -2 } else { -1 } }
-            if n == -2 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+            if n == -2 { readable_within(fd, 100); continue }
             // Read once it can be whole: each time something came would take time by the square of its length.
             if n > 0 && got.len() <= 2097152 {
                 if need == 0 { need = answer_length(got) }

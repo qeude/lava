@@ -299,14 +299,17 @@ fn heard_frame(rx: [u8], most: u64 = 4000000) -> Option<(u8, Vec<u8>, u64)> {
 }
 
 /// Keeps the WebSocket open and passes on what comes from it. openssl does the TLS: Blood's own is unaudited.
-pub fn hear_covers(passes: std.sync.Channel<str>, orders: std.sync.Channel<Order>) needs { std.sys.Process, std.sys.Clock } {
+pub fn hear_covers(passes: std.sync.Channel<str>, orders: std.sync.Channel<Order>, rings: std.sync.Channel<std.sys.Waker>) needs { std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
     let pass = ""
     let pause: u64 = 5
     let host = "app.velux-active.com"
+    while pass.is_empty() { match move passes.recv_timeout(3600000000000) { .Ok(p) => pass = p.clone(), .Err(.Closed) => return, .Err(.Timeout) => () } }
+    let .Some(ear) = new_vigil(rings) else { return }
+    let first = true
     while true {
         // A new token serves for the next connection; the one that is open stays.
-        match move passes.recv_timeout(if pass.is_empty() { 3600000000000 } else { pause * 1000000000 }) { .Ok(p) => { let had = !pass.is_empty(); pass = p.clone(); if had { continue } }, .Err(.Closed) => return, .Err(.Timeout) => () }
-        if pass.is_empty() { continue }
+        if !first { match move passes.recv_timeout(pause * 1000000000) { .Ok(p) => { pass = p.clone(); continue }, .Err(.Closed) => return, .Err(.Timeout) => () } }
+        first = false
         pause = std.num.min(pause * 2, 300)
         let argv: Vec<str> = ["openssl", "s_client", "-quiet", "-no_ign_eof", "-verify_quiet", "-verify_return_error", "-verify_hostname", host.clone(), "-servername", host.clone(), "-connect", "$host:443"]
         let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) catch { _ => continue }
@@ -316,13 +319,16 @@ pub fn hear_covers(passes: std.sync.Channel<str>, orders: std.sync.Channel<Order
         let last = std.sys.Clock.now()
         let pinged = last
         child.write_all(std.bytes.of_str("GET /ws/ HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: bGFudGVybiBsYW50ZXJuIQ==\r\n\r\n")) catch { _ => ended = true }
+        ear.point([end_of(child.pid(), 1)])
         while !ended {
             match move passes.recv_timeout(0) { .Ok(p) => pass = p.clone(), .Err(.Closed) => break, .Err(.Timeout) => () }
             let into = std.bytes.Bytes.new()
-            let n = child.read_stdout_within(mut into, 1000000000) catch { _ => 0 }
+            // What came while we spoke is there already, and rings no more.
+            let n = said_by(mut child, mut into)
+            if n == 0 { ear.wait(10000000000); n = said_by(mut child, mut into) }
+            if n < 0 { break }
             let now = std.sys.Clock.now()
             if n > 0 { last = now; for i in 0..into.len() { rx.push(into.byte(i)) } }
-            else { let gone: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }; if gone is .Some(_) { break } }
             if !sent {
                 let head = std.text.from_utf8_lossy(rx)
                 if !head.contains("\r\n\r\n") { if now > last + 20000000000 { break }; continue }

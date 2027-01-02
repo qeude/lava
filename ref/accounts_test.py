@@ -175,6 +175,8 @@ def phones():
     check("nor does one that takes this name later", state("device_tracker.alice_phone") == "home" and state("device_tracker.guest_phone") == "nowhere", state("device_tracker.guest_phone"))
     again = Phone(guest, "Renamed", "g1"); again.say("update_location", {"location_name": "back"}); check("a phone that registers again keeps its names", state("device_tracker.alice_phone_2") == "back")
     ask("/api/states/device_tracker.car", {"state": "home"}, alice); Phone(guest, "Car", "g3").say("update_location", {"location_name": "far"}); check("a phone does not take the place of a device", state("device_tracker.car") == "home", state("device_tracker.car"))
+    time.sleep(2.5); w.call("config/entity_registry/update", entity_id="device_tracker.guest_phone", name="Called so"); time.sleep(2.5)
+    check("a new name is kept at once", any(e["id"] == "device_tracker.guest_phone" and e["name"] == "Called so" for e in saved()["entities"]))
     # A house of before: names are only what the phones are called, and two people share one.
     stop(); s = saved(); old = [p for p in s["phones"] if p["device"] in ("a1", "g1", "g2")]
     for p, n in zip(old, ("Alice Phone", "Alice Phone", "Old Name")): p.update(name=n, place="", service="", push_url="https://mobile-apps.home-assistant.io/x")
@@ -273,7 +275,7 @@ def disk():
     for i in range(700): p.say("fire_event", {"event_type": "my_own", "event_data": {"x": f"{i}" + "y" * 30000}})
     time.sleep(6); check("nor do many that are shorter, beyond a share", size() - before < 25e6, size() - before); check("which the log says", "write too much" in log())
     raw("/api/services/light/toggle", {"entity_id": "light.lampe_d_essai"}, alice); began = time.time(); n = 0
-    while not n and time.time() - began < 15: time.sleep(.5); n = sqlite3.connect(f"file:{d}/home-assistant_v2.db?mode=ro", uri=True).execute("select count(*) from states s join states_meta m using(metadata_id) where m.entity_id='light.lampe_d_essai' and last_updated_ts>?", (began - 1,)).fetchone()[0]
+    while not n and time.time() - began < 45: time.sleep(.5); n = sqlite3.connect(f"file:{d}/home-assistant_v2.db?mode=ro", uri=True).execute("select count(*) from states s join states_meta m using(metadata_id) where m.entity_id='light.lampe_d_essai' and last_updated_ts>?", (began - 1,)).fetchone()[0]
     check("the history of the others goes on", n == 1, log()[-400:])
     made = [json.loads(p.sensor(f"s{i}", attributes={"x": "z" * 9000})[1]).get("success") for i in range(520)]; check("a phone has 500 sensors at most", made.count(True) == 500, made.count(True))
     state = lambda e: ask("/api/states/" + e, token=alice); check("the attributes it may keep have a limit", "x" in state("sensor.filler_s1")["attributes"] and "x" not in state("sensor.filler_s499")["attributes"])
