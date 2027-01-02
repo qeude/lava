@@ -1,0 +1,92 @@
+/// automations.yaml and scripts.yaml, read when Lava starts and each time somebody asks for it.
+namespace lava
+
+/// What is read again: "automation", "script", or both for "all".
+const RECIPE_FILES: [(str, str); 2] = [("automation", "automations.yaml"), ("script", "scripts.yaml")]
+
+/// What a service reads again, "" when it reads nothing.
+pub fn reloads(domain: str, service: str) -> str {
+    if service == "reload" && (domain == "automation" || domain == "script") { domain.clone() } else if domain == "homeassistant" && service == "reload_all" { "all" } else { "" }
+}
+
+/// What a file of the house holds. One that is not there holds nothing.
+fn Home.read_recipes(h: Home, kind: str, file: str) -> Loaded needs { std.sys.Fs } fails { BadRecipe } {
+    let all = Loaded { recipes: [], refused: [] }
+    if !(std.sys.Fs.exists("${h.dir}/$file") ?? false) { return all }
+    let src = std.sys.Fs.read_text("${h.dir}/$file") catch { _ => fail unfit("it can't be read") }
+    if kind == "automation" { all.automations(src, "${h.dir}/blueprints/automation")? } else { all.scripts(src)? }
+    all
+}
+
+/// Why a file as it is now can't be read, for who asks before reloading. Empty when all is well.
+pub fn Home.misread(h: Home) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (kind, file) in RECIPE_FILES { try { let _ = h.read_recipes(kind, file)? } catch { BadRecipe { why } => out.push("$file: $why") } }
+    out
+}
+
+/// Reads the files again and puts what they hold in the house. What did not change goes on running; what did, or is gone, stops.
+/// A file that can't be read changes nothing at all: the answer then says why, and is "" otherwise.
+pub fn Home.reload(mut h: Home, what: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fresh: Vec<(str, Loaded)> = []
+    for (kind, file) in RECIPE_FILES {
+        if what != "all" && what != kind { continue }
+        try { fresh.push((kind.clone(), h.read_recipes(kind, file)?)) } catch { BadRecipe { why } => { h.complain(file, "$why. Nothing was loaded from it"); return "$file: $why" } }
+    }
+    for (kind, all) in move fresh {
+        h.refuse(kind, all.refused)
+        h.replace(kind, move all)
+        if kind == "automation" { h.fire("automation_reloaded", "{}", "") }
+    }
+    ""
+}
+
+/// Does what a service asked for. Why it could not, "" when all went well.
+pub fn Home.reload_now(mut h: Home) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let why = ""
+    for what in std.mem.take(mut h.rereading) { let said = h.reload(what); if why.is_empty() { why = said } }
+    why
+}
+
+/// Says which recipes were left out, and why; takes the notice away once there are none.
+fn Home.refuse(mut h: Home, kind: str, refused: Vec<str>) needs { std.sys.Clock, std.sys.Random } {
+    let id = if kind == "automation" { "lava_automations" } else { "lava_scripts" }
+    if refused.is_empty() { h.dismiss(id); return }
+    for r in refused { if h.complaints.len() < 100 { h.complaints.push(r.clone()) } }
+    h.notify(id, if kind == "automation" { h.says("Automations not loaded", "Automatisations non chargées") } else { h.says("Scripts not loaded", "Scripts non chargés") }, std.text.join(refused, "\n"))
+}
+
+fn Recipe.same(a: Recipe, b: Recipe, zone: time.TimeZone) -> bool { a.entity == b.entity && a.name == b.name && a.unique == b.unique && a.mode == b.mode && a.max == b.max && a.text(zone) == b.text(zone) }
+
+fn Home.replace(mut h: Home, kind: str, move all: Loaded) needs { std.sys.Clock, std.sys.Random } {
+    let now = wall()
+    let off = h.saved.off.clone()
+    let whole = all.refused.is_empty()
+    let old: Vec<Recipe> = []
+    for r in move std.mem.take(mut h.recipes) { if domain_of(r.entity) == kind { old.push(move r) } else { h.recipes.push(move r) } }
+    let here: Vec<str> = []
+    for r in move all.recipes {
+        if off.contains(r.entity) { continue }
+        here.push(r.entity.clone())
+        let at: Option<u64> = .None
+        for i in 0..old.len() { if at is .None && old[i].same(r, h.zone) { at = .Some(i) } }
+        // The old one knows what its triggers saw last.
+        if at is .Some(i) { let was = old.remove(i) ?? r.clone(); h.recipes.push(move was); continue }
+        h.doing.retain({ d => d.entity != r.entity })
+        if h.entity(r.entity) is .None { h.seat(move r, now); let id = here[here.len() - 1].clone(); h.fire("entity_registry_updated", "{\"action\":\"create\",\"entity_id\":${quote(id)}}", "") } else { h.seat(move r, now) }
+    }
+    for r in old { if !here.contains(r.entity) { h.doing.retain({ d => d.entity != r.entity }); h.calm(r.entity) } }
+    // One that is refused keeps its entity, and its switch, until it is mended.
+    if whole { for id in h.strangers(kind, here) { h.drop(id); h.fire("entity_registry_updated", "{\"action\":\"remove\",\"entity_id\":${quote(id)}}", "") } }
+}
+
+/// The automations or the scripts of the house that the files do not name.
+pub fn Home.strangers(h: Home, kind: str, here: Vec<str>) -> Vec<str> { h.saved.entities.filter { e => e.platform == kind && !here.contains(e.id) }.map { e => e.id.clone() } }
+
+/// Nothing of it runs.
+fn Home.calm(mut h: Home, id: str) needs { std.sys.Clock } {
+    let .Some(e) = h.entity(id) else { return }
+    let calm: Map<str, str> = Map.new()
+    calm.insert("current", "0")
+    h.set(id, if id.starts_with("automation.") { e.state } else { "off" }, calm, e.context, e.by)
+}

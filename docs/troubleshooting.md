@@ -22,7 +22,7 @@ Look at the log first: `docker logs lava`, or `journalctl --user -u lava`.
 | `Too many templates at once` | The templates of one account ask for more than its share of the machine. Wait a moment; if it comes back, look for a card that reads every state of the house again and again |
 | `Too many names followed at once` | One connection follows the same entities again and again. Close what does not stop what it follows, often a card or a program |
 | `Template rendered too long` | One template does too much. Name the entities it needs instead of going through them all |
-| A change in a file does nothing | Lava reads its files when it starts, except `modules.json`: restart it |
+| A change in a file does nothing | Lava reads its files when it starts, except `modules.json`: restart it. For automations and scripts, [reload them](automations.md#after-a-change) |
 | `mute, not done` | `mute` is `true` in `home.json` |
 | The app does not find the house by itself | Type its address, or set [`announce`](house.md#settings) |
 | A Matter device does not pair | It must be on the same network and ready to pair, and Lava started with `--network host` |

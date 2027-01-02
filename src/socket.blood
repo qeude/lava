@@ -306,14 +306,17 @@ fn Session.on_message(mut s: Session, mut h: Home, v: std.json.Value) needs { st
         "call_service" => {
             let domain = text_at(v, "domain")
             let service = text_at(v, "service")
-            if !user.admin && for_admins(domain) { return s.error(id, "unauthorized", "Unauthorized") }
+            if !user.admin && for_admins(domain, service) { return s.error(id, "unauthorized", "Unauthorized") }
             let context = context_id()
             let data = match v.get_view("service_data") { .Some(x) => as_members(.Some(from_json(x))), .None => [] }
             if v.get_view("target") is .Some(x) { put_each(mut data, as_members(.Some(from_json(x))).map { m => Member { key: m.key.clone(), value: listed_names(m.value) } }) }
             // An error of the page.
             if domain == "system_log" && service == "write" { for m in data { if m.key == "message" { h.complain_for(user.id, "the interface", m.value.show(h.zone)) } } ; return s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":null}") }
-            if h.request(domain, service, .Dict(data.clone()), context, user.id) { s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":${h.response(domain, service, .Dict(data)) ?? "null"}}") }
-            else { s.error(id, "not_found", "Service $domain.$service not found.") }
+            if h.request(domain, service, .Dict(data.clone()), context, user.id) {
+                let why = h.reload_now()
+                if !why.is_empty() { return s.error(id, if domain == "homeassistant" { "home_assistant_error" } else { "service_validation_error" }, why) }
+                s.result(id, "{\"context\":${context_json(context, user.id)},\"response\":${h.response(domain, service, .Dict(data)) ?? "null"}}")
+            } else { s.error(id, "not_found", "Service $domain.$service not found.") }
         },
         "fire_event" => {
             if !user.admin { return s.error(id, "unauthorized", "Unauthorized") }

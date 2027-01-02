@@ -118,3 +118,49 @@ test "what a restart interrupted is told once" {
         assert h.complaints.len() == 1
     }
 }
+
+fn put_file(dir: str, name: str, s: str) needs { std.sys.Fs } { std.sys.write_text("$dir/$name", s) ?? () }
+fn waits(alias: str, mode: str) -> str { "- id: '$alias'\n  alias: $alias\n  mode: $mode\n  triggers:\n    - trigger: event\n      event_type: go\n  actions:\n    - delay: 60\n    - event: done_$alias\n" }
+
+test "automations are read again without a restart" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let dir = "/tmp/lava-reload-${random_hex(6)}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        h.dir = dir.clone()
+        put_file(dir, "automations.yaml", "${waits("kept", "single")}${waits("edited", "single")}${waits("gone", "single")}")
+        put_file(dir, "scripts.yaml", "one:\n  sequence:\n    - delay: 60\n")
+        assert h.reload("all") == ""
+        assert h.recipes.len() == 4 && h.entity("automation.gone") is .Some(_)
+        assert h.call("automation", "turn_off", std.json.Value.parse("{\"entity_id\":\"automation.edited\"}")?, .Null, context_id(), "")
+        assert h.call("automation", "turn_on", std.json.Value.parse("{\"entity_id\":\"automation.edited\"}")?, .Null, context_id(), "")
+        h.fire("go", "{}", "")
+        h.think()
+        assert h.doing.len() == 3
+        // A file that can't be read changes nothing.
+        put_file(dir, "automations.yaml", "- alias: [")
+        assert h.misread().len() == 1
+        assert h.reload("automation") != "" && h.recipes.len() == 4 && h.doing.len() == 3
+        // What did not change goes on, what did or is gone stops, and the scripts are left alone.
+        put_file(dir, "automations.yaml", "${waits("kept", "single")}${waits("edited", "restart")}${waits("new", "single")}")
+        put_file(dir, "scripts.yaml", "")
+        assert h.request("automation", "reload", .Dict([]), context_id(), "")
+        assert h.reload_now() == ""
+        assert h.doing.len() == 1 && h.doing[0].entity == "automation.kept"
+        assert h.entity("automation.gone") is .None && h.entity("script.one") is .Some(_)
+        let .Some(edited) = h.entity("automation.edited") else { assert false; return }
+        assert edited.attrs.lookup("mode") == .Some("\"restart\"") && edited.attrs.lookup("current") == .Some("0")
+        let .Some(kept) = h.entity("automation.kept") else { assert false; return }
+        assert kept.attrs.lookup("current") == .Some("1")
+        assert h.entity("automation.new") is .Some(_)
+        // One that can't run here is named, and the others run.
+        put_file(dir, "automations.yaml", "${waits("kept", "single")}- alias: new\n  triggers:\n    - trigger: numeric_state\n  actions: []\n")
+        assert h.reload("automation") == "" && h.recipes.len() == 2 && h.doing.len() == 1
+        assert h.entity("automation.new") is .Some(_)
+        assert (h.notices.filter { n => n.id == "lava_automations" }).len() == 1
+        put_file(dir, "automations.yaml", waits("kept", "single"))
+        assert h.reload("automation") == "" && h.entity("automation.new") is .None
+        assert (h.notices.filter { n => n.id == "lava_automations" }).is_empty()
+    }
+}

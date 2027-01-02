@@ -43,26 +43,9 @@ pub fn Home.adopt(mut h: Home, move all: Vec<Recipe>) needs { std.sys.Clock, std
     let now = wall()
     let cut: Vec<str> = []
     for r in move all {
-        let attrs: Map<str, str> = Map.new()
-        let auto = r.entity.starts_with("automation.")
-        attrs.insert("last_triggered", "null")
-        attrs.insert("mode", quote(r.mode))
-        attrs.insert("current", "0")
-        if r.mode == "parallel" || r.mode == "queued" { attrs.insert("max", "${r.max}") }
-        if auto { attrs.insert("id", quote(r.unique)) }
-        h.add(r.entity, r.name, if auto { "automation" } else { "script" }, "", if auto { "on" } else { "off" }, move attrs)
-        // Whatever ran when the server stopped isn't running any more.
-        let calm: Map<str, str> = Map.new()
-        calm.insert("current", "0")
-        let was = h.entity(r.entity)
         // It was kept as running: the server stopped before its end.
-        if was is .Some(e) { if (std.num.parse_i64(e.attrs.lookup("current") ?? "0") ?? 0) > 0 { cut.push(r.name.clone()) } }
-        if was is .Some(e) { h.set(r.entity, if auto { e.state } else { "off" }, calm, e.context, e.by) }
-        for i in 0..r.triggers.len() {
-            r.due[i] = next_time(h.zone, r.triggers[i], now)
-            r.seen[i] = h.template_holds(r.triggers[i], r.variables, now)
-        }
-        h.recipes.push(move r)
+        if h.entity(r.entity) is .Some(e) { if (std.num.parse_i64(e.attrs.lookup("current") ?? "0") ?? 0) > 0 { cut.push(r.name.clone()) } }
+        h.seat(move r, now)
     }
     if !cut.is_empty() {
         for name in cut { h.complain(name, "was running when Lava stopped: the rest of it was not done") }
@@ -70,6 +53,28 @@ pub fn Home.adopt(mut h: Home, move all: Vec<Recipe>) needs { std.sys.Clock, std
     }
     h.happenings.clear()
     h.happened("homeassistant_start", "{}", now, context_id(), "")
+}
+
+/// Puts one in the house, with nothing of it running.
+fn Home.seat(mut h: Home, move r: Recipe, now: i64) needs { std.sys.Clock, std.sys.Random } {
+    let attrs: Map<str, str> = Map.new()
+    let auto = r.entity.starts_with("automation.")
+    attrs.insert("last_triggered", "null")
+    attrs.insert("mode", quote(r.mode))
+    attrs.insert("current", "0")
+    if r.mode == "parallel" || r.mode == "queued" { attrs.insert("max", "${r.max}") }
+    if auto { attrs.insert("id", quote(r.unique)) }
+    // What may have changed in the file since. "" takes away.
+    let calm = attrs.clone()
+    let _ = calm.remove("last_triggered")
+    if calm.lookup("max") is .None { calm.insert("max", "") }
+    h.add(r.entity, r.name, if auto { "automation" } else { "script" }, "", if auto { "on" } else { "off" }, move attrs)
+    if h.entity(r.entity) is .Some(e) { h.set(r.entity, if auto { e.state } else { "off" }, calm, e.context, e.by) }
+    for i in 0..r.triggers.len() {
+        r.due[i] = next_time(h.zone, r.triggers[i], now)
+        r.seen[i] = h.template_holds(r.triggers[i], r.variables, now)
+    }
+    h.recipes.push(move r)
 }
 
 /// The next moment a time trigger names, 0 when it isn't one.
