@@ -29,6 +29,7 @@ pub struct Happening { n: u64, kind: str, data: str, at: i64, context: str, user
 enum After { Go, Stop, Abort }
 
 const NS: i64 = 1000000000
+const NOT_MET: str = "a condition is not met"
 const MAX_RUN_STEPS: u64 = 10000
 
 /// Keeps what happened, when an automation or a wait could look at it.
@@ -266,7 +267,7 @@ fn Home.trigger(mut h: Home, i: u64, k: u64, move about: Val, now: i64, cause: s
         let v = h.fill(m.value, vars, now) catch { BadTemplate { why } => { h.complain(r.name, why); return } }
         put(mut vars, m.key, move v)
     }
-    for c in r.conditions { if !h.holds(c, vars, now, r.name) { return } }
+    for c in r.conditions { if !h.holds(c, vars, now, r.name) { if h.replaying { h.complain("triggered by ${word_at(about, "description")}", NOT_MET) }; return } }
     let source = word_at(about, "description")
     h.start(i, vars, context, "", source, now)
 }
@@ -533,6 +534,8 @@ fn listed_names(v: Val) -> Val {
 pub fn Home.request(mut h: Home, domain: str, service: str, data: Val, context: str, user: str) -> bool needs { std.sys.Clock, std.sys.Random } {
     if !h.offers(domain, service) { return false }
     h.fire_as("call_service", "{\"domain\":${quote(domain)},\"service\":${quote(service)},\"service_data\":${data.json(h.zone)}}", context, user)
+    // The past is over: only the scripts run again, and they give their orders here.
+    if h.replaying && domain != "script" { return true }
     let v = std.json.Value.parse(data.json(h.zone)) catch { _ => return false }
     let none: std.json.Value = .Null
     h.call(domain, service, v, none, context, user)

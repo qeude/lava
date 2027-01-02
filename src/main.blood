@@ -775,7 +775,8 @@ pub fn main() -> u8 needs { std.os.Libc } {
         if args.len() == 1 && (args[0] == "version" || args[0] == "--version") { std.os.print("lava $VERSION, for the interface of Home Assistant $FOLLOWED\n") ?? (); return 0 }
         if args.len() >= 2 && args.len() <= 6 && args[0] == "new" { return new_house(args[1..].to_vec()) }
         if args.len() >= 1 && args[0] == "module" { return mind_modules(args[1..].to_vec()) }
-        if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava new DIR [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]]\n       lava user DIR NAME USERNAME [guest|admin]  the password comes from standard input\n       lava serve DIR WEB RELEASE [PORT]\n       lava module DIR list|check|add|remove      the modules of the house, answers in JSON\n       lava version"); return 2 }
+        if args.len() >= 1 && args[0] == "replay" { return replay_past(args[1..].to_vec()) }
+        if args.len() < 4 || args[0] != "serve" { std.sys.Stdio.eprintln("usage: lava new DIR [TIME_ZONE [LATITUDE LONGITUDE [LANGUAGE]]]\n       lava user DIR NAME USERNAME [guest|admin]  the password comes from standard input\n       lava serve DIR WEB RELEASE [PORT]\n       lava module DIR list|check|add|remove      the modules of the house, answers in JSON\n       lava replay DIR AUTOMATION [HOURS]         what it would have done, from the history\n       lava version"); return 2 }
         try {
             let home = load(args[1], args[3])?
             home.saved.number_sessions()
