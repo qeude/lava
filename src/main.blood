@@ -254,7 +254,7 @@ fn route(mut server: Server, request: Request, mut c: Conn, fd: i32) needs { Sys
 
 // ---- connections ----
 
-fn raw_close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+fn raw_close(fd: i32) needs { std.sys.Net, std.os.Libc } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 
 fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
     let t = std.sys.Token { raw: token }
@@ -340,7 +340,7 @@ fn put_back(mut c: Conn, move s: Session) {
 }
 
 /// Sends what the socket takes. False when the connection is over.
-fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let at: u64 = 0
     let open = true
     while at < c.outbox.len() {
@@ -364,7 +364,7 @@ fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys
     watch(mut poll, fd, fd.to_u64() + 1, if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) })
 }
 
-fn drop(mut server: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+fn drop(mut server: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let _ = server.conns.remove(fd)
     let gone: Vec<str> = []
     server.home.listening.for_each({ k, l => if l.fd == fd { gone.push(k.clone()) } })

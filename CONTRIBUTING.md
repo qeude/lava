@@ -4,7 +4,7 @@ Thank you. For a device, start with a [module](docs/modules.md): it needs no cha
 
 ## Build
 
-You need Linux, [Blood](https://blood-lang.org) 0.0.25, clang, lld and git. Then, for the program:
+You need Linux, [Blood](https://blood-lang.org) 0.0.30, clang, lld and git. Then, for the program:
 
 ```sh
 blood pkg fetch && blood build -o build/lava

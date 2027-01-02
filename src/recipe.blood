@@ -61,7 +61,7 @@ fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, inputs: Vec<Member>) -> Val fails 
 }
 
 pub fn read_yaml(src: str, inputs: Vec<Member>) -> Val fails { BadRecipe } {
-    let doc = yaml.parse(src) catch { yaml.Error { line, msg, .. } => fail unfit("line $line: $msg") }
+    let doc = yaml.Doc.parse(src) catch { yaml.Error { line, msg, .. } => fail unfit("line $line: $msg") }
     let .Some(root) = doc.root_id() else { return .None }
     // The root may be the document itself, which holds the first value.
     let top = if doc.kind(root) is .Doc { match doc.first_child(root) { .Some(x) => x, .None => return .None } } else { root }

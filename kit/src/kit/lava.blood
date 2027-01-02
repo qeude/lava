@@ -3,7 +3,7 @@
 namespace kit
 
 /// What a module may use of the machine.
-pub bundle Host = { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Random }
+pub bundle Host = { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Random, std.os.Libc }
 
 /// An order for one of the module's entities. `data` is that of Home Assistant's service.
 pub struct Order { entity: str, service: str, data: std.json.Value }
