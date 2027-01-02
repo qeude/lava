@@ -41,6 +41,7 @@ pub fn Home.happened(mut h: Home, kind: str, data: str, at: i64, context: str, u
 /// Puts automations and scripts in the house; their entities keep the state they had.
 pub fn Home.adopt(mut h: Home, move all: Vec<Recipe>) needs { std.sys.Clock, std.sys.Random } {
     let now = wall()
+    let cut: Vec<str> = []
     for r in move all {
         let attrs: Map<str, str> = Map.new()
         let auto = r.entity.starts_with("automation.")
@@ -54,12 +55,18 @@ pub fn Home.adopt(mut h: Home, move all: Vec<Recipe>) needs { std.sys.Clock, std
         let calm: Map<str, str> = Map.new()
         calm.insert("current", "0")
         let was = h.entity(r.entity)
+        // It was kept as running: the server stopped before its end.
+        if was is .Some(e) { if (std.num.parse_i64(e.attrs.lookup("current") ?? "0") ?? 0) > 0 { cut.push(r.name.clone()) } }
         if was is .Some(e) { h.set(r.entity, if auto { e.state } else { "off" }, calm, e.context, e.by) }
         for i in 0..r.triggers.len() {
             r.due[i] = next_time(h.zone, r.triggers[i], now)
             r.seen[i] = h.template_holds(r.triggers[i], r.variables, now)
         }
         h.recipes.push(move r)
+    }
+    if !cut.is_empty() {
+        for name in cut { h.complain(name, "was running when Lava stopped: the rest of it was not done") }
+        h.notify("lava_interrupted", h.says("Interrupted by a restart", "Interrompu par un redémarrage"), "${h.says("Lava stopped while these were running. What they still had to do was not done:", "Lava s'est arrêtée pendant leur exécution. Ce qu'il leur restait à faire n'a pas été fait :")}\n${std.text.join(cut, "\n")}")
     }
     h.happenings.clear()
     h.happened("homeassistant_start", "{}", now, context_id(), "")

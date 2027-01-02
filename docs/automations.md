@@ -92,6 +92,10 @@ Lava never skips a part that it does not know. It leaves out the whole automatio
 lava: Too warm: the trigger 'numeric_state' is not available on this server
 ```
 
+## When Lava restarts
+
+What runs when Lava stops, such as an automation in the middle of a `delay`, does not go on afterwards, as in Home Assistant. At the next start, a notification of the interface and the log name what was interrupted: a lamp that it had to turn off may still be on. A `time` trigger whose moment came while Lava was stopped does not run, and is not named.
+
 ## Templates
 
 Templates are written as in Home Assistant, and 354 of them were compared with it. `POST /api/template` gives the result of one, as in Home Assistant. A few rare functions are missing, and the error names them.

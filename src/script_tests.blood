@@ -76,3 +76,45 @@ test "automations do what Home Assistant does" {
         assert missing == 0 && got.is_empty()
     }
 }
+
+test "an automation that is turned off is not interrupted" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let text = "- id: '1'\n  alias: Lamp\n  triggers: []\n  actions:\n    - delay: '00:05:00'\n"
+        for _ in 0..2u64 {
+            h.doing = []
+            h.recipes = []
+            let all = Loaded { recipes: [], refused: [] }
+            all.automations(text, "")?
+            h.adopt(move all.recipes)
+            assert h.request("automation", "trigger", read_json("{\"entity_id\":\"automation.lamp\"}"), context_id(), "")
+            h.think_at(wall())
+            assert h.entity("automation.lamp") is .Some(e) && e.attrs.lookup("current") == .Some("1")
+            assert h.request("automation", "turn_off", read_json("{\"entity_id\":\"automation.lamp\"}"), context_id(), "")
+        }
+        assert h.notices.is_empty()
+    }
+}
+
+test "what a restart interrupted is told once" {
+    provide { std.sys.Host } {
+        let h = house(std.json.Value.parse("[]")?)?
+        let text = "lamp:\n  alias: Lamp\n  sequence:\n    - delay: '00:05:00'\nother:\n  alias: Other\n  sequence:\n    - delay: '00:05:00'\n"
+        let first = Loaded { recipes: [], refused: [] }
+        first.scripts(text)?
+        h.adopt(move first.recipes)
+        assert h.notices.is_empty()
+        assert h.request("script", "lamp", .Dict([]), context_id(), "")
+        h.think_at(wall())
+        // Stopped here, and started again with what was kept.
+        for _ in 0..2u64 {
+            h.doing = []
+            h.recipes = []
+            let again = Loaded { recipes: [], refused: [] }
+            again.scripts(text)?
+            h.adopt(move again.recipes)
+        }
+        assert h.notices.len() == 1 && h.notices[0].message.ends_with("\nLamp")
+        assert h.complaints.len() == 1
+    }
+}
