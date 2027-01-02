@@ -4,7 +4,7 @@
 #   docker build --target test .            the checks that need no interface
 # Debian 12, whose C library is old enough for a Raspberry Pi OS of 2023 and all that came since.
 FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS source
-ARG BLOOD=0.0.25 BLOOD_x86_64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 BLOOD_aarch64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+ARG BLOOD=0.0.30 BLOOD_x86_64=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab BLOOD_aarch64=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bash ca-certificates curl clang-19 git lld-19 libc6-dev openssl procps python3 tzdata unzip >/dev/null \
  && ln -s /usr/bin/clang-19 /usr/local/bin/clang && ln -s /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
 WORKDIR /tools

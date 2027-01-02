@@ -82,7 +82,7 @@ fn Strip.words(s: Strip, o: kit.Order) -> str {
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let lava = kit.open()?
         let s = Strip { host: lava.setting("host") }
         if !lava.setting("id").is_empty() { s.id = kit.slug(lava.setting("id")) }

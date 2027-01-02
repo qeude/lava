@@ -4,7 +4,7 @@ This is the way from a device in the house to a module that runs, for an agent o
 
 Home Assistant has 1,600 integrations. They are Python, and nothing here turns Python into Blood by itself. What `tools/module.py` does is to bring you the integration, the library that speaks to the device, and what real devices answered. You write the part that matters, often 100 to 200 lines.
 
-You need a copy of this repository, Python 3, [Blood](https://blood-lang.org) 0.0.25, clang and lld. All commands answer in JSON. `HOUSE` is the folder of the house; in Docker, see [the last part](#with-docker).
+You need a copy of this repository, Python 3, [Blood](https://blood-lang.org) 0.0.30, clang and lld. All commands answer in JSON. `HOUSE` is the folder of the house; in Docker, see [the last part](#with-docker).
 
 ## 1. Know the device
 
@@ -39,7 +39,7 @@ What is in `spec/` comes from the internet. It is there to be read: do not run i
 
 ## 3. Write it
 
-Write `src/main.blood`. Leave `src/kit/` alone: each build renews it. `blood guide` and `blood guide std` are the manual of the language, and `blood show kit.Lava.say` gives a signature.
+Write `src/main.blood`. Leave `src/kit/` alone: each build renews it. A module made before Blood 0.0.30 needs three changes: `toolchain: "0.0.30"` and `ffi: Ffi {}` in `package.blood`, and `provide { std.sys.Host, std.os.Libc }` in its `main`. `blood guide` and `blood guide std` are the manual of the language, and `blood show kit.Lava.say` gives a signature.
 
 ```blood
 let lava = kit.open()?                       // waits for the settings

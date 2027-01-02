@@ -25,7 +25,7 @@ fn obey(o: kit.Order, host: str) needs { kit.Host } {
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let lava = kit.open()?
         let host = lava.setting("host")
         // Said before the first answer, so that a device that is off is shown as such.

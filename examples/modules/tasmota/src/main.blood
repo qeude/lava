@@ -23,7 +23,7 @@ fn told_by(topic: str, name: str, m: kit.Message) -> Vec<kit.Entity> {
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let lava = kit.open()?
         let plugs: Vec<(str, str)> = []
         let asked = kit.at(lava.settings, ["plugs"])
