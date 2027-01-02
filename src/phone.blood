@@ -170,7 +170,7 @@ fn Home.hear(mut h: Home, webhook: str, body: str, mut out: std.bytes.Bytes) nee
             // The phone may do what its owner may.
             let admin = false
             for u in h.saved.users { if u.id == p.user { admin = u.admin } }
-            if !admin && for_admins(text_at(data, "domain")) { return plain(mut out) }
+            if !admin && for_admins(text_at(data, "domain"), text_at(data, "service")) { return plain(mut out) }
             let _ = h.request(text_at(data, "domain"), text_at(data, "service"), .Dict(as_members(.Some(more))), context_id(), p.user)
             plain(mut out)
         },

@@ -18,7 +18,7 @@ pub fn Home.rest(mut h: Home, request: Request, user: User, mut out: std.bytes.B
         let rest = path[14..].clone()
         let parts = rest.split("/")
         if parts.len() != 2 { return false }
-        if !user.admin && for_admins(parts[0]) { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
+        if !user.admin && for_admins(parts[0], parts[1]) { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }
         let data: Val = .Dict([])
         if !request.body.trim().is_empty() {
             data = read_json(request.body)
@@ -30,6 +30,7 @@ pub fn Home.rest(mut h: Home, request: Request, user: User, mut out: std.bytes.B
         for m in members { flat.push(Member { key: m.key.clone(), value: if among(m.key, ["entity_id", "device_id", "area_id", "floor_id", "label_id"]) { listed_names(m.value) } else { m.value.clone() } }) }
         let context = context_id()
         if !h.request(parts[0].clone(), parts[1].clone(), .Dict(flat.clone()), context, user.id) { answer(mut out, "400 Bad Request", "text/plain; charset=utf-8", "", std.bytes.of_str("400: Bad Request")); return true }
+        if !h.rereading.is_empty() { let why = h.reload_now(); if !why.is_empty() { tell_http(mut out, "400 Bad Request", why); return true } }
         let changed: Vec<str> = []
         for e in h.saved.entities { if e.context == context { changed.push(full_state(e)) } }
         let body = "[${std.text.join(changed, ",")}]"
@@ -61,7 +62,11 @@ pub fn Home.rest(mut h: Home, request: Request, user: User, mut out: std.bytes.B
         tell_http(mut out, "200 OK", "Entity removed.")
         return true
     }
-    if path == "/api/config/core/check_config" && post { json(mut out, "200 OK", "{\"result\":\"valid\",\"errors\":null,\"warnings\":null}"); return true }
+    if path == "/api/config/core/check_config" && post {
+        let bad = h.misread()
+        json(mut out, "200 OK", if bad.is_empty() { "{\"result\":\"valid\",\"errors\":null,\"warnings\":null}" } else { "{\"result\":\"invalid\",\"errors\":${quote(std.text.join(bad, "\n"))},\"warnings\":null}" })
+        return true
+    }
     if path == "/api/events" && get { json(mut out, "200 OK", "[{\"event\":\"state_changed\",\"listener_count\":1},{\"event\":\"call_service\",\"listener_count\":1}]"); return true }
     if path.starts_with("/api/events/") && post {
         if !user.admin { answer(mut out, "401 Unauthorized", "text/plain; charset=utf-8", "", std.bytes.of_str("401: Unauthorized")); return true }

@@ -111,6 +111,7 @@ def templates():
     slow = ("{% set n = namespace(a=[]) %}{% for i in range(20000) %}{% set n.a = n.a + ['" + "x" * 2000 + "' * 100] %}{% endfor %}", "{% set a=[1]*1000 %}{% set b=[a]*100000 %}{% set c=[b]*1000 %}{{ c|length }}", "{{ range(100000)|list|unique|list|length }}", "{% set n = namespace(a=[]) %}{% for i in range(15000) %}{% set n.a = [n.a] %}{% endfor %}{{ n.a }}")
     for t in slow: a = time.time(); s, got = one(t); check(f"no template takes a second: {t[:60]}", time.time() - a < 1 and s in (200, 400), (time.time() - a, s, got))
     for _ in range(60): one(slow[2])
+    check("a guest does not have the automations read again", raw("/api/services/automation/reload", {}, guest)[0] == 401 and raw("/api/services/homeassistant/reload_all", {}, guest)[0] == 401)
     t = [one("{{ 1 + 1 }}")[0] for _ in range(3)]; a = time.time(); raw("/api/template", {"template": slow[2]}, guest); took = time.time() - a
     check("who asks for too much waits", took < .05, took); check("and nobody else does", raw("/api/template", {"template": "{{ range(1000)|sum }}"}, alice) == (200, "499500"), t)
     time.sleep(1.5); check("for a moment only", one("{{ 1 + 1 }}") == (200, "2"), one("{{ 1 + 1 }}"))

@@ -1,6 +1,6 @@
 # The house
 
-A house is one folder. With Docker it is the volume `lava`, seen as `/house` in the container. Lava reads it when it starts: restart it after a change to anything but the modules, with `docker restart lava` or `systemctl --user restart lava`.
+A house is one folder. With Docker it is the volume `lava`, seen as `/house` in the container. Lava reads it when it starts: restart it after a change to anything but the modules and the [automations and scripts](automations.md#after-a-change), with `docker restart lava` or `systemctl --user restart lava`.
 
 To change a file in the volume, such as `home.json`, take it out, edit it, and put it back:
 

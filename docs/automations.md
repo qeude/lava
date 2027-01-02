@@ -69,7 +69,15 @@ good_night:
         entity_id: light.desk
 ```
 
-Restart Lava, then press the button of the desk.
+In the interface, press `Ctrl` `K` (`⌘` `K` on a Mac), type `reload` and choose **Automations**, then do the same with **Scripts**. Then press the button of the desk.
+
+## After a change
+
+Lava reads the two files when it starts, and each time an administrator asks for it: with the commands above, or with the actions `automation.reload`, `script.reload` and `homeassistant.reload_all`, as in Home Assistant.
+
+- An automation that did not change goes on with what it was doing. One that changed, or that left the file, stops.
+- When the file is not valid YAML, nothing changes, and the interface gives the line of the mistake.
+- After a change to a blueprint, reload the automations.
 
 ## What is there
 

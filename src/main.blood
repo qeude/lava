@@ -591,6 +591,7 @@ fn run(mut server: Server, mut poll: std.sys.Poller, listener: i32, apple: i32, 
         server.home.run_due()
         server.home.give_up(seconds())
         server.home.think()
+        let _ = server.home.reload_now()   // for an automation or a phone
         // Each kind of device has its thread, so that a slow one holds up nobody; each takes what is for it.
         for c in std.mem.take(mut server.home.commands) {
             if server.home.mute && c.entity != "sonos" { std.sys.Stdio.eprintln("lava: mute, not done: ${one_line("${c.service} ${c.entity}")}"); continue }
@@ -695,24 +696,22 @@ fn load(dir: str, release: str) -> Home needs { std.sys.Fs, std.sys.Random, std.
     }
 }
 
-/// The automations and scripts of `dir`. One that can't run here is left out, and the interface says which and why.
-fn hire(mut h: Home, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let all = Loaded { recipes: [], refused: [] }
-    for (file, auto) in [("automations.yaml", true), ("scripts.yaml", false)] {
-        if !(std.sys.Fs.exists("$dir/$file") ?? false) { continue }
-        let src = std.sys.Fs.read_text("$dir/$file") catch { _ => { all.refused.push("$file can't be read"); continue } }
-        try { if auto { all.automations(src, "$dir/blueprints/automation")? } else { all.scripts(src)? } } catch { BadRecipe { why } => all.refused.push("$file: $why") }
-    }
-    for r in all.refused { std.sys.Stdio.eprintln("lava: $r") }
-    if !all.refused.is_empty() { h.notify("lava_automations", h.says("Automations not loaded", "Automatisations non chargées"), std.text.join(all.refused, "\n")) }
-    let off = h.saved.off.clone()
-    all.recipes.retain({ r => !off.contains(r.entity) })
-    if all.refused.is_empty() {
+/// The automations and scripts of the house. One that can't run here is left out, and the interface says which and why.
+fn hire(mut h: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let every: Vec<Recipe> = []
+    for (kind, file) in RECIPE_FILES {
+        let whole = true
+        let all = h.read_recipes(kind, file) catch { BadRecipe { why } => { whole = false; Loaded { recipes: [], refused: ["$file: $why"] } } }
+        h.refuse(kind, all.refused)
+        whole = whole && all.refused.is_empty()
+        let off = h.saved.off.clone()
+        all.recipes.retain({ r => !off.contains(r.entity) })
         // One that was taken out of the files leaves the house.
         let here = all.recipes.map { r => r.entity.clone() }
-        for e in h.saved.entities.clone() { if (e.platform == "automation" || e.platform == "script") && !here.contains(e.id) { h.drop(e.id) } }
+        if whole { for id in h.strangers(kind, here) { h.drop(id) } }
+        for r in move all.recipes { every.push(move r) }
     }
-    h.adopt(move all.recipes)
+    h.adopt(move every)
 }
 
 /// The house as it is before any phone or device joins.
@@ -794,7 +793,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             home.subscribe_web(gear)
             home.settle()
             home.open_book()
-            hire(mut home, args[1])
+            hire(mut home)
             home.fire("homeassistant_start", "{}", "")
             home.news.clear()
             let port = if args.len() > 4 { (std.num.parse_u64(args[4]) ?? 8124).to_u16() } else { 8124 }

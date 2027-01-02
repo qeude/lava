@@ -118,6 +118,7 @@ pub struct Home {
     sky_due: i64 = 0,                   // when to look at the sun again
     modules: Vec<str> = [],             // their names
     matter: bool = false,               // there is a Matter server
+    rereading: Vec<str> = [],           // the files that a service asked to read again
     complaints: Vec<str> = [],          // what the log must say
     purses: Map<str, Purse> = Map.new(),  // what the templates of each account may cost
     shares: Map<str, Share> = Map.new(), turn: u64 = 0,   // the time each account may take, and the number of this turn of the loop
@@ -515,11 +516,11 @@ const DEVICE_SERVICES: [(str, str); 21] = [
 fn serves(domain: str, service: str) -> bool { for d in DEVICE_SERVICES { if d.0 == domain { return d.1.contains(" $service ") } }; false }
 
 /// What touches the history or the backups, or starts a print, is not for everyone.
-pub fn for_admins(domain: str) -> bool { domain == "recorder" || domain == "backup" || domain == "bambu_lab" }
+pub fn for_admins(domain: str, service: str) -> bool { !reloads(domain, service).is_empty() || domain == "recorder" || domain == "backup" || domain == "bambu_lab" }
 
 pub fn Home.offers(h: Home, domain: str, service: str) -> bool {
     let name = "$domain.$service"
-    if serves(domain, service) { return true }
+    if serves(domain, service) || !reloads(domain, service).is_empty() { return true }
     match domain {
         "notify" => { if service == "notify" || service == "send_message" { return true }; for p in h.saved.phones { if service == "${p.called()}" { return true } }; false },
         "persistent_notification" => among(service, ["create", "dismiss", "dismiss_all"]),
@@ -564,6 +565,7 @@ pub fn Home.call(mut h: Home, domain: str, service: str, data: std.json.Value, t
         }
         return sent
     }
+    if !reloads(domain, service).is_empty() { h.rereading.push(reloads(domain, service)); return true }
     if domain == "persistent_notification" {
         if service == "create" && text_at(data, "message").is_empty() { return false }
         if service == "dismiss_all" { for n in h.notices.clone() { h.dismiss(n.id) }; return true }
