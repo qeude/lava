@@ -5,12 +5,13 @@
 [![check](https://github.com/qeude/lava/actions/workflows/check.yml/badge.svg)](https://github.com/qeude/lava/actions/workflows/check.yml)
 
 A small home server that takes the place of Home Assistant, written in [Blood](https://blood-lang.org).
-The official Home Assistant phone app and dashboard connect to it as if nothing had changed.
+The official Home Assistant phone app and dashboard connect to it as they would to Home Assistant. Some pages beside the dashboard, such as energy and
+settings, are [left out](PARITY.md#left-out).
 
 ![The dashboard of a demonstration house, light and dark](docs/dashboard.png)
 
-In the house it was made for, on a Raspberry Pi, Home Assistant used about 410 MB of memory. Lava uses about 16 MB, plus about 6 MB for the `openssl`
-process that listens to the shutters' service.
+In the house it was made for, on a Raspberry Pi, Home Assistant used about 410 MB of memory. Lava uses about 18 MB, plus about 3 MB for each of the
+two `openssl` processes that listen to the shutters' service and to the printer.
 
 **This is a young personal project.** It knows the devices of one house; you bring yours with a [module](docs/modules.md). There is no settings page:
 settings are files. If you want a home server that knows everything, use [Home Assistant](https://www.home-assistant.io): Lava exists thanks to it. Lava
@@ -53,10 +54,12 @@ Open `http://localhost:8123`, or give the address of the machine to the Home Ass
 ## What it does
 
 - **Modules**: bring your own devices, in any language, without changing Lava. [The guide](docs/modules.md) starts from an example that works as it is.
-- Sign-in, dashboards, history, logbook, statistics, automations, scripts, blueprints and templates, as Home Assistant 2026.12.4 does.
+- Sign-in, dashboards, history, logbook, statistics, automations, scripts, blueprints and templates, which follow Home Assistant 2026.12.4. [A few triggers and
+  functions](docs/automations.md#what-is-not) are missing.
 - A screen kept for some people (`visible` in the official editor) is not sent to the others, where Home Assistant only hides its tab. The entities it
   shows stay readable through the API.
-- The official app: registration, sensors, location and notifications.
+- The official app: registration, sensors, location and notifications. A notification received with the app closed has not been
+  checked yet.
 - Apple Home, with the pairing the house already had.
 - Devices: Meross plugs, a Xiaomi fan, a Dreame vacuum, Sonos, a Freebox, Velux shutters, an Ember mug, a Govee thermometer, a Midea air
   conditioner, a Bambu Lab A1 mini printer, an IKEA bulb and remote over Zigbee, and the usual Matter devices.
@@ -67,8 +70,8 @@ Open `http://localhost:8123`, or give the address of the machine to the Home Ass
 
 ## How it was checked
 
-Each part was compared with Home Assistant 2026.12.4, used as a reference: the same questions, the same scenario or the same simulated device on both
-sides, then a list of the differences. `ref/` holds these checks and what the reference answered.
+Most of what Lava shares with Home Assistant was compared with version 2026.12.4, used as a reference: the same questions, the same scenario or the same
+simulated device on both sides, then a list of the differences. `ref/` holds most of these checks and what the reference answered.
 
 `ref/hostile.sh` starts a throwaway server and sends it what no honest client would: broken requests and frames, wrong passwords, and thousands of
 random commands and templates each minute. It must still answer at the end.
