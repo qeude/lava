@@ -19,6 +19,19 @@ mkdir -p ~/.config/systemd/user && cp deploy/lava.service ~/.config/systemd/user
 systemctl --user enable --now lava && loginctl enable-linger
 ```
 
+### Locked in
+
+The service sees little of the machine: `~/lava`, where it writes to `~/lava/house` only, the system itself, which it cannot change, and the network. The rest of your home, such as your SSH keys, does not exist for it. It reaches neither Docker nor the programs that you run, and the same is true of its modules.
+
+A module that needs something else of your home, such as Python packages in `~/.local`, gets it from `systemctl --user edit lava`:
+
+```ini
+[Service]
+BindReadOnlyPaths=%h/.local
+```
+
+A module that speaks to Bluetooth without the Bluetooth service of the system needs `RestrictAddressFamilies=AF_BLUETOOTH` there too.
+
 To check who built an archive: `gh attestation verify lava-*.tar.gz -R qeude/lava`.
 
 ## Update
